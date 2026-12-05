@@ -1,0 +1,6 @@
+﻿warp.config.hip\_graph\_resident\_arrays
+========================================
+
+.. currentmodule:: warp.config
+
+.. autodata:: hip_graph_resident_arrays

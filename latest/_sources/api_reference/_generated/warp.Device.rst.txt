@@ -1,0 +1,45 @@
+﻿warp.Device
+===========
+
+.. currentmodule:: warp
+
+.. autoclass:: Device
+   
+   
+   .. rubric:: Methods
+
+   .. autosummary::
+   
+      ~Device.can_access
+      ~Device.get_allocator
+      ~Device.get_cuda_compile_arch
+      ~Device.get_cuda_output_format
+      ~Device.make_current
+      ~Device.set_stream
+   
+   
+   
+   
+   .. rubric:: Attributes
+
+   .. autosummary::
+   
+      ~Device.arch_name
+      ~Device.context
+      ~Device.free_memory
+      ~Device.has_context
+      ~Device.has_stream
+      ~Device.is_capturing
+      ~Device.is_cluster_launch_supported
+      ~Device.is_cpu
+      ~Device.is_cuda
+      ~Device.is_hip
+      ~Device.is_texture3d_hardware_supported
+      ~Device.is_texture_hardware_supported
+      ~Device.is_texture_supported
+      ~Device.stream
+      ~Device.supports_cubql
+      ~Device.supports_graph_capture
+      ~Device.total_memory
+   
+   
