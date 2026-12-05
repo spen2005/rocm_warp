@@ -1,0 +1,5 @@
+operation,inputs,max_abs_error_gfx1036,gfx1036_candidate_us,gfx1036_amd_1_15_us,warp_1_21_cpu_us
+quat_rotate,65536,6.787e-07,57.536,57.672,147.946
+quat_rotate_inv,65536,7.132e-07,58.112,58.071,148.423
+quat_to_matrix,65536,1.927e-07,84.06,84.307,199.887
+quat_from_matrix,65536,1.777e-07,139.54,141.136,769.259

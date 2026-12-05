@@ -1,0 +1,1 @@
+Add a HIP runtime and HIPRTC kernel compilation for AMD GPUs through the existing Warp device and launch APIs. HIP honors `fuse_fp` for separate elementwise float32 and float64 multiply/add operations.

@@ -1,0 +1,1509 @@
+// SPDX-FileCopyrightText: Copyright (c) 2022 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+#include "warp.h"
+
+#include "bvh.h"
+#include "cuda_util.h"
+#include "error.h"
+#include "sort.h"
+
+#include <algorithm>
+#include <cstring>
+#include <vector>
+
+#if defined(__HIP_PLATFORM_AMD__)
+#include "hip_util.h"
+
+#include <hipcub/hipcub.hpp>
+// cuBQL's builder headers (builder/cuda/builder_common.h) alias cub onto hipcub
+// with `namespace cub { using namespace hipcub; }`. A namespace *alias*
+// (`namespace cub = hipcub;`) cannot coexist with that namespace *definition* in
+// the same translation unit, so use the reopen-namespace form here too. Both
+// forms make Warp's own `cub::` uses (BlockReduce, DeviceRadixSort) resolve to
+// hipcub, and reopening the namespace with duplicate using-directives is legal.
+namespace cub { using namespace hipcub; }
+#else
+#include <cub/cub.cuh>
+#include <cuda.h>
+#include <cuda_runtime_api.h>
+#endif
+
+#define THRUST_IGNORE_CUB_VERSION_CHECK
+#define REORDER_HOST_TREE
+
+// On HIP, hipcub is already aliased into `cub` above; guard the CUDA-only
+// <cub/cub.cuh> re-include so the HIP toolchain does not try to find it.
+#if !defined(__HIP_PLATFORM_AMD__)
+#include <cub/cub.cuh>
+#endif
+
+extern CUcontext get_current_context();
+
+namespace wp {
+void bvh_create_host(vec3* lowers, vec3* uppers, int num_items, int constructor_type, BVH& bvh, int leaf_size);
+void bvh_destroy_host(BVH& bvh);
+
+__global__ void memset_kernel(int* dest, int value, size_t n)
+{
+    const size_t tid
+        = static_cast<size_t>(blockDim.x) * static_cast<size_t>(blockIdx.x) + static_cast<size_t>(threadIdx.x);
+
+    if (tid < n) {
+        dest[tid] = value;
+    }
+}
+
+// for LBVH: this will start with some muted leaf nodes, but that is okay, we can still trace up because there parents
+// information is still valid the only thing worth mentioning is that when the parent leaf node is also a leaf node, we
+// need to recompute its bounds, since their child information are lost for a compact tree such as those from SAH or
+// Median constructor, there is no muted leaf nodes
+#if defined(__HIP_PLATFORM_AMD__)
+__launch_bounds__(256)
+#endif
+__global__ void bvh_refit_kernel(
+    int n,
+    const int* __restrict__ parents,
+    int* __restrict__ child_count,
+    const int* __restrict__ primitive_indices,
+    BVHPackedNodeHalf* __restrict__ node_lowers,
+    BVHPackedNodeHalf* __restrict__ node_uppers,
+    const vec3* __restrict__ item_lowers,
+    const vec3* __restrict__ item_uppers
+)
+{
+    int index = blockDim.x * blockIdx.x + threadIdx.x;
+
+    if (index < n) {
+        bool leaf = node_lowers[index].b;
+        int parent = parents[index];
+#if defined(__HIP_PLATFORM_AMD__)
+        vec3 cur_lo(FLT_MAX, FLT_MAX, FLT_MAX);
+        vec3 cur_hi(-FLT_MAX, -FLT_MAX, -FLT_MAX);
+        bool has_written = false;
+#endif
+
+        if (leaf) {
+            BVHPackedNodeHalf& lower = node_lowers[index];
+            BVHPackedNodeHalf& upper = node_uppers[index];
+            // update the leaf node
+
+            // Single-node trees store the root leaf without a parent.
+            if (parent == -1 || !node_lowers[parent].b) {
+                const int start = lower.i;
+                const int end = upper.i;
+
+                bounds3 bound;
+                for (int primitive_counter = start; primitive_counter < end; primitive_counter++) {
+                    const int primitive = primitive_indices[primitive_counter];
+                    bound.add_bounds(item_lowers[primitive], item_uppers[primitive]);
+                }
+                (vec3&)lower = bound.lower;
+                (vec3&)upper = bound.upper;
+#if defined(__HIP_PLATFORM_AMD__)
+                cur_lo = bound.lower;
+                cur_hi = bound.upper;
+                has_written = true;
+#endif
+            }
+        } else {
+            // only keep leaf threads
+            return;
+        }
+
+        // update hierarchy
+        for (;;) {
+            parent = parents[index];
+            // reached root
+            if (parent == -1)
+                return;
+
+            // ensure all writes are visible and claim parent slot
+#if defined(__HIP_PLATFORM_AMD__)
+            const int finished = has_written
+                ? __hip_atomic_fetch_add(&child_count[parent], 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT)
+                : __hip_atomic_fetch_add(&child_count[parent], 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
+            __threadfence();
+
+            int finished = atomicAdd(&child_count[parent], 1);
+#endif
+
+            // if we have are the last thread (such that the parent node is now complete)
+            // then update its bounds and move onto the next parent in the hierarchy
+            if (finished == 1) {
+#if defined(__HIP_PLATFORM_AMD__)
+                // Self-reset counter so subsequent refits do not need a separate wp_memset_device pass.
+                __hip_atomic_store(&child_count[parent], 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#endif
+                BVHPackedNodeHalf& parent_lower = node_lowers[parent];
+                BVHPackedNodeHalf& parent_upper = node_uppers[parent];
+                if (parent_lower.b)
+                // a packed leaf node can still be a parent in LBVH, we need to recompute its bounds
+                // since we've lost its left and right child node index in the muting process
+                {
+                    // update the leaf node
+                    int parent_parent = parents[parent];
+
+                    // only need to compute bound when this is a valid leaf node
+                    if (parent_parent == -1 || !node_lowers[parent_parent].b) {
+                        const int start = parent_lower.i;
+                        const int end = parent_upper.i;
+                        bounds3 bound;
+                        for (int primitive_counter = start; primitive_counter < end; primitive_counter++) {
+                            const int primitive = primitive_indices[primitive_counter];
+                            bound.add_bounds(item_lowers[primitive], item_uppers[primitive]);
+                        }
+
+                        (vec3&)parent_lower = bound.lower;
+                        (vec3&)parent_upper = bound.upper;
+#if defined(__HIP_PLATFORM_AMD__)
+                        cur_lo = bound.lower;
+                        cur_hi = bound.upper;
+                        has_written = true;
+#endif
+                    }
+                } else {
+#if defined(__HIP_PLATFORM_AMD__)
+                    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+                    const float4 pl_f4 = *reinterpret_cast<const float4*>(&node_lowers[parent]);
+                    const float4 pu_f4 = *reinterpret_cast<const float4*>(&node_uppers[parent]);
+                    const int left_child = parent_lower.i;
+                    const int right_child = parent_upper.i;
+                    const int sibling = (index == left_child) ? right_child : left_child;
+
+                    const float4 sl = *reinterpret_cast<const float4*>(&node_lowers[sibling]);
+                    const float4 su = *reinterpret_cast<const float4*>(&node_uppers[sibling]);
+
+                    cur_lo = vec3(fminf(cur_lo[0], sl.x), fminf(cur_lo[1], sl.y), fminf(cur_lo[2], sl.z));
+                    cur_hi = vec3(fmaxf(cur_hi[0], su.x), fmaxf(cur_hi[1], su.y), fmaxf(cur_hi[2], su.z));
+
+                    float4 out_l = pl_f4;
+                    out_l.x = cur_lo[0];
+                    out_l.y = cur_lo[1];
+                    out_l.z = cur_lo[2];
+                    *reinterpret_cast<float4*>(&node_lowers[parent]) = out_l;
+
+                    float4 out_u = pu_f4;
+                    out_u.x = cur_hi[0];
+                    out_u.y = cur_hi[1];
+                    out_u.z = cur_hi[2];
+                    *reinterpret_cast<float4*>(&node_uppers[parent]) = out_u;
+                    has_written = true;
+#else
+                    const int left_child = parent_lower.i;
+                    const int right_child = parent_upper.i;
+
+                    vec3 left_lower = (vec3&)(node_lowers[left_child]);
+                    vec3 left_upper = (vec3&)(node_uppers[left_child]);
+                    vec3 right_lower = (vec3&)(node_lowers[right_child]);
+                    vec3 right_upper = (vec3&)(node_uppers[right_child]);
+
+                    // union of child bounds
+                    vec3 lower = min(left_lower, right_lower);
+                    vec3 upper = max(left_upper, right_upper);
+
+                    // write new BVH nodes
+                    (vec3&)parent_lower = lower;
+                    (vec3&)parent_upper = upper;
+#endif
+                }
+                // move onto processing the parent
+                index = parent;
+            } else {
+                // parent not ready (we are the first child), terminate thread
+                break;
+            }
+        }
+    }
+}
+
+// Create a linear BVH as described in Fast and Simple Agglomerative LBVH construction
+// this is a bottom-up clustering method that outputs one node per-leaf
+//
+// All scratch memory is now pool-allocated inside build() – no persistent
+// members, constructor or destructor are needed.  This eliminates several
+// individual hipMalloc / hipFree calls and the
+// mid-build device synchronisation that was required to free the
+// intermediate block-bounds buffers.
+#if defined(__HIP_PLATFORM_AMD__)
+class LinearBVHBuilderGPU {
+public:
+    // takes a bvh (host ref), and pointers to the GPU lower and upper bounds for each triangle
+    void build(
+        BVH& bvh,
+        const vec3* item_lowers,
+        const vec3* item_uppers,
+        int num_items,
+        bounds3* total_bounds,
+        int* item_groups
+    );
+};
+
+#else
+class LinearBVHBuilderGPU {
+public:
+    LinearBVHBuilderGPU();
+    ~LinearBVHBuilderGPU();
+
+    // takes a bvh (host ref), and pointers to the GPU lower and upper bounds for each triangle
+    void build(
+        BVH& bvh,
+        const vec3* item_lowers,
+        const vec3* item_uppers,
+        int num_items,
+        bounds3* total_bounds,
+        int* item_groups
+    );
+
+private:
+    void* stream;
+
+    // temporary data used during building
+    int* indices;
+    uint64_t* keys;
+    int* deltas;
+    int* range_lefts;
+    int* range_rights;
+    int* num_children;
+
+    // bounds data when total item bounds built on GPU
+    vec3* total_lower;
+    vec3* total_upper;
+    vec3* total_inv_edges;
+};
+
+////////////////////////////////////////////////////////
+
+#endif
+
+__global__ void compute_morton_codes(
+    const vec3* __restrict__ item_lowers,
+    const vec3* __restrict__ item_uppers,
+    int n,
+    const vec3* grid_lower,
+    const vec3* grid_inv_edges,
+    int* __restrict__ indices,
+    uint64_t* __restrict__ keys,
+    const int* __restrict__ item_groups
+)
+{
+    const int index = blockDim.x * blockIdx.x + threadIdx.x;
+
+    if (index < n) {
+        vec3 lower = item_lowers[index];
+        vec3 upper = item_uppers[index];
+
+        vec3 center = 0.5f * (lower + upper);
+
+        vec3 local = cw_mul((center - grid_lower[0]), grid_inv_edges[0]);
+
+        // 10-bit Morton codes stored in lower 30bits (1024^3 effective resolution)
+        // Group stored in upper 32 bits
+        uint64_t morton_code = static_cast<uint64_t>(morton3<1024>(local[0], local[1], local[2]));
+        const uint64_t group = item_groups ? static_cast<uint32_t>(item_groups[index]) : 0u;
+        const uint64_t key = (group << 32) | morton_code;
+
+        indices[index] = index;
+        keys[index] = key;
+    }
+}
+
+// compute a distance metric between adjacent keys; larger across groups
+// Using raw XOR magnitude preserves the original builder's assumptions
+__global__ void compute_key_deltas(const uint64_t* __restrict__ keys, int* __restrict__ deltas, int n)
+{
+    const int index = blockDim.x * blockIdx.x + threadIdx.x;
+
+    if (index < n) {
+        const uint64_t diff = keys[index] ^ keys[index + 1];
+        deltas[index] = (diff == 0) ? 64 : __clzll(diff);
+    }
+}
+
+// Deterministic Karras-style LBVH topology build (avoids atomics/threadfence issues on HIP).
+// Builds internal nodes [n..2n-2] from sorted keys[0..n-1] and writes:
+// - node child pointers into bvh node_lowers/node_uppers (as indices)
+// - node_parents for all nodes
+// - range_lefts/range_rights for all nodes (inclusive range in sorted order)
+// - root index
+static __device__ __forceinline__ int delta_prefix(const uint64_t* __restrict__ keys, int n, int i, int j)
+{
+    if (j < 0 || j >= n)
+        return -1;
+    const uint64_t diff = keys[i] ^ keys[j];
+    if (diff == 0ull) {
+        const unsigned int idiff = (unsigned int)(i ^ j);
+        return 64 + __clz(idiff);
+    }
+    return __clzll(diff);
+}
+
+// Variant that accepts a pre-loaded key to avoid redundant global loads
+// when the same index is queried repeatedly (common in Karras construction).
+static __device__ __forceinline__ int delta_prefix_cached(
+    const uint64_t* __restrict__ keys, int n, uint64_t key_i, int i, int j)
+{
+    if (j < 0 || j >= n)
+        return -1;
+    const uint64_t diff = key_i ^ keys[j];
+    if (diff == 0ull) {
+        const unsigned int idiff = (unsigned int)(i ^ j);
+        return 64 + __clz(idiff);
+    }
+    return __clzll(diff);
+}
+
+__global__ void build_karras_topology(
+    int n,
+    int* root,
+    const uint64_t* __restrict__ keys,
+    volatile int* __restrict__ range_lefts,
+    volatile int* __restrict__ range_rights,
+    volatile int* __restrict__ parents,
+    volatile BVHPackedNodeHalf* __restrict__ lowers,
+    volatile BVHPackedNodeHalf* __restrict__ uppers
+)
+{
+    const int i = blockDim.x * blockIdx.x + threadIdx.x;
+    if (i >= n - 1)
+        return;  // n-1 internal nodes
+
+    const int internal_offset = n;
+
+    const uint64_t key_i = keys[i];
+
+    // Determine direction of the range (+1 or -1)
+    const int delta_next = delta_prefix_cached(keys, n, key_i, i, i + 1);
+    const int delta_prev = delta_prefix_cached(keys, n, key_i, i, i - 1);
+    const int d = (delta_next - delta_prev) >= 0 ? 1 : -1;
+
+    // Compute upper bound for the length of the range
+    const int delta_min = delta_prefix_cached(keys, n, key_i, i, i - d);
+
+    int l_max = 2;
+    while (delta_prefix_cached(keys, n, key_i, i, i + l_max * d) > delta_min)
+        l_max *= 2;
+
+    // Find the other end using binary search
+    int l = 0;
+    for (int t = l_max / 2; t >= 1; t /= 2) {
+        if (delta_prefix_cached(keys, n, key_i, i, i + (l + t) * d) > delta_min)
+            l += t;
+    }
+    const int j = i + l * d;
+
+    const int first = min(i, j);
+    const int last = max(i, j);
+
+    // Find split position (canonical Karras) — cache keys[first] for binary search
+    const uint64_t key_first = keys[first];
+    const int delta_node = delta_prefix_cached(keys, n, key_first, first, last);
+
+    int split = first;
+    int step = last - first;
+    do {
+        step = (step + 1) >> 1;
+        const int new_split = split + step;
+        if (new_split < last) {
+            const int delta_split = delta_prefix_cached(keys, n, key_first, first, new_split);
+            if (delta_split > delta_node)
+                split = new_split;
+        }
+    } while (step > 1);
+
+    const int internal_index = internal_offset + i;
+
+    const int left_child = (split == first) ? first : (internal_offset + split);
+    const int right_child = (split + 1 == last) ? last : (internal_offset + split + 1);
+
+    // Write internal node children
+    lowers[internal_index].i = left_child;
+    lowers[internal_index].b = 0;
+    uppers[internal_index].i = right_child;
+    uppers[internal_index].b = 0;
+
+    // Parent pointers
+    parents[left_child] = internal_index;
+    parents[right_child] = internal_index;
+
+    // Range (inclusive)
+    range_lefts[internal_index] = first;
+    range_rights[internal_index] = last;
+
+    // Identify root: the node whose range covers [0, n-1]
+    if (first == 0 && last == n - 1) {
+        *root = internal_index;
+        parents[internal_index] = -1;
+    }
+}
+
+#if defined(__HIP_PLATFORM_AMD__)
+// Refit of the nodes at one depth, deepest level first, giving the bottom-up bvh_refit_kernel's results: a leaf or
+// packed leaf takes its primitives' bounds unless its parent is a packed leaf; an internal node takes its children's.
+__global__ void refit_tree_at_depth(
+    int num_nodes,
+    int depth,
+    const int* __restrict__ depths,
+    const int* __restrict__ parents,
+    const int* __restrict__ primitive_indices,
+    const vec3* __restrict__ item_lowers,
+    const vec3* __restrict__ item_uppers,
+    BVHPackedNodeHalf* __restrict__ lowers,
+    BVHPackedNodeHalf* __restrict__ uppers
+)
+{
+    const int node = blockDim.x * blockIdx.x + threadIdx.x;
+    if (node >= num_nodes || depths[node] != depth)
+        return;
+
+    if (lowers[node].b) {
+        const int parent = parents[node];
+        if (parent != -1 && lowers[parent].b)
+            return;
+        bounds3 bound;
+        for (int primitive_counter = lowers[node].i; primitive_counter < uppers[node].i; primitive_counter++) {
+            const int primitive = primitive_indices[primitive_counter];
+            bound.add_bounds(item_lowers[primitive], item_uppers[primitive]);
+        }
+        (vec3&)lowers[node] = bound.lower;
+        (vec3&)uppers[node] = bound.upper;
+    } else {
+        const int left_child = lowers[node].i;
+        const int right_child = uppers[node].i;
+        (vec3&)lowers[node] = min((vec3&)lowers[left_child], (vec3&)lowers[right_child]);
+        (vec3&)uppers[node] = max((vec3&)uppers[left_child], (vec3&)uppers[right_child]);
+    }
+}
+
+#endif
+
+// Fused kernel: compute depth-from-root for every node AND find the global
+// maximum depth in a single launch (avoids a second kernel + D2H copy for the
+// max-reduction that was previously required).  The per-block max is folded
+// into the depth-walk itself using shared-memory reduction + atomicMax.
+__global__ void compute_node_depths_and_max(
+    int n_nodes, const int* __restrict__ parents, int* __restrict__ depths, int* __restrict__ out_max, int max_steps
+)
+{
+    __shared__ int sdata[WP_BVH_BLOCK_DIM];
+
+    const int idx = blockDim.x * blockIdx.x + threadIdx.x;
+
+    int depth = 0;  // 0 for out-of-range threads – won't affect max
+    if (idx < n_nodes) {
+        depth = 1;
+        int p = parents[idx];
+        int steps = 0;
+        while (p != -1 && steps < max_steps) {
+            p = parents[p];
+            ++depth;
+            ++steps;
+        }
+        depths[idx] = depth;
+    }
+
+    // Block-level max reduction
+    sdata[threadIdx.x] = depth;
+    __syncthreads();
+
+    for (unsigned int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (threadIdx.x < s)
+            sdata[threadIdx.x] = max(sdata[threadIdx.x], sdata[threadIdx.x + s]);
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0 && out_max)
+        atomicMax(out_max, sdata[0]);
+}
+
+__global__ void refit_nodes_at_depth(
+    int n_internal,
+    int internal_offset,
+    int target_depth,
+    const int* __restrict__ max_depth,
+    const int* __restrict__ depths,
+    BVHPackedNodeHalf* __restrict__ node_lowers,
+    BVHPackedNodeHalf* __restrict__ node_uppers)
+{
+    int tid = blockDim.x * blockIdx.x + threadIdx.x;
+    if (target_depth > *max_depth || tid >= n_internal)
+        return;
+
+    int idx = internal_offset + tid;
+
+    if (depths[idx] != target_depth)
+        return;
+
+    const int left = node_lowers[idx].i;
+    const int right = node_uppers[idx].i;
+
+    BVHPackedNodeHalf ll = bvh_load_node(node_lowers, left);
+    BVHPackedNodeHalf lu = bvh_load_node(node_uppers, left);
+    BVHPackedNodeHalf rl = bvh_load_node(node_lowers, right);
+    BVHPackedNodeHalf ru = bvh_load_node(node_uppers, right);
+
+    const vec3 out_lower = min(vec3(ll.x, ll.y, ll.z), vec3(rl.x, rl.y, rl.z));
+    const vec3 out_upper = max(vec3(lu.x, lu.y, lu.z), vec3(ru.x, ru.y, ru.z));
+
+    make_node(node_lowers + idx, out_lower, left, false);
+    make_node(node_uppers + idx, out_upper, right, false);
+}
+
+__global__ void build_leaves(
+    const vec3* __restrict__ item_lowers,
+    const vec3* __restrict__ item_uppers,
+    int n,
+    const int* __restrict__ indices,
+    int* __restrict__ range_lefts,
+    int* __restrict__ range_rights,
+    BVHPackedNodeHalf* __restrict__ lowers,
+    BVHPackedNodeHalf* __restrict__ uppers
+)
+{
+    const int index = blockDim.x * blockIdx.x + threadIdx.x;
+
+    if (index < n) {
+        const int item = indices[index];
+
+        vec3 lower = item_lowers[item];
+        vec3 upper = item_uppers[item];
+
+        // write leaf nodes using position indices and [start, end) range
+        lowers[index] = make_node(lower, index, true);
+        uppers[index] = make_node(upper, index, false);
+
+        // write leaf key ranges
+        range_lefts[index] = index;
+        range_rights[index] = index;
+    }
+}
+
+// this bottom-up process assigns left and right children and combines bounds to form internal nodes
+// there is one thread launched per-leaf node, each thread calculates it's parent node and assigns
+// itself to either the left or right parent slot, the last child to complete the parent and moves
+// up the hierarchy
+__global__ void build_hierarchy(
+    int n,
+    int* root,
+    const int* __restrict__ deltas,
+    const uint64_t* __restrict__ keys,
+    int* __restrict__ num_children,
+    const int* __restrict__ primitive_indices,
+    volatile int* __restrict__ range_lefts,
+    volatile int* __restrict__ range_rights,
+    volatile int* __restrict__ parents,
+    volatile BVHPackedNodeHalf* __restrict__ lowers,
+    volatile BVHPackedNodeHalf* __restrict__ uppers
+)
+{
+    int index = blockDim.x * blockIdx.x + threadIdx.x;
+
+    if (index < n) {
+        const int internal_offset = n;
+
+        for (;;) {
+            int left = range_lefts[index];
+            int right = range_rights[index];
+
+            // check if we are the root node, if so then store out our index and terminate
+            if (left == 0 && right == n - 1) {
+                *root = index;
+                parents[index] = -1;
+
+                break;
+            }
+
+            int childCount = 0;
+
+            int parent;
+
+            // group away selection of parent. We need to make sure that:
+            // 1) If node spans a single group and exactly one neighbor keeps us in-group, choose that side
+            // 2) Otherwise, use the original delta rule with parity tie-break to avoid ladders
+            // This is important to make sure that our tree does not mix groups until a single group root is formed.
+            bool parent_right = false;
+            if (left == 0) {
+                parent_right = true;
+            } else {
+                bool decided = false;
+                const uint32_t group_left = (uint32_t)(keys[left] >> 32);
+                const uint32_t group_right = (uint32_t)(keys[right] >> 32);
+
+                // Check if either of the neighbors keep us in the same group
+                if (group_left == group_right) {
+                    const uint32_t group = group_left;
+                    const bool can_go_right_same = (right < n - 1) && ((uint32_t)(keys[right + 1] >> 32) == group);
+                    const bool can_go_left_same = ((uint32_t)(keys[left - 1] >> 32) == group);
+
+                    // If exactly one neighbor keeps us in the same group, choose that side
+                    if (can_go_right_same ^ can_go_left_same) {
+                        parent_right = can_go_right_same;
+                        decided = true;
+                    }
+
+                    // If both or neither keep us in the same group, fall through to delta rule
+                }
+
+                if (!decided) {
+                    // prefer side with greater common prefix
+                    if (right != n - 1 && deltas[right] >= deltas[left - 1]) {
+                        if (deltas[right] == deltas[left - 1])
+                            parent_right = (primitive_indices[left - 1] % 2) ^ (primitive_indices[right] % 2);
+                        else
+                            parent_right = true;
+                    } else {
+                        parent_right = false;
+                    }
+                }
+            }
+
+            if (parent_right) {
+                parent = right + internal_offset;
+
+                // set parent left child
+                parents[index] = parent;
+                lowers[parent].i = index;
+                range_lefts[parent] = left;
+
+                // ensure above writes are visible to all threads
+                __threadfence();
+
+                childCount = atomicAdd(&num_children[parent], 1);
+            } else {
+                parent = left + internal_offset - 1;
+
+                // set parent right child
+                parents[index] = parent;
+                uppers[parent].i = index;
+                range_rights[parent] = right;
+
+                // ensure above writes are visible to all threads
+                __threadfence();
+
+                childCount = atomicAdd(&num_children[parent], 1);
+            }
+
+            // if we have are the last thread (such that the parent node is now complete)
+            // then update its bounds and move onto the next parent in the hierarchy
+            if (childCount == 1) {
+                const int left_child = lowers[parent].i;
+                const int right_child = uppers[parent].i;
+
+                vec3 left_lower = vec3(lowers[left_child].x, lowers[left_child].y, lowers[left_child].z);
+
+                vec3 left_upper = vec3(uppers[left_child].x, uppers[left_child].y, uppers[left_child].z);
+
+                vec3 right_lower = vec3(lowers[right_child].x, lowers[right_child].y, lowers[right_child].z);
+
+
+                vec3 right_upper = vec3(uppers[right_child].x, uppers[right_child].y, uppers[right_child].z);
+
+                // bounds_union of child bounds; ensure min on lowers and max on uppers
+                vec3 lower = min(left_lower, right_lower);
+                vec3 upper = max(left_upper, right_upper);
+
+                // write new BVH nodes
+                make_node(lowers + parent, lower, left_child, false);
+                make_node(uppers + parent, upper, right_child, false);
+
+                // move onto processing the parent
+                index = parent;
+            } else {
+                // parent not ready (we are the first child), terminate thread
+                break;
+            }
+        }
+    }
+}
+
+/*
+ * LBVH uses a bottom-up constructor which makes variable-sized leaf nodes more challenging to achieve.
+ * Simply splitting the ordered primitives into uniform groups of size leaf_size will result in poor
+ * quality. Instead, after the hierarchy is built, we convert any intermediate node whose size is
+ * <= leaf_size into a new leaf node. This process is done using the new kernel function called
+ * mark_packed_leaf_nodes .
+ */
+__global__ void mark_packed_leaf_nodes(
+    int n,
+    const int* __restrict__ range_lefts,
+    const int* __restrict__ range_rights,
+    const int* __restrict__ parents,
+    const uint64_t* __restrict__ keys,
+    BVHPackedNodeHalf* __restrict__ lowers,
+    BVHPackedNodeHalf* __restrict__ uppers,
+    const int leaf_size,
+    const int* __restrict__ precomputed_depths
+)
+{
+    int node_index = blockDim.x * blockIdx.x + threadIdx.x;
+    if (node_index < n) {
+        int depth;
+        if (precomputed_depths) {
+            depth = precomputed_depths[node_index];
+        } else {
+            depth = 1;
+            int parent = parents[node_index];
+            while (parent != -1) {
+                parent = parents[parent];
+                depth++;
+            }
+        }
+
+        int left = range_lefts[node_index];
+        int right = range_rights[node_index] + 1;
+
+        bool single_group = true;
+        const uint64_t group_left = keys[left] >> 32;
+        const uint64_t group_right = keys[right - 1] >> 32;
+        single_group = (group_left == group_right);
+
+        if (single_group && (right - left <= leaf_size || depth >= BVH_QUERY_STACK_SIZE)) {
+            lowers[node_index].b = 1;
+            lowers[node_index].i = left;
+            uppers[node_index].i = right;
+        }
+    }
+}
+
+
+CUDA_CALLABLE inline vec3 Vec3Max(const vec3& a, const vec3& b) { return wp::max(a, b); }
+CUDA_CALLABLE inline vec3 Vec3Min(const vec3& a, const vec3& b) { return wp::min(a, b); }
+
+#if defined(__HIP_PLATFORM_AMD__)
+// Deterministic bounds reduction for HIP (avoids vec3 atomics which are not safe/portable on HIP).
+__global__ void compute_block_bounds(
+    const vec3* item_lowers, const vec3* item_uppers, vec3* block_lowers, vec3* block_uppers, int num_items
+)
+{
+    typedef cub::BlockReduce<vec3, WP_BVH_BLOCK_DIM> BlockReduce;
+    __shared__ typename BlockReduce::TempStorage temp_storage;
+
+    const int blockStart = blockDim.x * blockIdx.x;
+    const int numValid = ::min(num_items - blockStart, (int)blockDim.x);
+    const int tid = blockStart + threadIdx.x;
+
+    vec3 lower = vec3(FLT_MAX);
+    vec3 upper = vec3(-FLT_MAX);
+    if (tid < num_items) {
+        lower = item_lowers[tid];
+        upper = item_uppers[tid];
+    }
+
+    vec3 block_upper = BlockReduce(temp_storage).Reduce(upper, Vec3Max, numValid);
+    __syncthreads();
+    vec3 block_lower = BlockReduce(temp_storage).Reduce(lower, Vec3Min, numValid);
+
+    if (threadIdx.x == 0) {
+        block_lowers[blockIdx.x] = block_lower;
+        block_uppers[blockIdx.x] = block_upper;
+    }
+}
+
+// Block size for the final reduction kernel
+#define REDUCE_BLOCK_DIM 256
+
+// Fused final reduction: block bounds -> total bounds + inverse edge lengths.
+// Eliminates the separate compute_total_inv_edges kernel launch.
+__global__ void reduce_block_bounds(
+    const vec3* block_lowers, const vec3* block_uppers, int num_blocks,
+    vec3* total_lower, vec3* total_upper, vec3* total_inv_edges
+)
+{
+    typedef cub::BlockReduce<vec3, REDUCE_BLOCK_DIM> BlockReduce;
+    __shared__ typename BlockReduce::TempStorage temp_storage;
+
+    vec3 lo = vec3(FLT_MAX);
+    vec3 hi = vec3(-FLT_MAX);
+
+    for (int i = threadIdx.x; i < num_blocks; i += blockDim.x) {
+        lo = min(lo, block_lowers[i]);
+        hi = max(hi, block_uppers[i]);
+    }
+
+    vec3 block_upper = BlockReduce(temp_storage).Reduce(hi, Vec3Max);
+    __syncthreads();
+    vec3 block_lower = BlockReduce(temp_storage).Reduce(lo, Vec3Min);
+
+    if (threadIdx.x == 0) {
+        total_lower[0] = block_lower;
+        total_upper[0] = block_upper;
+        if (total_inv_edges) {
+            vec3 edges = block_upper - block_lower + vec3(0.0001f);
+            total_inv_edges[0] = vec3(1.0f / edges[0], 1.0f / edges[1], 1.0f / edges[2]);
+        }
+    }
+}
+#else
+    // Original CUDA version with atomic vec3 operations
+    __global__ void compute_total_bounds(
+        const vec3* item_lowers, const vec3* item_uppers, vec3* total_lower, vec3* total_upper, int num_items
+    )
+    {
+        typedef cub::BlockReduce<vec3, 256> BlockReduce;
+
+        __shared__ typename BlockReduce::TempStorage temp_storage;
+
+        const int blockStart = blockDim.x * blockIdx.x;
+        const int numValid = ::min(num_items - blockStart, blockDim.x);
+
+        const int tid = blockStart + threadIdx.x;
+
+        if (tid < num_items) {
+            vec3 lower = item_lowers[tid];
+            vec3 upper = item_uppers[tid];
+
+            vec3 block_upper = BlockReduce(temp_storage).Reduce(upper, Vec3Max, numValid);
+
+            // sync threads because second reduce uses same temp storage as first
+            __syncthreads();
+
+            vec3 block_lower = BlockReduce(temp_storage).Reduce(lower, Vec3Min, numValid);
+
+            if (threadIdx.x == 0) {
+                // write out block results, expanded by the radius
+                atomic_max(total_upper, block_upper);
+                atomic_min(total_lower, block_lower);
+            }
+        }
+    }
+#endif
+
+// compute inverse edge length, this is just done on the GPU to avoid a CPU->GPU sync point
+__global__ void compute_total_inv_edges(const vec3* total_lower, const vec3* total_upper, vec3* total_inv_edges)
+{
+    vec3 edges = (total_upper[0] - total_lower[0]);
+    edges += vec3(0.0001f);
+
+    total_inv_edges[0] = vec3(1.0f / edges[0], 1.0f / edges[1], 1.0f / edges[2]);
+}
+
+
+// On HIP, constructor / destructor are intentionally empty -- all scratch
+// (including total_lower/upper/inv_edges) is pool-allocated in build().
+#if !defined(__HIP_PLATFORM_AMD__)
+LinearBVHBuilderGPU::LinearBVHBuilderGPU()
+    : stream(wp_cuda_stream_get_current())
+    , indices(NULL)
+    , keys(NULL)
+    , deltas(NULL)
+    , range_lefts(NULL)
+    , range_rights(NULL)
+    , num_children(NULL)
+    , total_lower(NULL)
+    , total_upper(NULL)
+    , total_inv_edges(NULL)
+{
+    total_lower = (vec3*)wp_alloc_device(WP_CURRENT_CONTEXT, sizeof(vec3), "(native:bvh)");
+    total_upper = (vec3*)wp_alloc_device(WP_CURRENT_CONTEXT, sizeof(vec3), "(native:bvh)");
+    total_inv_edges = (vec3*)wp_alloc_device(WP_CURRENT_CONTEXT, sizeof(vec3), "(native:bvh)");
+}
+
+LinearBVHBuilderGPU::~LinearBVHBuilderGPU()
+{
+    free_device_on_stream(WP_CURRENT_CONTEXT, total_lower, stream);
+    free_device_on_stream(WP_CURRENT_CONTEXT, total_upper, stream);
+    free_device_on_stream(WP_CURRENT_CONTEXT, total_inv_edges, stream);
+}
+#endif  // !__HIP_PLATFORM_AMD__
+
+
+#if defined(__HIP_PLATFORM_AMD__)
+void LinearBVHBuilderGPU::build(
+    BVH& bvh, const vec3* item_lowers, const vec3* item_uppers, int num_items, bounds3* total_bounds, int* item_groups
+)
+{
+    constexpr int tree_threads = WP_BVH_BLOCK_DIM;
+
+    auto align_up = [](size_t x, size_t a) -> size_t { return (x + a - 1) & ~(a - 1); };
+    constexpr size_t ALIGN = 256;
+
+    const int nb_bounds = (num_items + WP_BVH_BLOCK_DIM - 1) / WP_BVH_BLOCK_DIM;
+
+    // 30-bit Morton codes in lower bits; group id in upper 32 bits (if present)
+    const int sort_end_bit = item_groups ? 64 : 30;
+
+    // Query radix-sort temp storage requirement so we can include it in the pool
+    size_t sort_temp_bytes = 0;
+    (void)cub::DeviceRadixSort::SortPairs(
+        nullptr, sort_temp_bytes,
+        (const uint64_t*)nullptr, (uint64_t*)nullptr,
+        (const int*)nullptr, (int*)nullptr,
+        num_items, 0, sort_end_bit
+    );
+
+    const size_t sz_indices     = align_up(sizeof(int) * num_items, ALIGN);
+    const size_t sz_keys        = align_up(sizeof(uint64_t) * num_items * 2, ALIGN);  // *2 for cub internal double-buffer
+    const size_t sz_range_lefts = align_up(sizeof(int) * bvh.max_nodes, ALIGN);
+    const size_t sz_range_rights= align_up(sizeof(int) * bvh.max_nodes, ALIGN);
+    const size_t sz_total_lower = align_up(sizeof(vec3), ALIGN);
+    const size_t sz_total_upper = align_up(sizeof(vec3), ALIGN);
+    const size_t sz_inv_edges   = align_up(sizeof(vec3), ALIGN);
+    const size_t sz_blk_lowers  = align_up(sizeof(vec3) * nb_bounds, ALIGN);
+    const size_t sz_blk_uppers  = align_up(sizeof(vec3) * nb_bounds, ALIGN);
+    const size_t sz_max_depth   = align_up(sizeof(int), ALIGN);
+    const size_t sz_sort_temp   = align_up(sort_temp_bytes, ALIGN);
+
+    const size_t pool_bytes = sz_indices + sz_keys + sz_range_lefts + sz_range_rights
+        + sz_total_lower + sz_total_upper + sz_inv_edges + sz_blk_lowers + sz_blk_uppers + sz_max_depth + sz_sort_temp;
+
+    char* pool = (char*)wp_alloc_device(WP_CURRENT_CONTEXT, pool_bytes, "(native:bvh)");
+
+    char* ptr = pool;
+    int*      indices       = (int*)ptr;      ptr += sz_indices;
+    uint64_t* keys          = (uint64_t*)ptr; ptr += sz_keys;
+    int*      range_lefts   = (int*)ptr;      ptr += sz_range_lefts;
+    int*      range_rights  = (int*)ptr;      ptr += sz_range_rights;
+    vec3*     total_lower   = (vec3*)ptr;     ptr += sz_total_lower;
+    vec3*     total_upper   = (vec3*)ptr;     ptr += sz_total_upper;
+    vec3*     total_inv_edges = (vec3*)ptr;   ptr += sz_inv_edges;
+    vec3*     block_lowers  = (vec3*)ptr;     ptr += sz_blk_lowers;
+    vec3*     block_uppers  = (vec3*)ptr;     ptr += sz_blk_uppers;
+    int*      max_depth_dev = (int*)ptr;      ptr += sz_max_depth;
+    void*     sort_temp     = (void*)ptr;     // ptr += sz_sort_temp;
+
+    // COMPUTE TOTAL BOUNDS
+    if (total_bounds) {
+        vec3 edges = (*total_bounds).edges();
+        edges += vec3(0.0001f);
+        vec3 inv_edges = vec3(1.0f / edges[0], 1.0f / edges[1], 1.0f / edges[2]);
+
+        wp_memcpy_h2d(WP_CURRENT_CONTEXT, total_lower, &total_bounds->lower[0], sizeof(vec3));
+        wp_memcpy_h2d(WP_CURRENT_CONTEXT, total_upper, &total_bounds->upper[0], sizeof(vec3));
+        wp_memcpy_h2d(WP_CURRENT_CONTEXT, total_inv_edges, &inv_edges[0], sizeof(vec3));
+    } else {
+        wp_launch_device(
+            WP_CURRENT_CONTEXT, compute_block_bounds, num_items,
+            (item_lowers, item_uppers, block_lowers, block_uppers, num_items)
+        );
+        wp_launch_device(
+            WP_CURRENT_CONTEXT, reduce_block_bounds, 1,
+            (block_lowers, block_uppers, nb_bounds, total_lower, total_upper, total_inv_edges)
+        );
+    }
+
+    // MORTON CODES
+    wp_launch_device(
+        WP_CURRENT_CONTEXT, compute_morton_codes, num_items,
+        (item_lowers, item_uppers, num_items, total_lower, total_inv_edges, indices, keys, item_groups)
+    );
+
+    // rocPRIM requires disjoint input and output ranges for this overload.
+    uint64_t* sorted_keys = keys + num_items;
+    hipStream_t stream = (hipStream_t)wp_cuda_stream_get_current();
+    check_cuda(cub::DeviceRadixSort::SortPairs(
+        sort_temp, sort_temp_bytes, keys, sorted_keys, indices, bvh.primitive_indices, num_items, 0, sort_end_bit, stream
+    ));
+
+    // BUILD TREE TOPOLOGY (Karras-style, deterministic)
+    wp_launch_device(
+        WP_CURRENT_CONTEXT, build_leaves, num_items,
+        (item_lowers, item_uppers, num_items, bvh.primitive_indices, range_lefts, range_rights,
+         bvh.node_lowers, bvh.node_uppers)
+    );
+
+    wp_memset_device(WP_CURRENT_CONTEXT, bvh.node_parents, 0xFF, sizeof(int) * bvh.max_nodes);
+
+    // A single-item tree has no internal nodes, so build_karras_topology (which
+    // only writes *root from the internal node covering [0, n-1]) never sets it.
+    // Seed the root with node 0 -- the lone leaf, which is the root in that case.
+    // For multi-item trees build_karras_topology overwrites this with the true
+    // root index. Without this the root pointer keeps stale bits from the reused
+    // device allocation and traversal/refit dereferences a garbage node index.
+    wp_memset_device(WP_CURRENT_CONTEXT, bvh.root, 0, sizeof(int));
+
+    wp_launch_device(
+        WP_CURRENT_CONTEXT, build_karras_topology, num_items,
+        (num_items, bvh.root, sorted_keys, range_lefts, range_rights, bvh.node_parents, bvh.node_lowers, bvh.node_uppers)
+    );
+
+    // DEPTH-LEVEL REFIT: compute per-node depths, then refit from deepest to shallowest
+    int* node_depths = bvh.node_counts;  // Retain depths for subsequent large-tree refits.
+    wp_memset_device(WP_CURRENT_CONTEXT, max_depth_dev, 0, sizeof(int));
+    wp_launch_device(
+        WP_CURRENT_CONTEXT, compute_node_depths_and_max, bvh.max_nodes,
+        (bvh.max_nodes, bvh.node_parents, node_depths, max_depth_dev, 1024)
+    );
+
+    // Each level consumes a common-prefix bit from the Morton/group key or the index that
+    // breaks ties. Launch the bounded set of levels so graph replay needs no host readback.
+    int index_bits = 0;
+    while ((int64_t(1) << index_bits) < num_items)
+        ++index_bits;
+
+    bvh.max_depth = sort_end_bit + index_bits;
+    for (int depth = bvh.max_depth; depth >= 1; --depth) {
+        wp_launch_device(
+            WP_CURRENT_CONTEXT, refit_nodes_at_depth, num_items - 1,
+            (num_items - 1, num_items, depth, max_depth_dev, node_depths, bvh.node_lowers, bvh.node_uppers)
+        );
+    }
+
+    // PACK SMALL SUB-TREES INTO LEAF NODES (use pre-computed depths to avoid parent-chain walk)
+    int* precomputed_depths = node_depths;
+    wp_launch_device(
+        WP_CURRENT_CONTEXT, mark_packed_leaf_nodes, bvh.max_nodes,
+        (bvh.max_nodes, range_lefts, range_rights, bvh.node_parents, sorted_keys, bvh.node_lowers, bvh.node_uppers,
+         bvh.leaf_size, precomputed_depths)
+    );
+
+    if (!bvh_use_depth_refit(bvh)) {
+        // node_counts held depths during build; zero it once so self-resetting bvh_refit_kernel
+        // does not need a wp_memset_device on every refit.
+        wp_memset_device(WP_CURRENT_CONTEXT, bvh.node_counts, 0, sizeof(int) * bvh.max_nodes);
+    }
+
+    free_device_on_stream(WP_CURRENT_CONTEXT, pool, stream);
+}
+#else
+    void LinearBVHBuilderGPU::build(
+        BVH& bvh,
+        const vec3* item_lowers,
+        const vec3* item_uppers,
+        int num_items,
+        bounds3* total_bounds,
+        int* item_groups
+    )
+    {
+        // allocate temporary memory used during building
+        indices = (int*)wp_alloc_device(WP_CURRENT_CONTEXT, sizeof(int) * num_items * 2, "(native:bvh)");  // *2 for radix sort
+        keys = (uint64_t*)wp_alloc_device(WP_CURRENT_CONTEXT, sizeof(uint64_t) * num_items * 2, "(native:bvh)");  // *2 for radix sort
+        deltas = (int*)wp_alloc_device(
+            WP_CURRENT_CONTEXT, sizeof(int) * num_items, "(native:bvh)"
+        );  // highest differentiating bit between keys for item i and i+1
+        range_lefts = (int*)wp_alloc_device(WP_CURRENT_CONTEXT, sizeof(int) * bvh.max_nodes, "(native:bvh)");
+        range_rights = (int*)wp_alloc_device(WP_CURRENT_CONTEXT, sizeof(int) * bvh.max_nodes, "(native:bvh)");
+        num_children = (int*)wp_alloc_device(WP_CURRENT_CONTEXT, sizeof(int) * bvh.max_nodes, "(native:bvh)");
+
+        // if total bounds supplied by the host then we just
+        // compute our edge length and upload it to the GPU directly
+        if (total_bounds) {
+            // calculate Morton codes
+            vec3 edges = (*total_bounds).edges();
+            edges += vec3(0.0001f);
+
+            vec3 inv_edges = vec3(1.0f / edges[0], 1.0f / edges[1], 1.0f / edges[2]);
+
+            wp_memcpy_h2d(WP_CURRENT_CONTEXT, total_lower, &total_bounds->lower[0], sizeof(vec3));
+            wp_memcpy_h2d(WP_CURRENT_CONTEXT, total_upper, &total_bounds->upper[0], sizeof(vec3));
+            wp_memcpy_h2d(WP_CURRENT_CONTEXT, total_inv_edges, &inv_edges[0], sizeof(vec3));
+        } else {
+            // IEEE-754 bit patterns for ± FLT_MAX
+            constexpr int FLT_MAX_BITS = 0x7f7fffff;
+            constexpr int NEG_FLT_MAX_BITS = 0xff7fffff;
+
+            // total_lower := ( +FLT_MAX, +FLT_MAX, +FLT_MAX )
+            wp_launch_device(
+                WP_CURRENT_CONTEXT, memset_kernel, sizeof(vec3) / 4, ((int*)total_lower, FLT_MAX_BITS, sizeof(vec3) / 4)
+            );
+
+            // total_upper := ( -FLT_MAX, -FLT_MAX, -FLT_MAX )
+            wp_launch_device(
+                WP_CURRENT_CONTEXT, memset_kernel, sizeof(vec3) / 4,
+                ((int*)total_upper, NEG_FLT_MAX_BITS, sizeof(vec3) / 4)
+            );
+
+            // compute the total bounds on the GPU (CUDA version with atomics)
+            wp_launch_device(
+                WP_CURRENT_CONTEXT, compute_total_bounds, num_items,
+                (item_lowers, item_uppers, total_lower, total_upper, num_items)
+            );
+
+            // compute the total edge length
+            wp_launch_device(
+                WP_CURRENT_CONTEXT, compute_total_inv_edges, 1, (total_lower, total_upper, total_inv_edges)
+            );
+        }
+
+        // assign 30-bit Morton code based on the centroid of each triangle and bounds for each leaf
+        wp_launch_device(
+            WP_CURRENT_CONTEXT, compute_morton_codes, num_items,
+            (item_lowers, item_uppers, num_items, total_lower, total_inv_edges, indices, keys, item_groups)
+        );
+
+        // sort items based on Morton key (note the 64-bit sort key includes group in upper 32 bits and morton code in
+        // lower 32 bits)
+        radix_sort_pairs_device(WP_CURRENT_CONTEXT, keys, indices, num_items);
+        wp_memcpy_d2d(WP_CURRENT_CONTEXT, bvh.primitive_indices, indices, sizeof(int) * num_items);
+
+        // calculate deltas between adjacent keys (kept for debugging, not required by Karras builder)
+        wp_launch_device(WP_CURRENT_CONTEXT, compute_key_deltas, num_items, (keys, deltas, num_items - 1));
+
+        // initialize leaf nodes
+        wp_launch_device(
+            WP_CURRENT_CONTEXT, build_leaves, num_items,
+            (item_lowers, item_uppers, num_items, indices, range_lefts, range_rights, bvh.node_lowers, bvh.node_uppers)
+        );
+
+        // Original CUDA version with atomics-based hierarchy builder
+        // reset children count, this is our atomic counter so we know when an internal node is complete
+        wp_memset_device(WP_CURRENT_CONTEXT, num_children, 0, sizeof(int) * bvh.max_nodes);
+
+        // build the tree and internal node bounds
+        wp_launch_device(
+            WP_CURRENT_CONTEXT, build_hierarchy, num_items,
+            (num_items, bvh.root, deltas, keys, num_children, bvh.primitive_indices, range_lefts, range_rights,
+             bvh.node_parents, bvh.node_lowers, bvh.node_uppers)
+        );
+
+        wp_launch_device(
+            WP_CURRENT_CONTEXT, mark_packed_leaf_nodes, bvh.max_nodes,
+            (bvh.max_nodes, range_lefts, range_rights, bvh.node_parents, keys, bvh.node_lowers, bvh.node_uppers,
+             bvh.leaf_size, (const int*)nullptr)
+        );
+
+
+        // free temporary memory
+        free_device_on_stream(WP_CURRENT_CONTEXT, indices, stream);
+        free_device_on_stream(WP_CURRENT_CONTEXT, keys, stream);
+        free_device_on_stream(WP_CURRENT_CONTEXT, deltas, stream);
+
+        free_device_on_stream(WP_CURRENT_CONTEXT, range_lefts, stream);
+        free_device_on_stream(WP_CURRENT_CONTEXT, range_rights, stream);
+        free_device_on_stream(WP_CURRENT_CONTEXT, num_children, stream);
+    }
+#endif
+// buffer_size is the number of T, not the number of bytes
+template <typename T> T* make_device_buffer_of(void* context, T* host_buffer, size_t buffer_size)
+{
+    T* device_buffer = (T*)wp_alloc_device(context, sizeof(T) * buffer_size, "(native:bvh)");
+    ;
+    wp_memcpy_h2d(context, device_buffer, host_buffer, sizeof(T) * buffer_size);
+
+    return device_buffer;
+}
+
+void copy_host_tree_to_device(void* context, BVH& bvh_host, BVH& bvh_device_on_host)
+{
+    // Skip the reorder for cuBQL trees: it scrambles cuBQL's natural
+    // contiguous child-pair layout (root at 0, children at offset/offset+1)
+    // and hurts ray traversal cache behaviour. Grouped BVHs are already
+    // reordered by the builder so they don't need it either.
+    if (!bvh_host.item_groups && bvh_host.constructor_type != BVH_CONSTRUCTOR_CUBQL) {
+        reorder_top_down_bvh(bvh_host);
+    }
+
+    bvh_device_on_host.num_nodes = bvh_host.num_nodes;
+    bvh_device_on_host.num_leaf_nodes = bvh_host.num_leaf_nodes;
+    bvh_device_on_host.max_nodes = bvh_host.max_nodes;
+    bvh_device_on_host.num_items = bvh_host.num_items;
+    bvh_device_on_host.max_depth = bvh_host.max_depth;
+    bvh_device_on_host.leaf_size = bvh_host.leaf_size;
+    bvh_device_on_host.constructor_type = bvh_host.constructor_type;
+
+    bvh_device_on_host.root = (int*)wp_alloc_device(context, sizeof(int), "(native:bvh)");
+    wp_memcpy_h2d(context, bvh_device_on_host.root, bvh_host.root, sizeof(int));
+    bvh_device_on_host.context = context;
+
+    bvh_device_on_host.node_lowers = make_device_buffer_of(context, bvh_host.node_lowers, bvh_host.max_nodes);
+    bvh_device_on_host.node_uppers = make_device_buffer_of(context, bvh_host.node_uppers, bvh_host.max_nodes);
+    bvh_device_on_host.node_parents = make_device_buffer_of(context, bvh_host.node_parents, bvh_host.max_nodes);
+    bvh_device_on_host.primitive_indices
+        = make_device_buffer_of(context, bvh_host.primitive_indices, bvh_host.num_items);
+}
+
+// create in-place given existing descriptor
+void bvh_create_device(
+    void* context,
+    vec3* lowers,
+    vec3* uppers,
+    int num_items,
+    int constructor_type,
+    int* groups,
+    int leaf_size,
+    BVH& bvh_device_on_host
+)
+{
+    ContextGuard guard(context);
+    if (constructor_type == BVH_CONSTRUCTOR_CUBQL) {
+        if (groups) {
+            wp::set_error_string("Warp error: grouped BVHs are not supported with cuBQL construction");
+            memset(&bvh_device_on_host, 0, sizeof(BVH));
+            return;
+        }
+        cubql_bvh_create_device(context, lowers, uppers, num_items, leaf_size, bvh_device_on_host);
+        bvh_device_on_host.constructor_type = constructor_type;
+#if defined(__HIP_PLATFORM_AMD__)
+        if (bvh_device_on_host.node_counts && bvh_device_on_host.max_nodes > 0) {
+            wp_memset_device(
+                WP_CURRENT_CONTEXT, bvh_device_on_host.node_counts, 0, sizeof(int) * bvh_device_on_host.max_nodes
+            );
+        }
+#endif
+        return;
+    }
+
+    if (constructor_type == BVH_CONSTRUCTOR_SAH || constructor_type == BVH_CONSTRUCTOR_MEDIAN)
+    // CPU based constructors
+    {
+        // copy bounds back to CPU
+        std::vector<vec3> lowers_host(num_items);
+        std::vector<vec3> uppers_host(num_items);
+        wp_memcpy_d2h(WP_CURRENT_CONTEXT, lowers_host.data(), lowers, sizeof(vec3) * num_items);
+        wp_memcpy_d2h(WP_CURRENT_CONTEXT, uppers_host.data(), uppers, sizeof(vec3) * num_items);
+
+        // copy groups back to CPU (if exists)
+        std::vector<int> groups_host(num_items);
+        int* groups_host_ptr = nullptr;
+        if (groups) {
+            wp_memcpy_d2h(WP_CURRENT_CONTEXT, groups_host.data(), groups, sizeof(int) * num_items);
+            groups_host_ptr = groups_host.data();
+        }
+
+        // run CPU based constructor
+        wp::BVH bvh_host;
+        wp::bvh_create_host(
+            lowers_host.data(), uppers_host.data(), num_items, constructor_type, groups_host_ptr, leaf_size, bvh_host
+        );
+
+        // copy host tree to device
+        wp::copy_host_tree_to_device(WP_CURRENT_CONTEXT, bvh_host, bvh_device_on_host);
+        // replace host bounds with device bounds
+        bvh_device_on_host.item_lowers = lowers;
+        bvh_device_on_host.item_uppers = uppers;
+        bvh_device_on_host.item_groups = groups;
+        bvh_device_on_host.constructor_type = constructor_type;
+        // node_counts is not allocated for host tree
+        bvh_device_on_host.node_counts
+            = (int*)wp_alloc_device(WP_CURRENT_CONTEXT, sizeof(int) * bvh_device_on_host.max_nodes, "(native:bvh)");
+#if defined(__HIP_PLATFORM_AMD__)
+        // Host builders can leave unused nodes at the end of the allocation; zero node_counts
+        // unconditionally (depth refit overwrites used nodes with depths; self-resetting bottom-up
+        // refit requires all counters to start at 0).
+        wp_memset_device(
+            WP_CURRENT_CONTEXT, bvh_device_on_host.node_counts, 0, sizeof(int) * bvh_device_on_host.max_nodes
+        );
+        if (bvh_use_depth_refit(bvh_device_on_host)) {
+            wp_launch_device(
+                WP_CURRENT_CONTEXT, compute_node_depths_and_max, bvh_device_on_host.num_nodes,
+                (bvh_device_on_host.num_nodes, bvh_device_on_host.node_parents, bvh_device_on_host.node_counts, nullptr,
+                 bvh_device_on_host.num_nodes)
+            );
+        }
+#endif
+        wp::bvh_destroy_host(bvh_host);
+    } else if (constructor_type == BVH_CONSTRUCTOR_LBVH) {
+        bvh_device_on_host.leaf_size = leaf_size;
+        bvh_device_on_host.num_items = num_items;
+        bvh_device_on_host.max_nodes = 2 * num_items - 1;
+        bvh_device_on_host.num_leaf_nodes = num_items;
+        bvh_device_on_host.node_lowers = (BVHPackedNodeHalf*)wp_alloc_device(
+            WP_CURRENT_CONTEXT, sizeof(BVHPackedNodeHalf) * bvh_device_on_host.max_nodes, "(native:bvh)"
+        );
+        wp_memset_device(
+            WP_CURRENT_CONTEXT, bvh_device_on_host.node_lowers, 0,
+            sizeof(BVHPackedNodeHalf) * bvh_device_on_host.max_nodes
+        );
+        bvh_device_on_host.node_uppers = (BVHPackedNodeHalf*)wp_alloc_device(
+            WP_CURRENT_CONTEXT, sizeof(BVHPackedNodeHalf) * bvh_device_on_host.max_nodes, "(native:bvh)"
+        );
+        wp_memset_device(
+            WP_CURRENT_CONTEXT, bvh_device_on_host.node_uppers, 0,
+            sizeof(BVHPackedNodeHalf) * bvh_device_on_host.max_nodes
+        );
+        bvh_device_on_host.node_parents
+            = (int*)wp_alloc_device(WP_CURRENT_CONTEXT, sizeof(int) * bvh_device_on_host.max_nodes, "(native:bvh)");
+        bvh_device_on_host.node_counts
+            = (int*)wp_alloc_device(WP_CURRENT_CONTEXT, sizeof(int) * bvh_device_on_host.max_nodes, "(native:bvh)");
+        bvh_device_on_host.root = (int*)wp_alloc_device(WP_CURRENT_CONTEXT, sizeof(int), "(native:bvh)");
+        bvh_device_on_host.primitive_indices
+            = (int*)wp_alloc_device(WP_CURRENT_CONTEXT, sizeof(int) * num_items, "(native:bvh)");
+        bvh_device_on_host.item_lowers = lowers;
+        bvh_device_on_host.item_uppers = uppers;
+        bvh_device_on_host.item_groups = groups;
+        bvh_device_on_host.context = context ? context : wp_cuda_context_get_current();
+        bvh_device_on_host.constructor_type = constructor_type;
+
+        LinearBVHBuilderGPU builder;
+        builder.build(bvh_device_on_host, lowers, uppers, num_items, NULL, groups);
+    } else {
+        printf(
+            "Unrecognized Constructor type: %d! For GPU constructor it should be SAH (0), Median (1), or LBVH (2)!\n",
+            constructor_type
+        );
+    }
+}
+
+void bvh_destroy_device(BVH& bvh)
+{
+    ContextGuard guard(bvh.context);
+
+    wp_free_device(WP_CURRENT_CONTEXT, bvh.node_lowers);
+    bvh.node_lowers = NULL;
+    wp_free_device(WP_CURRENT_CONTEXT, bvh.node_uppers);
+    bvh.node_uppers = NULL;
+    wp_free_device(WP_CURRENT_CONTEXT, bvh.node_parents);
+    bvh.node_parents = NULL;
+    wp_free_device(WP_CURRENT_CONTEXT, bvh.node_counts);
+    bvh.node_counts = NULL;
+    wp_free_device(WP_CURRENT_CONTEXT, bvh.primitive_indices);
+    bvh.primitive_indices = NULL;
+    wp_free_device(WP_CURRENT_CONTEXT, bvh.root);
+    bvh.root = NULL;
+}
+
+#if defined(__HIP_PLATFORM_AMD__)
+bool bvh_use_depth_refit(const BVH& bvh)
+{
+    // cuBQL does not retain node depths. On gfx1201 the bottom-up refit also wins for
+    // large trees, both for plain bounds and for winding-number meshes.
+    const char* arch = wp_cuda_device_get_arch(wp_cuda_context_get_device_ordinal(bvh.context));
+    return bvh.constructor_type != BVH_CONSTRUCTOR_CUBQL && (!arch || std::strncmp(arch, "gfx1201", 7) != 0);
+}
+
+int bvh_refit_max_depth(const BVH& bvh)
+{
+    int index_bits = 0;
+    while ((1ll << index_bits) < bvh.num_items)
+        index_bits++;
+    // the depth of a host-built tree, or the bound of the tree an in-place rebuild may have made of it; leaves are one
+    // level deeper than the internal nodes
+    return std::max(bvh.max_depth, (bvh.item_groups ? 64 : 30) + index_bits) + 1;
+}
+#endif
+
+void bvh_refit_device(BVH& bvh)
+{
+    ContextGuard guard(bvh.context);
+
+    if (!bvh.node_lowers || !bvh.node_uppers || !bvh.node_parents || !bvh.node_counts || !bvh.primitive_indices
+        || bvh.num_leaf_nodes <= 0) {
+        return;
+    }
+
+#if defined(__HIP_PLATFORM_AMD__)
+    // On AMD GPUs the bottom-up walk's per-node __threadfence() dominates on large trees; refit one depth level at a
+    // time there instead. Its launch count (fixed, so the refit stays capturable) costs more than the walk on small
+    // trees. cuBQL trees keep no node depths, so they take the walk.
+    if (bvh.num_leaf_nodes >= 32768 && bvh_use_depth_refit(bvh)) {
+        for (int depth = bvh_refit_max_depth(bvh); depth >= 1; depth--) {
+            wp_launch_device(
+                WP_CURRENT_CONTEXT, refit_tree_at_depth, bvh.max_nodes,
+                (bvh.max_nodes, depth, bvh.node_counts, bvh.node_parents, bvh.primitive_indices, bvh.item_lowers,
+                 bvh.item_uppers, bvh.node_lowers, bvh.node_uppers)
+            );
+        }
+        return;
+    }
+    // When depth refit is enabled (non-gfx1201), node_counts may hold depths from build() for small trees,
+    // so clear child counters before the walk. On gfx1201 (!bvh_use_depth_refit), node_counts is zeroed
+    // once at creation/rebuild and self-reset by bvh_refit_kernel.
+    if (bvh_use_depth_refit(bvh)) {
+        wp_memset_device(WP_CURRENT_CONTEXT, bvh.node_counts, 0, sizeof(int) * bvh.max_nodes);
+    }
+#else
+    // clear child counters
+    wp_memset_device(WP_CURRENT_CONTEXT, bvh.node_counts, 0, sizeof(int) * bvh.max_nodes);
+#endif
+    wp_launch_device(
+        WP_CURRENT_CONTEXT, bvh_refit_kernel, bvh.num_leaf_nodes,
+        (bvh.num_leaf_nodes, bvh.node_parents, bvh.node_counts, bvh.primitive_indices, bvh.node_lowers, bvh.node_uppers,
+         bvh.item_lowers, bvh.item_uppers)
+    );
+}
+
+void bvh_rebuild_device(BVH& bvh)
+{
+    ContextGuard guard(bvh.context);
+
+    if (bvh.constructor_type == BVH_CONSTRUCTOR_CUBQL) {
+        cubql_bvh_rebuild_device(bvh);
+        bvh.constructor_type = BVH_CONSTRUCTOR_CUBQL;
+#if defined(__HIP_PLATFORM_AMD__)
+        if (bvh.node_counts && bvh.max_nodes > 0) {
+            wp_memset_device(WP_CURRENT_CONTEXT, bvh.node_counts, 0, sizeof(int) * bvh.max_nodes);
+        }
+#endif
+        return;
+    }
+
+    LinearBVHBuilderGPU builder;
+    builder.build(bvh, bvh.item_lowers, bvh.item_uppers, bvh.num_items, NULL, bvh.item_groups);
+    bvh.constructor_type = BVH_CONSTRUCTOR_LBVH;
+}
+
+
+}  // namespace wp
+
+
+void wp_bvh_refit_device(uint64_t id)
+{
+    wp::BVH bvh;
+    if (bvh_get_descriptor(id, bvh)) {
+        ContextGuard guard(bvh.context);
+
+        wp::bvh_refit_device(bvh);
+    }
+}
+
+void wp_bvh_rebuild_device(uint64_t id)
+{
+    wp::BVH bvh;
+    if (bvh_get_descriptor(id, bvh)) {
+        ContextGuard guard(bvh.context);
+
+        // A cuBQL rebuild reallocates the device buffers, so the BVH struct (pointers
+        // and sizes) changes; an in-place LBVH rebuild reuses its buffers, leaving the
+        // struct unchanged.
+        const bool was_cubql = (bvh.constructor_type == BVH_CONSTRUCTOR_CUBQL);
+
+        wp::bvh_rebuild_device(bvh);
+
+        // Refresh the host-side descriptor in case any fields changed.
+        wp::bvh_add_descriptor(id, bvh);
+
+        // Only the cuBQL path needs the device-side descriptor refreshed. The host->device
+        // copy of pageable memory is not CUDA-graph-capture safe, so we must skip it for the
+        // in-place LBVH rebuild to keep grouped/LBVH rebuilds capture-safe (its device struct
+        // is unchanged anyway).
+        if (was_cubql) {
+            wp_memcpy_h2d(WP_CURRENT_CONTEXT, (void*)id, &bvh, sizeof(wp::BVH));
+        }
+    }
+}
+
+/*
+ * Since we don't even know the number of true leaf nodes, never mention where they are, we will launch
+ * the num_items threads, which are identical to the number of leaf nodes in the original tree. The
+ * refitting threads will start from the nodes corresponding to the original leaf nodes, which might be
+ * muted. However, the muted leaf nodes will still have the pointer to their parents, thus the up-tracing
+ * can still work. We will only compute the bounding box of a leaf node if its parent is not a leaf node.
+ */
+uint64_t wp_bvh_create_device(
+    void* context, wp::vec3* lowers, wp::vec3* uppers, int num_items, int constructor_type, int* groups, int leaf_size
+)
+{
+    WP_CHECK_DEVICE_WORK(context, 0);
+    ContextGuard guard(context);
+    wp::BVH bvh_device_on_host;
+    wp::BVH* bvh_device_ptr = nullptr;
+
+    wp::bvh_create_device(
+        WP_CURRENT_CONTEXT, lowers, uppers, num_items, constructor_type, groups, leaf_size, bvh_device_on_host
+    );
+
+    if (!bvh_device_on_host.node_lowers && num_items > 0) {
+        return 0;
+    }
+
+    // create device-side BVH descriptor
+    bvh_device_ptr = (wp::BVH*)wp_alloc_device(WP_CURRENT_CONTEXT, sizeof(wp::BVH), "(native:bvh)");
+    wp_memcpy_h2d(WP_CURRENT_CONTEXT, bvh_device_ptr, &bvh_device_on_host, sizeof(wp::BVH));
+
+    uint64_t bvh_id = (uint64_t)bvh_device_ptr;
+    wp::bvh_add_descriptor(bvh_id, bvh_device_on_host);
+    return bvh_id;
+}
+
+
+void wp_bvh_destroy_device(uint64_t id)
+{
+    wp::BVH bvh;
+    if (wp::bvh_get_descriptor(id, bvh)) {
+        wp::bvh_destroy_device(bvh);
+        wp::bvh_rem_descriptor(id);
+
+        // free descriptor
+        wp_free_device(WP_CURRENT_CONTEXT, (void*)id);
+    }
+}

@@ -1,0 +1,1 @@
+Improve strict FP32 sparse Gram matrix accumulation on gfx1201 for adjacent four-row groups with identical 15-column support. The HIP launcher selects this path for disjoint, locally owned dense arrays and preserves the original per-lane atomic update order.

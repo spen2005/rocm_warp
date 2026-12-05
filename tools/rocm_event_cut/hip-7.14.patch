@@ -1,0 +1,155 @@
+diff --git a/projects/clr/hipamd/src/hip_event.cpp b/projects/clr/hipamd/src/hip_event.cpp
+index 353bf79b9c..ae96881560 100644
+--- a/projects/clr/hipamd/src/hip_event.cpp
++++ b/projects/clr/hipamd/src/hip_event.cpp
+@@ -81,10 +81,9 @@ bool EventDD::awaitEventCompletion() {
+
+ // ================================================================================================
+ hipError_t Event::elapsedTime(Event& eStop, float& ms) {
+-  std::scoped_lock startLock(lock_);
+-
+   // Handle same event case
+   if (this == &eStop) {
++    std::scoped_lock lock(lock_);
+     if (event_ == nullptr || (flags_ & hipEventDisableTiming)) {
+       return hipErrorInvalidHandle;
+     }
+@@ -92,7 +91,7 @@ hipError_t Event::elapsedTime(Event& eStop, float& ms) {
+     return ready() ? hipSuccess : hipErrorNotReady;
+   }
+
+-  std::scoped_lock stopLock(eStop.lock());
++  std::scoped_lock bothLocks(lock_, eStop.lock());
+
+   // Validate events
+   if (event_ == nullptr || eStop.event() == nullptr) {
+@@ -107,7 +106,10 @@ hipError_t Event::elapsedTime(Event& eStop, float& ms) {
+
+   constexpr float kNsToMs = 1.0f / 1000000.0f;
+
+-  if (event_ == eStop.event_) {
++  const auto* marker = event_ == eStop.event_
++                           ? dynamic_cast<const hip::EventMarker*>(&event_->command())
++                           : nullptr;
++  if (event_ == eStop.event_ && !(marker && marker->isSharedGraphCut())) {
+     // Events are the same, which indicates the stream is empty and likely
+     // eventRecord is called on another stream. For such cases insert and measure a marker.
+     auto* command = new amd::Marker(*event_->command().queue(), kMarkerDisableFlush);
+diff --git a/projects/clr/hipamd/src/hip_event.hpp b/projects/clr/hipamd/src/hip_event.hpp
+index 5b295322a4..b40090d2df 100644
+--- a/projects/clr/hipamd/src/hip_event.hpp
++++ b/projects/clr/hipamd/src/hip_event.hpp
+@@ -73,7 +73,11 @@ typedef struct ihipIpcEventShmem_s {
+ } ihipIpcEventShmem_t;
+
+ class EventMarker : public amd::Marker {
++  bool shared_graph_cut_ = false;
++
+  public:
++  void markSharedGraphCut() { shared_graph_cut_ = true; }
++  bool isSharedGraphCut() const { return shared_graph_cut_; }
+   EventMarker(amd::HostQueue& stream, bool disableFlush, bool markerTs = false,
+               int32_t scope = amd::Device::kCacheStateInvalid, bool batch_flush = true,
+               bool enable_profiling = true)
+diff --git a/projects/clr/hipamd/src/hip_graph_internal.cpp b/projects/clr/hipamd/src/hip_graph_internal.cpp
+index ab87803f75..481d5090c9 100644
+--- a/projects/clr/hipamd/src/hip_graph_internal.cpp
++++ b/projects/clr/hipamd/src/hip_graph_internal.cpp
+@@ -6,6 +6,9 @@
+
+ #include "hip_graph_internal.hpp"
+
++#include <array>
++#include <new>
++
+ #define CASE_STRING(X, C)                                                                          \
+   case X:                                                                                          \
+     case_string = #C;                                                                              \
+@@ -2010,6 +2013,70 @@ amd::Command* GraphExec::EnqueueSegmentedGraph(hip::Stream* launch_stream,
+ }
+
+ // ================================================================================================
++// The caller is in the uncaptured portion of a single-stream graph segment.
++// Event objects remain independent. Each launch has its own profiled marker.
++static size_t EnqueueSharedGraphCut(const std::vector<Node>& nodes, size_t first,
++                                    const std::vector<bool>& captured, hip::Stream* stream,
++                                    hipError_t& status) {
++  if (first + 1 >= nodes.size() || nodes.size() != captured.size() ||
++      nodes[first + 1]->GetType() != hipGraphNodeTypeEventRecord) return 0;
++
++  // Bound replay bookkeeping. Long runs are handled as several independent cuts.
++  constexpr size_t kMaxEvents = 16;
++  std::array<Event*, kMaxEvents> events{};
++  size_t count = 0;
++  for (size_t i = first; i < nodes.size() && count < events.size(); ++i) {
++    auto* node = nodes[i];
++    if (captured[i] || !node->GetEnabled() || node->GetType() != hipGraphNodeTypeEventRecord) break;
++    if (i != first) {
++      auto* prev = nodes[i - 1];
++      if (prev->GetOutDegree() != 1 || prev->GetEdges()[0] != node ||
++          node->GetInDegree() != 1 || node->GetDependencies()[0] != prev) break;
++    }
++    hipEvent_t handle = nullptr;
++    static_cast<GraphEventRecordNode*>(node)->GetParams(&handle);
++    auto* event = reinterpret_cast<Event*>(handle);
++    if (!event || event->flags() != hipEventDefault || event->deviceId() != stream->DeviceId() ||
++        std::find(events.begin(), events.begin() + count, event) != events.begin() + count) break;
++    events[count++] = event;
++  }
++  if (count < 2) return 0;
++
++  auto ordered = events;
++  std::sort(ordered.begin(), ordered.begin() + count, std::less<Event*>{});
++  std::array<std::unique_lock<std::recursive_mutex>, kMaxEvents> locks;
++  for (size_t n = 0; n < count; ++n) {
++    locks[n] = std::unique_lock<std::recursive_mutex>(ordered[n]->lock());
++  }
++
++  Node leader = nodes[first];
++  leader->SetStream(stream);
++  try {
++    // No command-vector allocations may occur after the first handle is published.
++    for (size_t n = 1; n < count; ++n) {
++      nodes[first + n]->GetCommands().reserve(1);
++    }
++    status = leader->CreateCommand(stream);
++  } catch (const std::bad_alloc&) {
++    status = hipErrorOutOfMemory;
++    return 0;
++  }
++  if (status != hipSuccess) return 0;
++  auto* cmd = static_cast<EventMarker*>(leader->GetCommands()[0]);
++  cmd->markSharedGraphCut();
++  // The original command reference is transferred into the first event.
++  // Its handle remains locked until all following handles own their references.
++  status = events.front()->enqueueRecordCommand(stream, cmd);
++  if (status != hipSuccess) return 0;
++  for (size_t n = 1; n < count; ++n) {
++    auto* node = nodes[first + n];
++    node->SetStream(stream);
++    node->GetCommands().assign(1, cmd);
++    events[n]->BindCommand(*cmd);
++  }
++  return count;
++}
++
+ // Graph segment to queue dispatch matching
+ hipError_t GraphExec::EnqueueSegment(const Segment& segment, hip::Stream* stream,
+                                      amd::AccumulateCommand* accumulate) {
+@@ -2173,6 +2240,16 @@ hipError_t GraphExec::EnqueueSegment(const Segment& segment, hip::Stream* stream
+         node->stream_id_ = stream->GetStreamId();
+         node->hw_queue_id_ = stream->getQueueID();
+       }
++      if (AMD_DIRECT_DISPATCH && max_streams_ == 1 && !DEBUG_HIP_GRAPH_DOT_PRINT &&
++          node->GetType() == hipGraphNodeTypeEventRecord && segBatch) {
++        const size_t count = EnqueueSharedGraphCut(segment.nodes, i, segBatch->node_capture_status,
++                                                   stream, status);
++        if (status != hipSuccess) return status;
++        if (count) {
++          i += count - 1;
++          continue;
++        }
++      }
+       node->SetStream(stream);
+       status = node->CreateCommand(node->GetQueue());
+       if (status != hipSuccess) return status;

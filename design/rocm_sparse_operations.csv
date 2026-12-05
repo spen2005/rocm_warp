@@ -1,0 +1,7 @@
+operation,exact_vs_numpy,reference_cpu_median_us,amd_1.15_median_us,amd_1.21_median_us,amd_1.21_over_1.15_elapsed,limitation
+bsr_from_triplets,yes,130.55,2410.95,2404.49,0.997,Shared R9700
+bsr_copy,yes,201.6,1554.86,1853.23,1.192,Shared R9700
+bsr_transposed,yes,122.02,1906.97,1351.37,0.709,Shared R9700
+bsr_axpy,yes,725.75,2053.27,2625.66,1.279,Shared R9700
+bsr_mv,yes,50.7,208.49,174.21,0.836,Shared R9700
+bsr_mm,yes,436.08,,5454.39,,AMD 1.15 failed to launch _bsr_mm_list_coeffs on R9700 (HIP error 401)
