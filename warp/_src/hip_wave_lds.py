@@ -50,6 +50,177 @@ def _eligible_common(adj, options) -> bool:
     return True
 
 
+def _rewrite_wave_lds_csr_transpose(adj, rewritten: str) -> tuple[str, bool]:
+    """Rewrite a trailing CSR transpose-SpMV loop inside a wave-owned LDS kernel
+    into a converged wave32-cooperative coalesced loop.
+
+    Matches loops of the form:
+        for i in range(rownnz):
+            s = rowadr + i
+            col = col_arr[[w,] s]
+            val = val_arr[w, s] * scale
+            wp_lds_accum.add(col, val)
+    where `w` is `_wave_world` (wave-uniform).
+    """
+    arg_info: dict[str, tuple[int, object]] = {}
+    for arg in adj.args:
+        if matches_array_class(arg.type, array):
+            arg_info[arg.emit()] = (arg.type.ndim, arg.type.dtype)
+
+    fwd_marker = "// forward"
+    fwd_pos = rewritten.find(fwd_marker)
+    if fwd_pos < 0:
+        return rewritten, False
+    decl_part = rewritten[: fwd_pos + len(fwd_marker)]
+    exec_part = rewritten[fwd_pos + len(fwd_marker) :]
+
+    ws = r"(?:\s*(?://[^\n]*|#[^\n]*)?\n)*\s*"
+    ident = r"var_[a-zA-Z0-9_]+"
+
+    loop_wrappers = [
+        (
+            r"(?P<rng>var_\d+)\s*=\s*wp::range\((?P<nnz>" + ident + r")\);"
+            + ws
+            + r"while\s*\(\s*wp::iter_cmp\((?P=rng)\)\s*\)\s*\{"
+            + ws
+            + r"(?P<k>var_\d+)\s*=\s*wp::iter_next\((?P=rng)\);",
+            ws + r"\}",
+        ),
+        (
+            r"(?P<rng>var_\d+)\s*=\s*wp::range\((?P<nnz>" + ident + r")\);"
+            + ws
+            + r"start_for_(?P<lid>\d+):;"
+            + ws
+            + r"if\s*\(iter_cmp\((?P=rng)\)\s*==\s*0\)\s*goto\s+end_for_(?P=lid);"
+            + ws
+            + r"(?P<k>var_\d+)\s*=\s*wp::iter_next\((?P=rng)\);",
+            ws + r"goto\s+start_for_(?P=lid);" + ws + r"end_for_(?P=lid):;",
+        ),
+    ]
+
+    body_pat = (
+        ws
+        + r"(?P<s>var_\d+)\s*=\s*wp::add\((?P<rowadr>" + ident + r"),\s*(?P=k)\);"
+        + ws
+        + r"(?P<ci_ptr>var_\d+)\s*=\s*wp::address\((?P<col_arr>" + ident + r"),\s*(?:(?P<cw>" + ident + r"),\s*)?(?P=s)\);"
+        + ws
+        + r"(?P<ci_ld>var_\d+)\s*=\s*wp::load\((?P=ci_ptr)(?:,\s*(?P=col_arr),\s*var_\d+)?\);"
+        + ws
+        + r"(?:(?P<ci_cp>var_\d+)\s*=\s*wp::copy\((?P=ci_ld)\);" + ws + r")?"
+        + r"(?P<vi_ptr>var_\d+)\s*=\s*wp::address\((?P<val_arr>" + ident + r"),\s*(?P<w>" + ident + r"),\s*(?P=s)\);"
+        + ws
+        + r"(?P<vi_ld>var_\d+)\s*=\s*wp::load\((?P=vi_ptr)(?:,\s*(?P=val_arr),\s*var_\d+)?\);"
+        + ws
+        + r"(?P<prod>var_\d+)\s*=\s*wp::mul\((?P<mul_a>" + ident + r"),\s*(?P<mul_b>" + ident + r")\);"
+        + ws
+        + r"(?:var_\d+\s*=\s*wp::view\([^;]*\);" + ws + r")?"
+        + r"wp_lds_accum\.add\(\s*(?:(?P=ci_cp)|(?P=ci_ld))\s*,\s*(?P=prod)\s*\);"
+    )
+
+    m = None
+    for hdr, ftr in loop_wrappers:
+        pat = re.compile(r"(?P<full>" + hdr + body_pat + ftr + r")" + ws + r"$")
+        cand = pat.search(exec_part)
+        if cand is not None:
+            m = cand
+            break
+
+    if m is None:
+        return rewritten, False
+
+    col_arr = m.group("col_arr")
+    val_arr = m.group("val_arr")
+    w = m.group("w")
+    cw = m.group("cw")
+    vi_ld = m.group("vi_ld")
+    mul_a = m.group("mul_a")
+    mul_b = m.group("mul_b")
+    if mul_a == vi_ld:
+        scale = mul_b
+    elif mul_b == vi_ld:
+        scale = mul_a
+    else:
+        return rewritten, False
+
+    if cw is not None and cw != w:
+        return rewritten, False
+    col_is_2d = cw is not None
+    expected_col = (2, int32) if col_is_2d else (1, int32)
+    if arg_info.get(col_arr) != expected_col or arg_info.get(val_arr) != (2, float32):
+        return rewritten, False
+
+    nnz = m.group("nnz")
+    rowadr = m.group("rowadr")
+    orig_loop = m.group("full")
+    preamble = exec_part[: m.start()]
+
+    # Verify `w` is the exact variable bound to `_wave_world` and not reassigned in preamble.
+    preamble_code = "\n".join(line.split("//", 1)[0] for line in preamble.splitlines())
+    if f"{w} = _wave_world;" not in preamble_code:
+        return rewritten, False
+    w_defs = re.findall(rf"\b{re.escape(w)}\s*=|\bwp::assign\(\s*{re.escape(w)}\s*,", preamble_code)
+    if len(w_defs) != 1:
+        return rewritten, False
+
+    if col_is_2d:
+        col_stride_chk = (
+            f"{col_arr}.strides[1] == 4 && {col_arr}.strides[0] >= 0 && (({col_arr}.strides[0] & 3) == 0)"
+        )
+        col_base_decl = (
+            f"        const size_t _ci_s0 = static_cast<size_t>({col_arr}.strides[0]) >> 2;\n"
+            f"        const wp::int32* __restrict__ _ci_base = {col_arr}.data + static_cast<size_t>(_wave_world) * _ci_s0;\n"
+        )
+    else:
+        col_stride_chk = f"{col_arr}.strides[0] == 4"
+        col_base_decl = f"        const wp::int32* __restrict__ _ci_base = {col_arr}.data;\n"
+
+    loop_body = (
+        "    for (int _wave_base = 0; _wave_base < dim.shape[1]; _wave_base += 32) {\n"
+        "        const int _wave_col = _wave_base + static_cast<int>(threadIdx.x & 31u);\n"
+        "        const bool _wave_col_valid = (_wave_col < dim.shape[1]);\n"
+        "        int _csr_nnz = 0;\n"
+        "        int _csr_rowadr = 0;\n"
+        "        wp::float32 _csr_scale = 0.0f;\n"
+        "        {\n"
+        + decl_part
+        + "\n        if (_wave_col_valid) {\n"
+        + preamble
+        + f"\n            _csr_nnz = {nnz};\n"
+        + f"            _csr_rowadr = {rowadr};\n"
+        + f"            _csr_scale = {scale};\n"
+        + "            if (!("
+        + col_stride_chk
+        + f" && {val_arr}.strides[1] == 4 && {val_arr}.strides[0] >= 0 && (({val_arr}.strides[0] & 3) == 0))) {{\n"
+        + orig_loop
+        + "\n                _csr_nnz = 0;\n"
+        + "            }\n"
+        + "            _wave_col_next:;\n"
+        + "        }\n"
+        + "        }\n"
+        + "        unsigned int _csr_mask = static_cast<unsigned int>(__ballot(_csr_nnz > 0 && _csr_scale != 0.0f));\n"
+        + "        if (_csr_mask != 0u) {\n"
+        + "            const int _wl = __lane_id();\n"
+        + col_base_decl
+        + f"            const size_t _vi_s0 = static_cast<size_t>({val_arr}.strides[0]) >> 2;\n"
+        + f"            const wp::float32* __restrict__ _vi_base = {val_arr}.data + static_cast<size_t>(_wave_world) * _vi_s0;\n"
+        + "            while (_csr_mask != 0u) {\n"
+        + "                const int _s = __ffs(_csr_mask) - 1;\n"
+        + "                _csr_mask &= _csr_mask - 1u;\n"
+        + "                const int _wn = __shfl(_csr_nnz, _s);\n"
+        + "                const int _wr = __shfl(_csr_rowadr, _s);\n"
+        + "                const wp::float32 _wf = __shfl(_csr_scale, _s);\n"
+        + "                const wp::int32* __restrict__ _ci_row = _ci_base + _wr;\n"
+        + "                const wp::float32* __restrict__ _vi_row = _vi_base + _wr;\n"
+        + "                for (int _wk = _wl; _wk < _wn; _wk += 32) {\n"
+        + "                    wp_lds_accum.add(_ci_row[_wk], _vi_row[_wk] * _wf);\n"
+        + "                }\n"
+        + "            }\n"
+        + "        }\n"
+        + "    }\n"
+    )
+    return loop_body, True
+
+
 def project_wave_lds_row(adj, options, forward_body: str):
     """Project a 2D row-owned FP32 atomic_add kernel to wave-owned LDS accumulation."""
     if adj.kernel_dim != 2 or not _eligible_common(adj, options):
@@ -124,24 +295,30 @@ def project_wave_lds_row(adj, options, forward_body: str):
     ):
         rewritten = tid2d_pat.sub(r"\1 = _wave_world; \2 = _wave_col;", rewritten)
         rewritten = re.sub(r"\b(?:return|continue)\s*;", "goto _wave_col_next;", rewritten)
-        rewritten = (
-            "    for (int _wave_col = static_cast<int>(threadIdx.x & 31u); _wave_col < dim.shape[1]; _wave_col += 32) {\n"
-            "        {\n"
-            + rewritten
-            + "\n        }\n"
-            "        _wave_col_next:;\n"
-            "    }\n"
-        )
+        csr_body, is_csr_t = _rewrite_wave_lds_csr_transpose(adj, rewritten)
+        if is_csr_t:
+            rewritten = csr_body
+        else:
+            rewritten = (
+                "    for (int _wave_col = static_cast<int>(threadIdx.x & 31u); _wave_col < dim.shape[1]; _wave_col += 32) {\n"
+                "        {\n"
+                + rewritten
+                + "\n        }\n"
+                "        _wave_col_next:;\n"
+                "    }\n"
+            )
         reset_str = (
             "const int _wave_world = static_cast<int>(_idx / 32); "
             "if (_wave_world >= dim.shape[0]) return; "
-            f"wp::HipWaveLdsRowAccum<{block_dim}> wp_lds_accum(wp_lds_buf, {target_emit}, _idx);"
+            f"wp::HipWaveLdsRowAccum<{block_dim}> wp_lds_accum(wp_lds_buf + (threadIdx.x / 32) * 128, {target_emit}, _idx);"
         )
         general_cols = True
     else:
-        reset_str = f"wp::HipWaveLdsRowAccum<{block_dim}> wp_lds_accum(wp_lds_buf, {target_emit}, _idx);"
+        reset_str = (
+            f"wp::HipWaveLdsRowAccum<{block_dim}> wp_lds_accum(wp_lds_buf + (threadIdx.x / 32) * 128, {target_emit}, _idx);"
+        )
 
-    storage_str = f"__shared__ float wp_lds_buf[{(block_dim // 32) * 128}];"
+    storage_str = f"__shared__ float wp_lds_buf[{(block_dim // 32) * 256}];"
     return storage_str, reset_str, rewritten, (target_idx, block_dim, general_cols)
 
 
@@ -849,21 +1026,28 @@ def project_wave_lds_row_store_only(adj, options, wave_lds_result):
         return None
     world_name, _col_name = tid_names
     guards, rest = _extract_leading_world_guards(adj, stmts[1:], world_name)
-    if not rest or _contains_return(rest):
-        return None
-
     lds_storage, lds_reset, lds_body, lds_meta = wave_lds_result
     target_idx, block_dim = lds_meta[0], lds_meta[1]
     general_cols = bool(lds_meta[2]) if len(lds_meta) > 2 else False
+    if not rest or ((guards or not general_cols) and _contains_return(rest)):
+        return None
     old_ctor = f"wp::HipWaveLdsRowAccum<{block_dim}>"
     if old_ctor not in lds_reset:
         return None
     store_only_reset = lds_reset.replace(old_ctor, f"wp::HipWaveLdsRowAccum<{block_dim}, true>", 1)
     if general_cols:
-        loop_end = "\n        }\n        _wave_col_next:;\n    }\n"
-        if not lds_body.endswith(loop_end):
-            return None
-        store_only_body = lds_body[: -len(loop_end)] + "\n            wp_lds_accum.commit();" + loop_end
+        if not guards:
+            store_only_body = lds_body + "\n    wp_lds_accum.commit();\n"
+        else:
+            loop_end = "\n        }\n        _wave_col_next:;\n    }\n"
+            if lds_body.endswith(loop_end):
+                store_only_body = lds_body[: -len(loop_end)] + "\n            wp_lds_accum.commit();" + loop_end
+            else:
+                marker = "\n            _wave_col_next:;"
+                if marker not in lds_body:
+                    return None
+                idx = lds_body.rfind(marker)
+                store_only_body = lds_body[:idx] + "\n            wp_lds_accum.commit();" + lds_body[idx:]
     else:
         store_only_body = lds_body + "\n    wp_lds_accum.commit();\n"
     truthy_guards = [idx for kind, idx in guards if kind == "truthy"]
@@ -878,6 +1062,7 @@ def project_wave_lds_row_store_only(adj, options, wave_lds_result):
         "num_args": len(adj.args),
         "arg_sizes": _arg_byte_sizes(adj),
         "kernel_dim": 2,
+        "general_cols": general_cols,
     }
     return lds_storage, store_only_reset, store_only_body, meta
 

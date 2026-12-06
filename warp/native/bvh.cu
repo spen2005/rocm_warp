@@ -59,6 +59,39 @@ __global__ void memset_kernel(int* dest, int value, size_t n)
 // need to recompute its bounds, since their child information are lost for a compact tree such as those from SAH or
 // Median constructor, there is no muted leaf nodes
 #if defined(__HIP_PLATFORM_AMD__)
+static __device__ __forceinline__ void
+bvh_refit_load_node_xyz_coherent(const BVHPackedNodeHalf* ptr, float& x, float& y, float& z)
+{
+    const uint64_t xy = __hip_atomic_load(
+        reinterpret_cast<const uint64_t*>(ptr), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT
+    );
+    const uint32_t zb = __hip_atomic_load(
+        reinterpret_cast<const uint32_t*>(ptr) + 2, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT
+    );
+    x = __uint_as_float(static_cast<uint32_t>(xy));
+    y = __uint_as_float(static_cast<uint32_t>(xy >> 32));
+    z = __uint_as_float(zb);
+}
+
+static __device__ __forceinline__ int bvh_refit_find_sibling_lane(int parent, int lane, int level)
+{
+    if (level >= 5) {
+        return -1;
+    }
+    const unsigned long long active = __ballot(true);
+    if ((active & (active - 1ULL)) == 0ULL) {
+        return -1;
+    }
+
+    const int xor_stride = 1 << level;
+    const int partner_lane = lane ^ xor_stride;
+    const int partner_parent = __shfl_xor(parent, xor_stride);
+    if ((((active >> partner_lane) & 1ULL) != 0ULL) && (partner_parent == parent)) {
+        return partner_lane;
+    }
+    return -1;
+}
+
 __launch_bounds__(256)
 #endif
 __global__ void bvh_refit_kernel(
@@ -98,12 +131,15 @@ __global__ void bvh_refit_kernel(
                     const int primitive = primitive_indices[primitive_counter];
                     bound.add_bounds(item_lowers[primitive], item_uppers[primitive]);
                 }
+#if defined(__HIP_PLATFORM_AMD__)
                 (vec3&)lower = bound.lower;
                 (vec3&)upper = bound.upper;
-#if defined(__HIP_PLATFORM_AMD__)
                 cur_lo = bound.lower;
                 cur_hi = bound.upper;
                 has_written = true;
+#else
+                (vec3&)lower = bound.lower;
+                (vec3&)upper = bound.upper;
 #endif
             }
         } else {
@@ -112,6 +148,138 @@ __global__ void bvh_refit_kernel(
         }
 
         // update hierarchy
+#if defined(__HIP_PLATFORM_AMD__)
+        const int lane = threadIdx.x & (warpSize - 1);
+        int level = 0;
+        while (parent != -1) {
+            const int partner_lane = bvh_refit_find_sibling_lane(parent, lane, level);
+            ++level;
+            float sib_lo_x = 0.0f, sib_lo_y = 0.0f, sib_lo_z = 0.0f;
+            float sib_hi_x = 0.0f, sib_hi_y = 0.0f, sib_hi_z = 0.0f;
+            if (__any(partner_lane >= 0)) {
+                const int shfl_src = (partner_lane >= 0) ? partner_lane : lane;
+                sib_lo_x = __shfl(cur_lo[0], shfl_src);
+                sib_lo_y = __shfl(cur_lo[1], shfl_src);
+                sib_lo_z = __shfl(cur_lo[2], shfl_src);
+                sib_hi_x = __shfl(cur_hi[0], shfl_src);
+                sib_hi_y = __shfl(cur_hi[1], shfl_src);
+                sib_hi_z = __shfl(cur_hi[2], shfl_src);
+            }
+
+            if (partner_lane >= 0) {
+                if (lane > partner_lane) {
+                    break;
+                }
+                const BVHPackedNodeHalf parent_lower = node_lowers[parent];
+                if (parent_lower.b) {
+                    const int parent_parent = parents[parent];
+                    if (parent_parent == -1 || !node_lowers[parent_parent].b) {
+                        const BVHPackedNodeHalf parent_upper = node_uppers[parent];
+                        const int start = parent_lower.i;
+                        const int end = parent_upper.i;
+                        bounds3 bound;
+                        for (int primitive_counter = start; primitive_counter < end; primitive_counter++) {
+                            const int primitive = primitive_indices[primitive_counter];
+                            bound.add_bounds(item_lowers[primitive], item_uppers[primitive]);
+                        }
+                        float4 out_l = *reinterpret_cast<const float4*>(&parent_lower);
+                        out_l.x = bound.lower[0];
+                        out_l.y = bound.lower[1];
+                        out_l.z = bound.lower[2];
+                        *reinterpret_cast<float4*>(&node_lowers[parent]) = out_l;
+                        float4 out_u = *reinterpret_cast<const float4*>(&parent_upper);
+                        out_u.x = bound.upper[0];
+                        out_u.y = bound.upper[1];
+                        out_u.z = bound.upper[2];
+                        *reinterpret_cast<float4*>(&node_uppers[parent]) = out_u;
+                        cur_lo = bound.lower;
+                        cur_hi = bound.upper;
+                        has_written = true;
+                    }
+                } else {
+                    cur_lo = vec3(fminf(cur_lo[0], sib_lo_x), fminf(cur_lo[1], sib_lo_y), fminf(cur_lo[2], sib_lo_z));
+                    cur_hi = vec3(fmaxf(cur_hi[0], sib_hi_x), fmaxf(cur_hi[1], sib_hi_y), fmaxf(cur_hi[2], sib_hi_z));
+                    float4 out_l = *reinterpret_cast<const float4*>(&parent_lower);
+                    out_l.x = cur_lo[0];
+                    out_l.y = cur_lo[1];
+                    out_l.z = cur_lo[2];
+                    *reinterpret_cast<float4*>(&node_lowers[parent]) = out_l;
+                    float4 out_u = *reinterpret_cast<const float4*>(&node_uppers[parent]);
+                    out_u.x = cur_hi[0];
+                    out_u.y = cur_hi[1];
+                    out_u.z = cur_hi[2];
+                    *reinterpret_cast<float4*>(&node_uppers[parent]) = out_u;
+                    has_written = true;
+                }
+                index = parent;
+                parent = parents[index];
+                continue;
+            }
+
+            const int finished = has_written
+                ? __hip_atomic_fetch_add(&child_count[parent], 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT)
+                : __hip_atomic_fetch_add(&child_count[parent], 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            if (finished == 1) {
+                // Self-reset counter so subsequent refits do not need a separate wp_memset_device pass.
+                __hip_atomic_store(&child_count[parent], 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                const BVHPackedNodeHalf parent_lower = node_lowers[parent];
+                const BVHPackedNodeHalf parent_upper = node_uppers[parent];
+                if (parent_lower.b) {
+                    const int parent_parent = parents[parent];
+                    if (parent_parent == -1 || !node_lowers[parent_parent].b) {
+                        const int start = parent_lower.i;
+                        const int end = parent_upper.i;
+                        bounds3 bound;
+                        for (int primitive_counter = start; primitive_counter < end; primitive_counter++) {
+                            const int primitive = primitive_indices[primitive_counter];
+                            bound.add_bounds(item_lowers[primitive], item_uppers[primitive]);
+                        }
+                        float4 out_l = *reinterpret_cast<const float4*>(&parent_lower);
+                        out_l.x = bound.lower[0];
+                        out_l.y = bound.lower[1];
+                        out_l.z = bound.lower[2];
+                        *reinterpret_cast<float4*>(&node_lowers[parent]) = out_l;
+                        float4 out_u = *reinterpret_cast<const float4*>(&parent_upper);
+                        out_u.x = bound.upper[0];
+                        out_u.y = bound.upper[1];
+                        out_u.z = bound.upper[2];
+                        *reinterpret_cast<float4*>(&node_uppers[parent]) = out_u;
+                        cur_lo = bound.lower;
+                        cur_hi = bound.upper;
+                        has_written = true;
+                    }
+                } else {
+                    const int left_child = parent_lower.i;
+                    const int right_child = parent_upper.i;
+                    const int sibling = (index == left_child) ? right_child : left_child;
+
+                    float sl_x, sl_y, sl_z, su_x, su_y, su_z;
+                    bvh_refit_load_node_xyz_coherent(&node_lowers[sibling], sl_x, sl_y, sl_z);
+                    bvh_refit_load_node_xyz_coherent(&node_uppers[sibling], su_x, su_y, su_z);
+
+                    cur_lo = vec3(fminf(cur_lo[0], sl_x), fminf(cur_lo[1], sl_y), fminf(cur_lo[2], sl_z));
+                    cur_hi = vec3(fmaxf(cur_hi[0], su_x), fmaxf(cur_hi[1], su_y), fmaxf(cur_hi[2], su_z));
+
+                    float4 out_l = *reinterpret_cast<const float4*>(&parent_lower);
+                    out_l.x = cur_lo[0];
+                    out_l.y = cur_lo[1];
+                    out_l.z = cur_lo[2];
+                    *reinterpret_cast<float4*>(&node_lowers[parent]) = out_l;
+
+                    float4 out_u = *reinterpret_cast<const float4*>(&parent_upper);
+                    out_u.x = cur_hi[0];
+                    out_u.y = cur_hi[1];
+                    out_u.z = cur_hi[2];
+                    *reinterpret_cast<float4*>(&node_uppers[parent]) = out_u;
+                    has_written = true;
+                }
+                index = parent;
+                parent = parents[index];
+            } else {
+                break;
+            }
+        }
+#else
         for (;;) {
             parent = parents[index];
             // reached root
@@ -119,23 +287,13 @@ __global__ void bvh_refit_kernel(
                 return;
 
             // ensure all writes are visible and claim parent slot
-#if defined(__HIP_PLATFORM_AMD__)
-            const int finished = has_written
-                ? __hip_atomic_fetch_add(&child_count[parent], 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT)
-                : __hip_atomic_fetch_add(&child_count[parent], 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-#else
             __threadfence();
 
             int finished = atomicAdd(&child_count[parent], 1);
-#endif
 
             // if we have are the last thread (such that the parent node is now complete)
             // then update its bounds and move onto the next parent in the hierarchy
             if (finished == 1) {
-#if defined(__HIP_PLATFORM_AMD__)
-                // Self-reset counter so subsequent refits do not need a separate wp_memset_device pass.
-                __hip_atomic_store(&child_count[parent], 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-#endif
                 BVHPackedNodeHalf& parent_lower = node_lowers[parent];
                 BVHPackedNodeHalf& parent_upper = node_uppers[parent];
                 if (parent_lower.b)
@@ -157,40 +315,8 @@ __global__ void bvh_refit_kernel(
 
                         (vec3&)parent_lower = bound.lower;
                         (vec3&)parent_upper = bound.upper;
-#if defined(__HIP_PLATFORM_AMD__)
-                        cur_lo = bound.lower;
-                        cur_hi = bound.upper;
-                        has_written = true;
-#endif
                     }
                 } else {
-#if defined(__HIP_PLATFORM_AMD__)
-                    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-                    const float4 pl_f4 = *reinterpret_cast<const float4*>(&node_lowers[parent]);
-                    const float4 pu_f4 = *reinterpret_cast<const float4*>(&node_uppers[parent]);
-                    const int left_child = parent_lower.i;
-                    const int right_child = parent_upper.i;
-                    const int sibling = (index == left_child) ? right_child : left_child;
-
-                    const float4 sl = *reinterpret_cast<const float4*>(&node_lowers[sibling]);
-                    const float4 su = *reinterpret_cast<const float4*>(&node_uppers[sibling]);
-
-                    cur_lo = vec3(fminf(cur_lo[0], sl.x), fminf(cur_lo[1], sl.y), fminf(cur_lo[2], sl.z));
-                    cur_hi = vec3(fmaxf(cur_hi[0], su.x), fmaxf(cur_hi[1], su.y), fmaxf(cur_hi[2], su.z));
-
-                    float4 out_l = pl_f4;
-                    out_l.x = cur_lo[0];
-                    out_l.y = cur_lo[1];
-                    out_l.z = cur_lo[2];
-                    *reinterpret_cast<float4*>(&node_lowers[parent]) = out_l;
-
-                    float4 out_u = pu_f4;
-                    out_u.x = cur_hi[0];
-                    out_u.y = cur_hi[1];
-                    out_u.z = cur_hi[2];
-                    *reinterpret_cast<float4*>(&node_uppers[parent]) = out_u;
-                    has_written = true;
-#else
                     const int left_child = parent_lower.i;
                     const int right_child = parent_upper.i;
 
@@ -206,7 +332,6 @@ __global__ void bvh_refit_kernel(
                     // write new BVH nodes
                     (vec3&)parent_lower = lower;
                     (vec3&)parent_upper = upper;
-#endif
                 }
                 // move onto processing the parent
                 index = parent;
@@ -215,6 +340,7 @@ __global__ void bvh_refit_kernel(
                 break;
             }
         }
+#endif
     }
 }
 

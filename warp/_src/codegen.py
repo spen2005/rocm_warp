@@ -3430,7 +3430,7 @@ class Adjoint:
             shape = matrix.type.shape
             n = shape[0] if len(shape) == 2 and shape[0] == shape[1] else 0
             arch = str(adj.builder_options.get("output_arch")).partition(":")[0]
-            n_ok = (n == 27) or (arch == "gfx1201" and 2 <= n <= 48 and n not in (16, 27))
+            n_ok = (n == 27) or (arch == "gfx1201" and 2 <= n <= 48 and n != 16)
             if (
                 getattr(matrix, "hip_local_tile", False)
                 and matrix.type.storage == "shared"
@@ -3463,13 +3463,14 @@ class Adjoint:
                 upper, zero = ("true" if mode else "false" for mode in modes)
                 # Preserve the original block memory fence before reading the global RHS.
                 body[factor_index] = adj.indentation + "WP_TILE_SYNC();"
+                arch = str(adj.builder_options.get("output_arch")).partition(":")[0]
                 gather = getattr(matrix, "hip_matrix_gather", None)
                 if gather is not None:
-                    if n == 27:
+                    if n == 27 and arch != "gfx1201":
                         adj.hip_gather_candidates.append((gather, matrix, modes[0], index, rhs, outputs[0]))
                     else:
                         adj.hip_gather_candidates.append((gather, matrix, modes[0], index, rhs, outputs[0], factor_index, n))
-                elif n != 27:
+                elif n != 27 or arch == "gfx1201":
                     direct = getattr(matrix, "hip_direct_matrix_load", None)
                     if direct is not None:
                         adj.hip_direct_cholesky_candidates.append(
@@ -3876,11 +3877,31 @@ class Adjoint:
             and fwd_args[0].type.ndim == len(fwd_args) - 2
             and fwd_args[0].type.dtype == float32
         )
+        use_hip_vec_f32_noret = (
+            not use_hip_f32_noret
+            and func_is_builtin
+            and func_name == "atomic_add"
+            and not return_value_used
+            and len(fwd_args) in (3, 4, 5, 6)
+            and adj.builder is not None
+            and str(adj.builder_options.get("output_arch")).partition(":")[0] == "gfx1201"
+            and not adj.deterministic.enabled
+            and not adj.emits_adjoint()
+            and not adj.builder_options.get("verify_fp")
+            and matches_array_class(fwd_args[0].type, array)
+            and fwd_args[0].type.ndim == len(fwd_args) - 2
+            and type_is_vector(fwd_args[0].type.dtype)
+            and fwd_args[0].type.dtype._wp_scalar_type_ == float32
+            and int(fwd_args[0].type.dtype._length_) in (2, 3, 4)
+        )
         forward_args = adj.format_forward_call_args(fwd_args + det_args + call_outputs, use_initializer_list)
         forward_args += sparse_row_args + streaming_args
         if use_hip_f32_noret:
             noret_idx = ", ".join(a.emit() for a in fwd_args[:-1])
             forward_call = f"wp_hip_atomic_add_f32_noret(&wp::index({noret_idx}), {fwd_args[-1].emit()});"
+        elif use_hip_vec_f32_noret:
+            noret_idx = ", ".join(a.emit() for a in fwd_args[:-1])
+            forward_call = f"wp_hip_atomic_add_vec_noret(&wp::index({noret_idx}), {fwd_args[-1].emit()});"
         else:
             forward_call = f"{assignment}{func.namespace}{func_name}({forward_args});"
         if adj.hip_coordinate_accesses is not None and func_is_builtin and func.key in ("array_store", "address"):
@@ -4100,7 +4121,7 @@ class Adjoint:
                     and len(output.type.shape) == 2
                     and output.type.shape[0] == output.type.shape[1]
                     and 2 <= output.type.shape[0] <= 48
-                    and output.type.shape[0] not in (16, 27)
+                    and output.type.shape[0] != 16
                     and tuple(output.type.strides) == (output.type.shape[0], 1)
                     and len(fwd_args) == 3
                     and len(template_args) >= 2
@@ -4140,14 +4161,14 @@ class Adjoint:
                     flat = fwd_args[0]
                     gather = getattr(flat, "hip_indexed_materialization", None)
                     if gather is not None:
-                        if flat.type.shape == (729,):
+                        if flat.type.shape == (729,) and arch != "gfx1201":
                             output.hip_matrix_gather = (gather, flat, index)
                         elif (
                             arch == "gfx1201"
                             and len(output.type.shape) == 2
                             and output.type.shape[0] == output.type.shape[1]
                             and 2 <= output.type.shape[0] <= 48
-                            and output.type.shape[0] not in (16, 27)
+                            and output.type.shape[0] != 16
                             and flat.type.shape == (output.type.shape[0] * output.type.shape[0],)
                         ):
                             output.hip_matrix_gather = (gather, flat, index)
@@ -8987,8 +9008,54 @@ static inline __device__ void wp_hip_atomic_add_f32_noret(float* addr, float val
         val
     );
 }}
+template <unsigned Length>
+static inline __device__ void wp_hip_atomic_add_vec_noret(wp::vec_t<Length, float>* addr, wp::vec_t<Length, float> val)
+{{
+    float* base = reinterpret_cast<float*>(addr);
+    if (__builtin_amdgcn_wavefrontsize() == 32) {{
+        const unsigned long long peers = __match_any(reinterpret_cast<unsigned long long>(addr));
+        if (__builtin_popcountll(peers) > 1) {{
+            const int lane = __lane_id();
+            const int leader = __builtin_ctzll(peers);
+            wp::vec_t<Length, float> total;
+            #pragma unroll
+            for (unsigned c = 0; c < Length; ++c) total[c] = 0.0f;
+            unsigned long long rem = peers;
+            while (rem != 0ull) {{
+                const int src = __builtin_ctzll(rem);
+                rem &= rem - 1ull;
+                #pragma unroll
+                for (unsigned c = 0; c < Length; ++c) {{
+                    total[c] += __shfl(val[c], src);
+                }}
+            }}
+            if (lane == leader) {{
+                int offset = 0;
+                asm("" : "+v"(offset));
+                float __attribute__((address_space(1)))* gbase = (float __attribute__((address_space(1)))*)(base + offset);
+                #pragma unroll
+                for (unsigned c = 0; c < Length; ++c) {{
+                    __builtin_amdgcn_global_atomic_fadd_f32(gbase + c, total[c]);
+                }}
+            }}
+            return;
+        }}
+    }}
+    int offset = 0;
+    asm("" : "+v"(offset));
+    float __attribute__((address_space(1)))* gbase = (float __attribute__((address_space(1)))*)(base + offset);
+    #pragma unroll
+    for (unsigned c = 0; c < Length; ++c) {{
+        __builtin_amdgcn_global_atomic_fadd_f32(gbase + c, val[c]);
+    }}
+}}
 #else
 static inline CUDA_CALLABLE void wp_hip_atomic_add_f32_noret(float* addr, float val)
+{{
+    wp::atomic_add(addr, val);
+}}
+template <unsigned Length>
+static inline CUDA_CALLABLE void wp_hip_atomic_add_vec_noret(wp::vec_t<Length, float>* addr, wp::vec_t<Length, float> val)
 {{
     wp::atomic_add(addr, val);
 }}
@@ -9191,6 +9258,15 @@ cuda_kernel_template_forward = """
 
 """
 
+cuda_kernel_template_forward_wg_compact = """
+
+{line_directive}extern "C" {launch_bounds_str}{cluster_dims_str}__global__ void {max_registers_str}{forward_name}(
+    {forward_args})
+{{
+{forward_body}{line_directive}}}
+
+"""
+
 cuda_kernel_template_backward = """
 
 {line_directive}extern "C" {launch_bounds_str}{cluster_dims_str}__global__ void {max_registers_str}{backward_name}(
@@ -9297,6 +9373,19 @@ cuda_kernel_template_forward_nogs_2d_lds = """
 {{
 {line_directive}    const unsigned int _idx_u32 = blockDim.x * blockIdx.x + threadIdx.x;
 {line_directive}    const size_t _idx = static_cast<size_t>(_idx_u32);
+
+{forward_body}{line_directive}}}
+
+"""
+
+# Small-grid 1-workgroup-per-logical-thread cooperative reduction sibling template for gfx1201.
+cuda_kernel_template_forward_coop_1blk = """
+
+{line_directive}extern "C" {launch_bounds_str}{cluster_dims_str}__global__ void {max_registers_str}{forward_name}(
+    {forward_args})
+{{
+{line_directive}    const size_t _idx = static_cast<size_t>(blockIdx.x);
+{line_directive}    if (_idx >= dim.size) return;
 
 {forward_body}{line_directive}}}
 
@@ -10300,6 +10389,561 @@ def _fuse_hip_sincosf(adj, body):
     return [replacements[i] if i in replacements else line for i, line in enumerate(body) if i not in removals]
 
 
+def _apply_hip_wave_filter_compaction(adj, body: list[str], options: dict) -> list[str]:
+    """Wave32 LDS filter compaction for 1D gfx1201 grid-stride loops with a pure filter prefix and heavy body.
+
+    Transforms:
+        for idx in range(tid, limit, stride):
+            <pure filter>
+            if skip: continue
+            <heavy order-independent body>
+
+    into a lockstep Wave32 refill loop that compacts passing indices into a small per-wave LDS queue
+    (64 ints = 256 B per wave, zero __syncthreads) and executes the single copy of the heavy body at
+    full Wave32 lane utilization. Dense waves where all active lanes pass bypass LDS completely.
+    """
+    arch = str(options.get("output_arch", "")).partition(":")[0]
+    if (
+        arch != "gfx1201"
+        or options.get("mode", "release") != "release"
+        or options.get("verify_fp")
+        or warp.config.verify_fp
+        or options.get("verify_autograd_array_access")
+        or warp.config.verify_autograd_array_access
+        or adj.deterministic.enabled
+        or adj.emits_adjoint()
+        or adj.uses_grad_call
+        or adj.used_by_backward_kernel
+        or adj.force_adjoint_codegen
+        or adj.kernel_dim != 1
+        or adj.get_total_required_shared() > 0
+        or any(is_tile(v.type) or is_tile_stack(v.type) for v in adj.variables)
+    ):
+        return body
+
+    # Require explicit `launch_bounds` so HIP guarantees `blockDim.x <= max_threads` at runtime
+    # (prevents OOB on static `__shared__ wp_fc_q[64 * max_waves]`).
+    if "launch_bounds" not in options:
+        return body
+    lb = options["launch_bounds"]
+    max_threads = int(lb[0] if isinstance(lb, (tuple, list)) else lb)
+    if max_threads < 32 or max_threads > 256 or (max_threads % 32) != 0:
+        return body
+    max_waves = max_threads // 32
+
+    # Require a heavy loop body (either large body or large transitive callees) to justify compaction.
+    seen_funcs: set = set()
+    callee_lines = 0
+    stack = list(adj.called_user_functions)
+    while stack:
+        fn = stack.pop()
+        if fn in seen_funcs:
+            continue
+        seen_funcs.add(fn)
+        fadj = getattr(fn, "adj", None)
+        if fadj is not None and fadj.blocks:
+            callee_lines += len(fadj.blocks[0].body_forward)
+            stack.extend(fadj.called_user_functions)
+
+    # Locate top-level `tid_var = builtin_tid1d();`, `start_for_0:;`, `end_for_0:;`.
+    tid_re = re.compile(r"^(var_\d+) = builtin_tid1d\(\);$")
+    rng_re = re.compile(r"^(var_\d+) = wp::range\((var_\w+), (var_\w+), (var_\w+)\);$")
+    iter_cmp_re = re.compile(r"^if \(iter_cmp\((var_\d+)\) == 0\) goto end_for_0;$")
+    iter_next_re = re.compile(r"^(var_\d+) = wp::iter_next\((var_\d+)\);$")
+    lhs_re = re.compile(r"^(var_\d+)\s*=")
+    var_tok_re = re.compile(r"\b(var_\d+)\b")
+
+    tid_var = None
+    tid_line = None
+    start_for = None
+    end_for = None
+    for i, line in enumerate(body):
+        s = line.strip()
+        if tid_var is None:
+            mt = tid_re.fullmatch(s)
+            if mt:
+                tid_var = mt[1]
+                tid_line = i
+        if s == "start_for_0:;":
+            if start_for is not None:
+                return body
+            start_for = i
+        elif s == "end_for_0:;":
+            if end_for is not None:
+                return body
+            end_for = i
+
+    if tid_var is None or start_for is None or end_for is None or not (tid_line < start_for < end_for):
+        return body
+
+    # Ensure nothing meaningful follows `end_for_0:;`.
+    for i in range(end_for + 1, len(body)):
+        s = body[i].strip()
+        if s and not s.startswith("//") and not s.startswith("#line"):
+            return body
+
+    # Match `rng_var = wp::range(tid_var, lim_var, stride_var);` before `start_for_0:;`.
+    rng_var = lim_var = stride_var = None
+    for i in range(start_for - 1, tid_line, -1):
+        s = body[i].strip()
+        if not s or s.startswith("//") or s.startswith("#line"):
+            continue
+        mr = rng_re.fullmatch(s)
+        if mr and mr[2] == tid_var:
+            rng_var, lim_var, stride_var = mr[1], mr[3], mr[4]
+        break
+    if rng_var is None:
+        return body
+
+    # Verify `lim_var` and `stride_var` are wave-uniform (do not transitively depend on `tid_var`)
+    # and reject any early return or conditional branch between `tid_line` and `start_for`.
+    tid_tainted = {tid_var}
+    for i in range(tid_line + 1, start_for):
+        s = body[i].strip()
+        if not s or s.startswith("//") or s.startswith("#line"):
+            continue
+        if re.search(r"\b(?:return|if)\b", s):
+            return body
+        ml = lhs_re.match(s)
+        if ml and ml[1] != rng_var:
+            rhs = s[ml.end() :]
+            if any(tok in tid_tainted for tok in var_tok_re.findall(rhs)):
+                tid_tainted.add(ml[1])
+    if lim_var in tid_tainted or stride_var in tid_tainted:
+        return body
+
+    # Match `if (iter_cmp(rng_var) == 0) goto end_for_0;` and `idx_var = wp::iter_next(rng_var);`.
+    idx_cmp = start_for + 1
+    while idx_cmp < end_for and (not body[idx_cmp].strip() or body[idx_cmp].strip().startswith(("//", "#line"))):
+        idx_cmp += 1
+    mc = iter_cmp_re.fullmatch(body[idx_cmp].strip()) if idx_cmp < end_for else None
+    if not mc or mc[1] != rng_var:
+        return body
+
+    idx_next = idx_cmp + 1
+    while idx_next < end_for and (not body[idx_next].strip() or body[idx_next].strip().startswith(("//", "#line"))):
+        idx_next += 1
+    mn = iter_next_re.fullmatch(body[idx_next].strip()) if idx_next < end_for else None
+    if not mn or mn[2] != rng_var:
+        return body
+    idx_var = mn[1]
+
+    # Locate trailing `goto start_for_0;` right before `end_for_0:;`.
+    back_goto = end_for - 1
+    while back_goto > idx_next and (not body[back_goto].strip() or body[back_goto].strip().startswith(("//", "#line"))):
+        back_goto -= 1
+    if back_goto <= idx_next or body[back_goto].strip() != "goto start_for_0;":
+        return body
+
+    # Find first top-level `if (skip_var) { goto start_for_0; }` block.
+    if_skip_re = re.compile(r"^if \((var_\d+)\) \{$")
+    cont_start = cont_end = skip_var = None
+    depth = 0
+    for i in range(idx_next + 1, back_goto):
+        s = body[i].strip()
+        if not s or s.startswith("//") or s.startswith("#line"):
+            continue
+        if depth == 0:
+            ms = if_skip_re.fullmatch(s)
+            if ms:
+                j = i + 1
+                while j < back_goto and (not body[j].strip() or body[j].strip().startswith(("//", "#line"))):
+                    j += 1
+                if j < back_goto and body[j].strip() == "goto start_for_0;":
+                    k = j + 1
+                    while k < back_goto and (not body[k].strip() or body[k].strip().startswith(("//", "#line"))):
+                        k += 1
+                    if k < back_goto and body[k].strip() == "}":
+                        cont_start, cont_end, skip_var = i, k, ms[1]
+                        break
+        depth += s.count("{") - s.count("}")
+
+    if cont_start is None or skip_var is None:
+        return body
+
+    filter_lines = body[idx_next + 1 : cont_start]
+    heavy_lines = body[cont_end + 1 : back_goto]
+    if not filter_lines or not heavy_lines:
+        return body
+    if callee_lines < 1000 and len(heavy_lines) < 200:
+        return body
+
+    # Verify filter_lines is pure & side-effect-free.
+    callee_call_tokens = tuple(f"{fn.native_func}(" for fn in adj.called_user_functions)
+    forbidden_filter = ("array_store(", "atomic_", "wp::store(", "__syncthreads", "tile_", "printf", "goto ", "return;")
+    for line in filter_lines:
+        s = line.strip()
+        if not s or s.startswith("//") or s.startswith("#line"):
+            continue
+        if any(tok in s for tok in forbidden_filter) or any(tok in s for tok in callee_call_tokens):
+            return body
+
+    # Verify heavy_lines has no barriers, returns, or jumps to start_for_0 / end_for_0.
+    forbidden_heavy = ("__syncthreads", "tile_", "goto start_for_0;", "goto end_for_0;", "return;")
+    for line in heavy_lines:
+        s = line.strip()
+        if not s or s.startswith("//") or s.startswith("#line"):
+            continue
+        if any(tok in s for tok in forbidden_heavy):
+            return body
+
+    # Verify no loop-carried state: every var_N defined in the loop must be defined before its first use.
+    loop_defined: set[str] = {idx_var}
+    for line in filter_lines + heavy_lines:
+        s = line.strip()
+        if not s or s.startswith("//") or s.startswith("#line"):
+            continue
+        ml = lhs_re.match(s)
+        if ml:
+            loop_defined.add(ml[1])
+
+    seen_def: set[str] = {idx_var}
+    for line in filter_lines + heavy_lines:
+        s = line.strip()
+        if not s or s.startswith("//") or s.startswith("#line"):
+            continue
+        ml = lhs_re.match(s)
+        rhs = s[ml.end() :] if ml else s
+        for tok in var_tok_re.findall(rhs):
+            if tok in loop_defined and tok not in seen_def:
+                return body
+        if ml:
+            seen_def.add(ml[1])
+
+    # Determine minimal prefix of filter_lines needed to materialize variables read by heavy_lines.
+    heavy_uses: set[str] = set()
+    for line in heavy_lines:
+        s = line.strip()
+        if not s or s.startswith("//") or s.startswith("#line"):
+            continue
+        heavy_uses.update(var_tok_re.findall(s))
+    heavy_uses.discard(idx_var)
+
+    last_needed = -1
+    depth = 0
+    for i, line in enumerate(filter_lines):
+        s = line.strip()
+        if not s or s.startswith("//") or s.startswith("#line"):
+            continue
+        ml = lhs_re.match(s)
+        if ml and ml[1] in heavy_uses:
+            last_needed = i
+        depth += s.count("{") - s.count("}")
+    # Extend last_needed to close any open brace block if needed.
+    if last_needed >= 0:
+        d = 0
+        for i in range(last_needed + 1):
+            s = filter_lines[i].strip()
+            if s and not s.startswith(("//", "#line")):
+                d += s.count("{") - s.count("}")
+        while d > 0 and last_needed + 1 < len(filter_lines):
+            last_needed += 1
+            s = filter_lines[last_needed].strip()
+            if s and not s.startswith(("//", "#line")):
+                d += s.count("{") - s.count("}")
+        reload_lines = filter_lines[: last_needed + 1]
+    else:
+        reload_lines = []
+
+    pad = body[start_for][: len(body[start_for]) - len(body[start_for].lstrip())]
+    q_size = 64 * max_waves
+
+    compacted = [
+        f"{pad}__shared__ wp::int32 wp_fc_q[{q_size}];",
+        f"{pad}const unsigned int wp_fc_max = __popc(static_cast<unsigned int>(__ballot(true)));",
+        f"{pad}unsigned int wp_fc_cnt = 0u;",
+        f"{pad}wp::int32 wp_fc_base = __builtin_amdgcn_readfirstlane({tid_var});",
+        f"{pad}while ({stride_var} > 0) {{",
+        f"{pad}    while (wp_fc_cnt < wp_fc_max && wp_fc_base < {lim_var}) {{",
+        f"{pad}        const unsigned int wp_fc_lane = threadIdx.x & 31u;",
+        f"{pad}        const wp::int32 wp_fc_idx = wp_fc_base + static_cast<wp::int32>(wp_fc_lane);",
+        f"{pad}        wp_fc_base += {stride_var};",
+        f"{pad}        bool wp_fc_pass = false;",
+        f"{pad}        if (wp_fc_idx < {lim_var}) {{",
+        f"{pad}            {idx_var} = wp_fc_idx;",
+        *[f"        {l}" for l in filter_lines],
+        f"{pad}            wp_fc_pass = !{skip_var};",
+        f"{pad}        }}",
+        f"{pad}        const unsigned int wp_fc_mask = static_cast<unsigned int>(__ballot(wp_fc_pass));",
+        f"{pad}        const unsigned int wp_fc_npass = __popc(wp_fc_mask);",
+        f"{pad}        if (wp_fc_pass) {{",
+        f"{pad}            const unsigned int wp_fc_rank = __builtin_amdgcn_mbcnt_lo(wp_fc_mask, 0u);",
+        f"{pad}            wp_fc_q[(threadIdx.x >> 5) * 64u + wp_fc_cnt + wp_fc_rank] = wp_fc_idx;",
+        f"{pad}        }}",
+        f"{pad}        wp_fc_cnt += wp_fc_npass;",
+        f"{pad}    }}",
+        f"{pad}    if (wp_fc_cnt == 0u) break;",
+        f"{pad}    __builtin_amdgcn_wave_barrier();",
+        f'{pad}    asm volatile("" ::: "memory");',
+        f"{pad}    const unsigned int wp_fc_take = (wp_fc_cnt >= wp_fc_max) ? wp_fc_max : wp_fc_cnt;",
+        f"{pad}    wp_fc_cnt -= wp_fc_take;",
+        f"{pad}    const unsigned int wp_fc_lane2 = threadIdx.x & 31u;",
+        f"{pad}    if (wp_fc_lane2 < wp_fc_take) {{",
+        f"{pad}        {idx_var} = wp_fc_q[(threadIdx.x >> 5) * 64u + wp_fc_cnt + wp_fc_lane2];",
+        *[f"    {l}" for l in reload_lines],
+        *[f"    {l}" for l in heavy_lines],
+        f"{pad}    }}",
+        f"{pad}}}",
+    ]
+
+    return body[:start_for] + compacted + body[end_for + 1 :]
+
+
+def _build_hip_wg_filter_compact_body(adj, forward_body: str, options: dict, block_dim: int = 128) -> str | None:
+    """Workgroup-level LDS filter compaction for 1D non-grid-stride heavy gfx1201 kernels.
+
+    Transforms a 1D kernel with a pure early-return filter prefix followed by a heavy body:
+        tid = builtin_tid1d();
+        <pure filter with early returns>
+        <heavy order-independent body>
+
+    into a block_dim=128 workgroup-compacted kernel that compacts passing threads' scalar
+    live-outs across all waves in the workgroup into __shared__ memory, exits inactive waves
+    immediately before the heavy body, and runs active waves at full Wave32 lane utilization.
+    """
+    arch = str(options.get("output_arch", "")).partition(":")[0]
+    if (
+        arch != "gfx1201"
+        or options.get("mode", "release") != "release"
+        or options.get("verify_fp")
+        or warp.config.verify_fp
+        or options.get("verify_autograd_array_access")
+        or warp.config.verify_autograd_array_access
+        or adj.deterministic.enabled
+        or adj.emits_adjoint()
+        or adj.uses_grad_call
+        or adj.used_by_backward_kernel
+        or adj.force_adjoint_codegen
+        or adj.kernel_dim != 1
+        or adj.get_total_required_shared() > 0
+        or any(is_tile(v.type) or is_tile_stack(v.type) for v in adj.variables)
+        or "threadIdx" in forward_body
+        or "blockDim" in forward_body
+        or "__syncthreads" in forward_body
+    ):
+        return None
+
+    # Compute transitive callee line count and purity of called user functions.
+    seen_funcs: set = set()
+    callee_lines = 0
+    stack = list(adj.called_user_functions)
+    while stack:
+        fn = stack.pop()
+        if fn in seen_funcs:
+            continue
+        seen_funcs.add(fn)
+        fadj = getattr(fn, "adj", None)
+        if fadj is not None and fadj.blocks:
+            callee_lines += len(fadj.blocks[0].body_forward)
+            stack.extend(fadj.called_user_functions)
+
+    lines = forward_body.splitlines()
+    if len(lines) + callee_lines < 400:
+        return None
+
+    # Helper to determine whether a user @wp.func and all its transitive callees are side-effect-free.
+    forbidden_side_effect = ("array_store(", "atomic_", "wp::store(", "__syncthreads", "tile_", "printf")
+    pure_cache: dict = {}
+
+    def _is_user_func_pure(fn, visiting: set) -> builtins.bool:
+        if fn in pure_cache:
+            return pure_cache[fn]
+        if fn in visiting:
+            return False
+        fadj = getattr(fn, "adj", None)
+        if fadj is None or not fadj.blocks:
+            pure_cache[fn] = False
+            return False
+        visiting.add(fn)
+        for bl in fadj.blocks:
+            for ln in bl.body_forward:
+                s = ln.strip()
+                if not s or s.startswith(("//", "#line")):
+                    continue
+                if any(tok in s for tok in forbidden_side_effect):
+                    visiting.remove(fn)
+                    pure_cache[fn] = False
+                    return False
+        for sub in fadj.called_user_functions:
+            if not _is_user_func_pure(sub, visiting):
+                visiting.remove(fn)
+                pure_cache[fn] = False
+                return False
+        visiting.remove(fn)
+        pure_cache[fn] = True
+        return True
+
+    impure_callee_tokens = tuple(
+        f"{fn.native_func}(" for fn in adj.called_user_functions if not _is_user_func_pure(fn, set())
+    )
+
+    tid_re = re.compile(r"^(var_\d+) = builtin_tid1d\(\);$")
+    tid_var = None
+    tid_line = None
+    for i, line in enumerate(lines):
+        mt = tid_re.fullmatch(line.strip())
+        if mt:
+            tid_var = mt[1]
+            tid_line = i
+            break
+    if tid_var is None or tid_line is None:
+        return None
+
+    # Scan from tid_line + 1 for the last top-level early-return boundary before any side effect or loop.
+    forbidden_prefix = forbidden_side_effect + ("goto ",)
+    depth = 0
+    split_idx = None
+    saw_return = False
+    for i in range(tid_line + 1, len(lines)):
+        s = lines[i].strip()
+        if not s or s.startswith(("//", "#line")):
+            continue
+        if any(tok in s for tok in forbidden_prefix) or any(tok in s for tok in impure_callee_tokens):
+            break
+        if s == "return;":
+            saw_return = True
+        depth += s.count("{") - s.count("}")
+        if depth < 0:
+            return None
+        if depth == 0 and s == "}" and saw_return:
+            split_idx = i + 1
+
+    if split_idx is None or split_idx >= len(lines):
+        return None
+
+    decl_lines = lines[:tid_line]
+    # Verify decl_lines contains only declarations/const/comments (no mutable non-const
+    # assignments that would carry stale state across grid-stride refill iterations).
+    for ln in decl_lines:
+        s = ln.strip()
+        if not s or s.startswith(("//", "#line")):
+            continue
+        if "=" in s and not s.startswith("const "):
+            return None
+    filter_lines = lines[tid_line:split_idx]
+    heavy_lines = lines[split_idx:]
+    heavy_text = "\n".join(heavy_lines)
+    if not any(ln.strip() and not ln.strip().startswith(("//", "#line")) for ln in heavy_lines):
+        return None
+    if "builtin_tid" in heavy_text or "_idx" in heavy_text:
+        return None
+
+    # Identify all non-constant variables from filter_lines that are read by heavy_lines.
+    var_tok_re = re.compile(r"\b(var_\d+)\b")
+    filter_vars = set(var_tok_re.findall("\n".join(filter_lines)))
+    heavy_uses = set(var_tok_re.findall(heavy_text))
+    var_by_name = {v.emit(): v for v in adj.variables}
+
+    live_out_vars = []  # list of (name, ctype, vec_len) where vec_len == 0 for scalar
+    total_live_bytes = 0
+    for name in sorted(filter_vars & heavy_uses, key=lambda x: int(x.split("_")[1])):
+        v = var_by_name.get(name)
+        if v is None:
+            return None
+        if v.constant is not None:
+            continue
+        if is_reference(v.type) or is_array(v.type):
+            return None
+        if warp._src.types.type_is_scalar(v.type) or v.type in (builtins.bool, builtins.int, builtins.float):
+            if v.type in (builtins.bool, warp._src.types.bool):
+                vbytes = 1
+            elif v.type in (builtins.int, builtins.float):
+                vbytes = 4
+            else:
+                vbytes = warp._src.types.type_size_in_bytes(v.type)
+            total_live_bytes += vbytes
+            live_out_vars.append((name, v.ctype(), 0))
+        elif type_is_vector(v.type) and warp._src.types.type_is_scalar(v.type._wp_scalar_type_):
+            vlen = int(v.type._length_)
+            ebytes = warp._src.types.type_size_in_bytes(v.type._wp_scalar_type_)
+            total_live_bytes += vlen * ebytes
+            live_out_vars.append((name, Var.dtype_to_ctype(v.type._wp_scalar_type_), vlen))
+        else:
+            return None
+
+    # Per-wave lockstep 64-entry LDS queue (ZERO __syncthreads):
+    # Each Wave32 independently refills its 64-entry live-out queue until >= 32 passing items
+    # are ready, then executes the heavy body at 32/32 full lane utilization.
+    max_waves = block_dim // 32
+    q_entries = 64 * max_waves
+    if total_live_bytes * q_entries > 11264:
+        return None
+
+    rewritten_filter = []
+    for ln in filter_lines:
+        if ln.strip() == "return;":
+            lead = ln[: len(ln) - len(ln.lstrip())]
+            rewritten_filter.append(f"{lead}            {{ wp_wfc_pass = false; goto wp_wfc_filter_done; }}")
+        else:
+            rewritten_filter.append(f"            {ln}")
+
+    rewritten_heavy = []
+    for ln in heavy_lines:
+        if ln.strip() == "return;":
+            lead = ln[: len(ln) - len(ln.lstrip())]
+            rewritten_heavy.append(f"{lead}        goto wp_wfc_heavy_done;")
+        else:
+            rewritten_heavy.append(f"        {ln}")
+
+    pad = lines[tid_line][: len(lines[tid_line]) - len(lines[tid_line].lstrip())]
+    smem_decls = []
+    smem_stores = []
+    smem_loads = []
+    for name, ctype, vlen in live_out_vars:
+        if vlen == 0:
+            smem_decls.append(f"{pad}__shared__ {ctype} wp_wfc_{name}[{q_entries}];")
+            smem_stores.append(f"{pad}                    wp_wfc_{name}[wp_wfc_slot] = {name};")
+            smem_loads.append(f"{pad}        {name} = wp_wfc_{name}[wp_wfc_rslot];")
+        else:
+            for k in range(vlen):
+                smem_decls.append(f"{pad}__shared__ {ctype} wp_wfc_{name}_{k}[{q_entries}];")
+                smem_stores.append(f"{pad}                    wp_wfc_{name}_{k}[wp_wfc_slot] = {name}[{k}];")
+                smem_loads.append(f"{pad}        {name}[{k}] = wp_wfc_{name}_{k}[wp_wfc_rslot];")
+
+    compacted = [
+        *decl_lines,
+        *smem_decls,
+        f"{pad}const unsigned int wp_wfc_lane = threadIdx.x & 31u;",
+        f"{pad}const unsigned int wp_wfc_wave = threadIdx.x >> 5;",
+        f"{pad}const size_t wp_wfc_blk = static_cast<size_t>(blockIdx.z * gridDim.y + blockIdx.y) * static_cast<size_t>(gridDim.x) + static_cast<size_t>(blockIdx.x);",
+        f"{pad}size_t wp_wfc_base = wp_wfc_blk * static_cast<size_t>(blockDim.x) + static_cast<size_t>(wp_wfc_wave << 5);",
+        f"{pad}const size_t wp_wfc_stride = static_cast<size_t>(gridDim.z) * static_cast<size_t>(gridDim.y) * static_cast<size_t>(gridDim.x) * static_cast<size_t>(blockDim.x);",
+        f"{pad}unsigned int wp_wfc_cnt = 0u;",
+        f"{pad}while (true) {{",
+        f"{pad}    while (wp_wfc_cnt < 32u && wp_wfc_base < dim.size) {{",
+        f"{pad}        const size_t _idx = wp_wfc_base + static_cast<size_t>(wp_wfc_lane);",
+        f"{pad}        wp_wfc_base += wp_wfc_stride;",
+        f"{pad}        bool wp_wfc_pass = (_idx < dim.size);",
+        f"{pad}        if (wp_wfc_pass) {{",
+        *rewritten_filter,
+        f"{pad}        }}",
+        f"{pad}    wp_wfc_filter_done:;",
+        f"{pad}        const unsigned int wp_wfc_mask = static_cast<unsigned int>(__ballot(wp_wfc_pass));",
+        f"{pad}        const unsigned int wp_wfc_npass = __popc(wp_wfc_mask);",
+        f"{pad}        if (wp_wfc_npass > 0u) {{",
+        f"{pad}            if (wp_wfc_pass) {{",
+        f"{pad}                const unsigned int wp_wfc_slot = (wp_wfc_wave << 6) + wp_wfc_cnt + __builtin_amdgcn_mbcnt_lo(wp_wfc_mask, 0u);",
+        *smem_stores,
+        f"{pad}            }}",
+        f"{pad}            wp_wfc_cnt += wp_wfc_npass;",
+        f"{pad}        }}",
+        f"{pad}    }}",
+        f"{pad}    if (wp_wfc_cnt == 0u) break;",
+        f"{pad}    __builtin_amdgcn_wave_barrier();",
+        f'{pad}    asm volatile("" ::: "memory");',
+        f"{pad}    const unsigned int wp_wfc_take = (wp_wfc_cnt >= 32u) ? 32u : wp_wfc_cnt;",
+        f"{pad}    wp_wfc_cnt -= wp_wfc_take;",
+        f"{pad}    if (wp_wfc_lane < wp_wfc_take) {{",
+        f"{pad}        const unsigned int wp_wfc_rslot = (wp_wfc_wave << 6) + wp_wfc_cnt + wp_wfc_lane;",
+        *smem_loads,
+        *rewritten_heavy,
+        f"{pad}    }}",
+        f"{pad}wp_wfc_heavy_done:;",
+        f"{pad}}}",
+    ]
+    return "\n".join(compacted) + "\n"
+
+
 def codegen_func_forward(
     adj,
     func_type="kernel",
@@ -10309,6 +10953,7 @@ def codegen_func_forward(
     read_motion=False,
     lds_wrapper_out=None,
     hip_host_disjoint=False,
+    kernel_options=None,
 ):
     if device == "cpu":
         indent = 4
@@ -10384,6 +11029,8 @@ def codegen_func_forward(
                 )
                 if lds_begin:
                     lds_wrapper_out[:] = [lds_begin, lds_end]
+        if func_type == "kernel" and not grid_stride and (lds_wrapper_out is None or not lds_wrapper_out[0]):
+            body = _apply_hip_wave_filter_compaction(adj, body, kernel_options or adj.builder_options)
 
     for f in body:
         if group_scalar and f.strip() == adj.hip_tid_statement[0]:
@@ -10712,9 +11359,15 @@ def codegen_func(
             and not adj.force_adjoint_codegen
             and not template_params
         ):
-            from warp._src.hip_tendon_wave import maybe_emit_lds_atomic_func_sibling  # noqa: PLC0415
+            from warp._src.hip_tendon_wave import (  # noqa: PLC0415
+                maybe_emit_lds_atomic_func_sibling,
+                maybe_emit_lds_dirty_func_sibling,
+            )
 
             s += maybe_emit_lds_atomic_func_sibling(
+                adj, c_func_name, return_type, forward_args, forward_body
+            )
+            s += maybe_emit_lds_dirty_func_sibling(
                 adj, c_func_name, return_type, forward_args, forward_body
             )
         if (
@@ -11167,6 +11820,7 @@ def codegen_kernel(kernel, device, options, hip_forward_param_roles=None):
                       and hip_group_scalar_branches(adj)),
         read_motion=kernel.grid_stride and not options["enable_backward"] and not is_external_constant_params_entry,
         lds_wrapper_out=lds_wrapper_out,
+        kernel_options=options,
     )
     if lds_wrapper_out is not None:
         template_fmt_args.update(layout_begin=lds_wrapper_out[0], layout_end=lds_wrapper_out[1])
@@ -11241,6 +11895,28 @@ def codegen_kernel(kernel, device, options, hip_forward_param_roles=None):
             }
         )
         template += template_backward
+
+    if (
+        device == "cuda"
+        and not is_external_constant_params_entry
+        and hip_forward_param_roles is not None
+        and not kernel.grid_stride
+        and adj.kernel_dim == 1
+        and not options["enable_backward"]
+        and not adj.get_total_required_shared()
+        and not any(is_tile(var.type) or is_tile_stack(var.type) for var in adj.variables)
+        and not forward_tile_storage_str
+        and not forward_smem_spilling_str
+        and not explicit_launch_bounds
+        and str(options.get("output_arch", "")).partition(":")[0] == "gfx1201"
+        and options.get("mode", "release") == "release"
+    ):
+        wgc_body = _build_hip_wg_filter_compact_body(adj, forward_body, options, block_dim=128)
+        if wgc_body is not None:
+            template = cuda_kernel_template_forward_wg_compact
+            template_fmt_args["forward_body"] = wgc_body
+            template_fmt_args["launch_bounds_str"] = "__launch_bounds__(128) "
+            hip_forward_param_roles[template_fmt_args["forward_name"] + "_wg_filter_compact"] = True
 
     s = template.format(**template_fmt_args)
     staged = None
@@ -11698,6 +12374,50 @@ def codegen_kernel(kernel, device, options, hip_forward_param_roles=None):
                         }
                         hip_forward_param_roles[done_name] = done_meta
                         s += "\n#if defined(__gfx1201__)\n" + template_forward.format(**done_extra) + "\n#endif\n"
+            if (
+                not forward_tile_storage_str
+                and not forward_smem_spilling_str
+                and not template_fmt_args.get("layout_begin")
+                and not any(k.startswith(template_fmt_args["forward_name"] + "_") for k in hip_forward_param_roles)
+            ):
+                from warp._src.hip_tendon_wave import (  # noqa: PLC0415
+                    project_1d_reg_tile_wave32_packed,
+                    project_small_grid_coop_minmax,
+                )
+
+                reg_tile_packed = project_1d_reg_tile_wave32_packed(adj, options, forward_body)
+                if reg_tile_packed is not None:
+                    rt_name = template_fmt_args["forward_name"] + "_reg_tile_wave32_packed"
+                    rt_extra = template_fmt_args | {
+                        "forward_name": rt_name,
+                        "forward_body": reg_tile_packed,
+                        "forward_tile_storage_str": "",
+                        "forward_tile_reset_str": "",
+                        "launch_bounds_str": "__launch_bounds__(128) ",
+                    }
+                    hip_forward_param_roles[rt_name] = True
+                    s += (
+                        "\n#if defined(__gfx1201__)\n"
+                        + cuda_kernel_template_forward_nogs_1d.format(**rt_extra)
+                        + "\n#endif\n"
+                    )
+                else:
+                    coop_minmax = project_small_grid_coop_minmax(adj, options, forward_body)
+                    if coop_minmax is not None:
+                        cm_name = template_fmt_args["forward_name"] + "_coop_minmax"
+                        cm_extra = template_fmt_args | {
+                            "forward_name": cm_name,
+                            "forward_body": coop_minmax,
+                            "forward_tile_storage_str": "",
+                            "forward_tile_reset_str": "",
+                            "launch_bounds_str": "__launch_bounds__(256) ",
+                        }
+                        hip_forward_param_roles[cm_name] = True
+                        s += (
+                            "\n#if defined(__gfx1201__)\n"
+                            + cuda_kernel_template_forward_coop_1blk.format(**cm_extra)
+                            + "\n#endif\n"
+                        )
     if (
         device == "cuda"
         and kernel.grid_stride
@@ -11765,7 +12485,19 @@ def codegen_kernel(kernel, device, options, hip_forward_param_roles=None):
         and "__syncthreads" not in forward_body
         and not _nogs_2d_heavy_callees
     )
-    if hip_nogs_1d or hip_nogs_2d:
+    hip_nogs_3d = (
+        hip_nogs_eligible_base
+        and adj.kernel_dim == 3
+        and str(options.get("output_arch", "")).partition(":")[0] == "gfx1201"
+        and options.get("mode", "release") == "release"
+        and not options.get("verify_fp")
+        and not explicit_launch_bounds
+        and not hip_group_scalar_branches(adj)
+        and "threadIdx" not in forward_body
+        and "blockDim" not in forward_body
+        and "__syncthreads" not in forward_body
+    )
+    if hip_nogs_1d or hip_nogs_2d or hip_nogs_3d:
         nogs_name = template_fmt_args["forward_name"] + "_nogs"
         nogs_body = adj.deterministic.kernel_locals(device) + codegen_func_forward(
             adj,
@@ -11779,9 +12511,11 @@ def codegen_kernel(kernel, device, options, hip_forward_param_roles=None):
         raw_nogs_body = nogs_body
         if hip_nogs_2d:
             from warp._src.hip_tendon_wave import (  # noqa: PLC0415
+                rewrite_2d_large_wo_nt_stores,
                 rewrite_2d_row_lds_atomics,
                 rewrite_2d_row_lds_staging,
                 rewrite_csr_row_copy_wave,
+                rewrite_csr_spmv_wave,
                 rewrite_tid2d_u32,
             )
 
@@ -11793,8 +12527,16 @@ def codegen_kernel(kernel, device, options, hip_forward_param_roles=None):
             else:
                 nogs_body = rewrite_tid2d_u32(nogs_body)
                 nogs_body, _ = rewrite_csr_row_copy_wave(adj, nogs_body)
+                nogs_body, _ = rewrite_csr_spmv_wave(adj, nogs_body)
+                nogs_body = rewrite_2d_large_wo_nt_stores(adj, nogs_body)
                 nogs_tmpl = cuda_kernel_template_forward_nogs_2d
             nogs_meta = {"high_store": False, "dim": 2}
+        elif hip_nogs_3d:
+            from warp._src.hip_tendon_wave import rewrite_tid3d_u32  # noqa: PLC0415
+
+            nogs_body = rewrite_tid3d_u32(nogs_body)
+            nogs_tmpl = cuda_kernel_template_forward_nogs_2d
+            nogs_meta = {"high_store": False, "dim": 3}
         else:
             nogs_tmpl = cuda_kernel_template_forward_nogs_1d
             nogs_meta = {"high_store": nogs_body.count("wp::array_store(") >= 4, "dim": 1}
@@ -11816,7 +12558,11 @@ def codegen_kernel(kernel, device, options, hip_forward_param_roles=None):
         and str(options.get("output_arch", "")).partition(":")[0] == "gfx1201"
         and options.get("mode", "release") == "release"
     ):
-        from warp._src.hip_tendon_wave import analyze_zero_array_dead_branch, rewrite_tid2d_u32  # noqa: PLC0415
+        from warp._src.hip_tendon_wave import (  # noqa: PLC0415
+            analyze_zero_array_dead_branch,
+            rewrite_2d_large_wo_nt_stores,
+            rewrite_tid2d_u32,
+        )
 
         za_base_body = raw_nogs_body if hip_nogs_2d else forward_body
         za_res = analyze_zero_array_dead_branch(adj, za_base_body, options)
@@ -11825,6 +12571,7 @@ def codegen_kernel(kernel, device, options, hip_forward_param_roles=None):
             za_name = template_fmt_args["forward_name"] + "_zero_arr"
             if hip_nogs_2d:
                 za_body = rewrite_tid2d_u32(za_body)
+                za_body = rewrite_2d_large_wo_nt_stores(adj, za_body)
                 za_tmpl = cuda_kernel_template_forward_nogs_2d
                 za_extra = template_fmt_args | {
                     "forward_name": za_name,

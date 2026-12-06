@@ -1189,9 +1189,13 @@ class KernelHooks:
         self.hip_gather_owners = ()
         self.hip_nogs_forward = None
         self.hip_nogs_high_store = False
+        self.hip_nogs_row_lds_grid = None
         self.hip_zero_arr_forward = None
         self.hip_zero_arr_meta = None
+        self.hip_reg_tile_wave32_packed = None
+        self.hip_small_grid_coop_minmax = None
         self.hip_bd_agnostic = False
+        self.hip_wg_filter_compact = False
         self.backward = backward
 
         self.forward_smem_bytes = forward_smem_bytes
@@ -4120,6 +4124,12 @@ class ModuleBuilder:
         for kernel in self.kernels:
             source += warp._src.codegen.codegen_kernel(kernel, device, self.options, self.hip_forward_param_roles)
             if device == "cuda":
+                row_lds_grid = getattr(kernel.adj, "hip_row_lds_grid_meta", None)
+                if row_lds_grid is not None:
+                    nogs_name = warp._src.codegen.cuda_kernel_forward_name(kernel) + "_nogs"
+                    nogs_entry = self.hip_forward_param_roles.get(nogs_name)
+                    if isinstance(nogs_entry, dict):
+                        nogs_entry["row_lds_grid"] = row_lds_grid
                 from warp._src.hip_broadphase_opt import maybe_emit_pair_filter_lds  # noqa: PLC0415
 
                 source += maybe_emit_pair_filter_lds(kernel, device, self.options, self.hip_forward_param_roles)
@@ -4910,6 +4920,7 @@ class ModuleExec:
                     self.device.context, self.handle, nogs_name.encode("utf-8")
                 )
                 hooks.hip_nogs_high_store = isinstance(nogs_meta, dict) and bool(nogs_meta.get("high_store"))
+                hooks.hip_nogs_row_lds_grid = nogs_meta.get("row_lds_grid") if isinstance(nogs_meta, dict) else None
             zero_arr_name = forward_name + "_zero_arr"
             zero_arr_meta = self.meta.get(zero_arr_name)
             if zero_arr_meta is not None and self.device.is_hip and self.device.arch_str.partition(":")[0] == "gfx1201":
@@ -4917,6 +4928,16 @@ class ModuleExec:
                     self.device.context, self.handle, zero_arr_name.encode("utf-8")
                 )
                 hooks.hip_zero_arr_meta = zero_arr_meta
+            rt_wp_name = forward_name + "_reg_tile_wave32_packed"
+            if self.meta.get(rt_wp_name) and self.device.is_hip and self.device.arch_str.partition(":")[0] == "gfx1201":
+                hooks.hip_reg_tile_wave32_packed = runtime.core.wp_cuda_get_kernel(
+                    self.device.context, self.handle, rt_wp_name.encode("utf-8")
+                )
+            cm_name = forward_name + "_coop_minmax"
+            if self.meta.get(cm_name) and self.device.is_hip and self.device.arch_str.partition(":")[0] == "gfx1201":
+                hooks.hip_small_grid_coop_minmax = runtime.core.wp_cuda_get_kernel(
+                    self.device.context, self.handle, cm_name.encode("utf-8")
+                )
             if (
                 (hooks.hip_nogs_forward or hooks.hip_zero_arr_forward)
                 and forward_kernel
@@ -4950,6 +4971,12 @@ class ModuleExec:
                 and self.device.arch_str.partition(":")[0] == "gfx1201"
             ):
                 hooks.hip_bd_agnostic = True
+            if (
+                self.meta.get(forward_name + "_wg_filter_compact")
+                and self.device.is_hip
+                and self.device.arch_str.partition(":")[0] == "gfx1201"
+            ):
+                hooks.hip_wg_filter_compact = True
             mj_compact_name = forward_name + "_muljac_compact"
             mj_compact_meta = self.meta.get(mj_compact_name)
             if mj_compact_meta is not None and self.device.is_hip and self.device.arch_str.partition(":")[0] == "gfx1201":
@@ -4983,6 +5010,8 @@ class ModuleExec:
                     "hip_contact_update_wave",
                     "hip_nogs_forward",
                     "hip_zero_arr_forward",
+                    "hip_reg_tile_wave32_packed",
+                    "hip_small_grid_coop_minmax",
                     "hip_branch_loop_compact",
                     "hip_muljac_compact",
                     "hip_pair_filter_lds",
@@ -12434,6 +12463,74 @@ def _hip_nogs_forward(hooks, bounds, block_dim, max_blocks):
     return hooks.forward
 
 
+def _hip_nogs_row_lds_launch(hooks, values, bounds, block_dim, max_blocks):
+    meta = hooks.hip_nogs_row_lds_grid
+    if meta is None:
+        return None, 0
+    eff_block_dim = block_dim if block_dim > 0 else 256
+    if len(bounds.shape) != 2:
+        return None, 0
+    s0 = int(bounds.shape[0])
+    s1 = int(bounds.shape[1])
+    if s0 <= 0 or s1 <= 0:
+        return None, 0
+    mode = meta.get("mode")
+    dyn_smem = 0
+    if mode == "atomics":
+        tot = 0
+        elem_floats_list = meta.get("target_elem_floats")
+        for i_t, idx in enumerate(meta["target_indices"]):
+            if idx >= len(values):
+                return None, 0
+            arr = values[idx]
+            if type(arr) is not warp.array or arr.ndim != 2:
+                return None, 0
+            ef = int(elem_floats_list[i_t]) if elem_floats_list is not None else 1
+            if arr.strides[1] != ef * 4 or arr.strides[0] < 0 or (arr.strides[0] & 3) != 0:
+                return None, 0
+            if arr.shape[0] != s0 or arr.shape[1] <= 0:
+                return None, 0
+            tot += int(arr.shape[1]) * ef
+        min_s1_mult = int(meta.get("min_s1_mult", 0))
+        if min_s1_mult > 0 and s1 * min_s1_mult < tot:
+            return None, 0
+        if tot > meta["lds_cap"]:
+            return None, 0
+        if eff_block_dim == 256 and s1 <= 64 and tot <= meta["row4_cap"]:
+            rows_per_blk = 4
+        elif eff_block_dim == 256 and s1 <= 256 and tot <= meta["row2_cap"]:
+            rows_per_blk = 2
+        else:
+            rows_per_blk = 1
+    elif mode == "staging":
+        if s1 > eff_block_dim:
+            return None, 0
+        tot_bytes = 0
+        for idx, elem_bytes in meta["target_specs"]:
+            if idx >= len(values):
+                return None, 0
+            arr = values[idx]
+            if type(arr) is not warp.array or arr.ndim != 2:
+                return None, 0
+            if arr.strides[1] != elem_bytes or arr.strides[0] < 0:
+                return None, 0
+            if arr.shape[0] != s0 or arr.shape[1] <= 0:
+                return None, 0
+            tot_bytes += (int(arr.shape[1]) * elem_bytes + 15) & ~15
+        if tot_bytes > meta["max_bytes"]:
+            return None, 0
+        rows_per_blk = 2 if (eff_block_dim == 256 and s1 <= 128 and tot_bytes <= meta["row2_bytes"]) else 1
+    else:
+        return None, 0
+    exact_size = None
+    if max_blocks == 0 and eff_block_dim == 256:
+        exact_blocks = (s0 + rows_per_blk - 1) // rows_per_blk
+        cand = exact_blocks * 256
+        if 0 < cand <= 0xFFFFFFFF:
+            exact_size = cand
+    return exact_size, dyn_smem
+
+
 def _hip_zero_arr_forward(hooks, values, bounds, block_dim, max_blocks):
     meta = hooks.hip_zero_arr_meta
     if meta is None:
@@ -14661,6 +14758,32 @@ def launch(
                             forward_grid_stride = 0
                             forward_max_blocks = 0
                             forward_smem_bytes = 0
+                        elif hooks.hip_reg_tile_wave32_packed and (
+                            block_dim == 32
+                            and bounds.coord_mult == 32
+                            and bounds.size >= 4 * 32
+                            and (bounds.size & 31) == 0
+                            and bounds.size <= 0xFFFFFFFF
+                            and (max_blocks == 0 or bounds.size <= max_blocks * 128)
+                        ):
+                            forward_kernel = hooks.hip_reg_tile_wave32_packed
+                            forward_block_dim = 128
+                            forward_grid_stride = 0
+                            forward_smem_bytes = 0
+                        elif (
+                            hooks.hip_small_grid_coop_minmax
+                            and 0 < bounds.size <= 128
+                            and forward_smem_bytes == 0
+                        ):
+                            coop_bd = int(os.environ.get("WARP_HIP_COOP_MINMAX_BLOCK_DIM", "128"))
+                            if coop_bd not in (32, 64, 128, 256):
+                                coop_bd = 128
+                            forward_kernel = hooks.hip_small_grid_coop_minmax
+                            forward_block_dim = coop_bd
+                            forward_size = bounds.size * coop_bd
+                            forward_max_blocks = 0
+                            forward_grid_stride = 0
+                            forward_smem_bytes = 0
                         elif hooks.hip_lane_column_cas:
                             forward_kernel = _hip_lane_column_cas_forward(hooks, params, fwd_args, device, bounds, block_dim)
                         elif hooks.hip_contact_update_wave:
@@ -14728,6 +14851,17 @@ def launch(
                                     if forward_max_blocks == 0 or cap_blocks < forward_max_blocks:
                                         forward_max_blocks = cap_blocks
                         elif (
+                            hooks.hip_wg_filter_compact
+                            and not kernel.grid_stride
+                            and forward_smem_bytes == 0
+                        ):
+                            forward_block_dim = 128
+                            forward_grid_stride = 1
+                            cap_mult = int(os.environ.get("WARP_HIP_WFC_BLOCKS_PER_CU", "8"))
+                            cap_blocks = device.sm_count * cap_mult
+                            if forward_max_blocks == 0 or cap_blocks < forward_max_blocks:
+                                forward_max_blocks = cap_blocks
+                        elif (
                             hooks.hip_bd_agnostic
                             and not kernel.grid_stride
                             and block_dim == 128
@@ -14737,6 +14871,18 @@ def launch(
                             bd_ovr = int(os.environ.get("WARP_HIP_WG128_BLOCK_DIM", "256"))
                             if 0 < bd_ovr <= max(block_dim, 256):
                                 forward_block_dim = bd_ovr
+                    if (
+                        forward_kernel is hooks.hip_nogs_forward
+                        and hooks.hip_nogs_row_lds_grid is not None
+                    ):
+                        exact_size, dyn_smem = _hip_nogs_row_lds_launch(
+                            hooks, fwd_args, bounds, forward_block_dim, forward_max_blocks
+                        )
+                        if dyn_smem > 0:
+                            forward_smem_bytes = dyn_smem
+                        if exact_size is not None:
+                            forward_size = exact_size
+                            forward_grid_stride = 0
                     if runtime.core.wp_cuda_launch_kernel(
                         device.context,
                         forward_kernel,

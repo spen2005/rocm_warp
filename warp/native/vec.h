@@ -76,7 +76,15 @@ template <unsigned Length, typename Type> struct vec_t {
     {
         assert(index < Length);
 #if defined(__gfx1201__)
-        if constexpr (Length <= 6) {
+        if constexpr (Length == 8) {
+            Type t01 = (index & 1) ? c[1] : c[0];
+            Type t23 = (index & 1) ? c[3] : c[2];
+            Type t45 = (index & 1) ? c[5] : c[4];
+            Type t67 = (index & 1) ? c[7] : c[6];
+            Type t03 = (index & 2) ? t23 : t01;
+            Type t47 = (index & 2) ? t67 : t45;
+            return (index & 4) ? t47 : t03;
+        } else if constexpr (Length <= 8) {
             Type result = c[0];
             #pragma unroll
             for (unsigned k = 1; k < Length; ++k) {
@@ -683,7 +691,7 @@ inline CUDA_CALLABLE void add_inplace(vec_t<Length, Type>& v, int idx, Type valu
     }
 
 #if defined(__gfx1201__)
-    if constexpr (Length <= 6) {
+    if constexpr (Length <= 8) {
         #pragma unroll
         for (unsigned k = 0; k < Length; ++k) {
             if (idx == static_cast<int>(k)) {
@@ -734,7 +742,7 @@ adj_add_inplace(vec_t<Length, Type>& v, int idx, Type value, vec_t<Length, Type>
     }
 
 #if defined(__gfx1201__)
-    if constexpr (Length <= 6) {
+    if constexpr (Length <= 8) {
         adj_value += static_cast<const vec_t<Length, Type>&>(adj_v)[idx];
         return;
     }
@@ -786,7 +794,7 @@ inline CUDA_CALLABLE void sub_inplace(vec_t<Length, Type>& v, int idx, Type valu
     }
 
 #if defined(__gfx1201__)
-    if constexpr (Length <= 6) {
+    if constexpr (Length <= 8) {
         #pragma unroll
         for (unsigned k = 0; k < Length; ++k) {
             if (idx == static_cast<int>(k)) {
@@ -837,7 +845,7 @@ adj_sub_inplace(vec_t<Length, Type>& v, int idx, Type value, vec_t<Length, Type>
     }
 
 #if defined(__gfx1201__)
-    if constexpr (Length <= 6) {
+    if constexpr (Length <= 8) {
         adj_value -= static_cast<const vec_t<Length, Type>&>(adj_v)[idx];
         return;
     }
@@ -889,7 +897,7 @@ inline CUDA_CALLABLE void bit_and_inplace(vec_t<Length, Type>& v, int idx, Type 
     }
 
 #if defined(__gfx1201__)
-    if constexpr (Length <= 6) {
+    if constexpr (Length <= 8) {
         #pragma unroll
         for (unsigned k = 0; k < Length; ++k) {
             if (idx == static_cast<int>(k)) {
@@ -939,7 +947,7 @@ inline CUDA_CALLABLE void bit_or_inplace(vec_t<Length, Type>& v, int idx, Type v
     }
 
 #if defined(__gfx1201__)
-    if constexpr (Length <= 6) {
+    if constexpr (Length <= 8) {
         #pragma unroll
         for (unsigned k = 0; k < Length; ++k) {
             if (idx == static_cast<int>(k)) {
@@ -989,7 +997,7 @@ inline CUDA_CALLABLE void bit_xor_inplace(vec_t<Length, Type>& v, int idx, Type 
     }
 
 #if defined(__gfx1201__)
-    if constexpr (Length <= 6) {
+    if constexpr (Length <= 8) {
         #pragma unroll
         for (unsigned k = 0; k < Length; ++k) {
             if (idx == static_cast<int>(k)) {
@@ -1039,7 +1047,7 @@ inline CUDA_CALLABLE void assign_inplace(vec_t<Length, Type>& v, int idx, Type v
     }
 
 #if defined(__gfx1201__)
-    if constexpr (Length <= 6) {
+    if constexpr (Length <= 8) {
         #pragma unroll
         for (unsigned k = 0; k < Length; ++k) {
             if (idx == static_cast<int>(k)) {
@@ -1089,7 +1097,7 @@ inline CUDA_CALLABLE void adj_assign_inplace(
     }
 
 #if defined(__gfx1201__)
-    if constexpr (Length <= 6) {
+    if constexpr (Length <= 8) {
         adj_value += static_cast<const vec_t<Length, Type>&>(adj_v)[idx];
         return;
     }
@@ -1141,7 +1149,7 @@ inline CUDA_CALLABLE vec_t<Length, Type> assign_copy(vec_t<Length, Type>& v, int
 
     vec_t<Length, Type> ret(v);
 #if defined(__gfx1201__)
-    if constexpr (Length <= 6) {
+    if constexpr (Length <= 8) {
         #pragma unroll
         for (unsigned k = 0; k < Length; ++k) {
             if (idx == static_cast<int>(k)) {
@@ -1262,6 +1270,20 @@ template <unsigned Length, typename Type> inline CUDA_CALLABLE Type length_sq(ve
 
 template <unsigned Length, typename Type> inline CUDA_CALLABLE vec_t<Length, Type> normalize(vec_t<Length, Type> a)
 {
+#if defined(__gfx1201__)
+    if constexpr (__is_same(Type, float)) {
+        float l_sq = range_safe_length_sq(a);
+        vec_t<Length, Type> ret;
+        if (l_sq > 0.0f) {
+            float inv_l = rsqrtf(l_sq);
+            #pragma unroll
+            for (unsigned i = 0; i < Length; ++i) {
+                ret[i] = a[i] * inv_l;
+            }
+        }
+        return ret;
+    }
+#endif
     using Compute = typename range_safe_compute_type<Type>::type;
     Compute l = sqrt(range_safe_length_sq(a));
     vec_t<Length, Type> ret;
@@ -1833,7 +1855,7 @@ adj_extract(const vec_t<Length, Type>& a, int idx, vec_t<Length, Type>& adj_a, i
     }
 
 #if defined(__gfx1201__)
-    if constexpr (Length <= 6) {
+    if constexpr (Length <= 8) {
         #pragma unroll
         for (unsigned k = 0; k < Length; ++k) {
             if (idx == static_cast<int>(k)) {

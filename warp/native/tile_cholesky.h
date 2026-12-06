@@ -137,12 +137,13 @@ inline CUDA_CALLABLE void scalar_cholesky_impl(TileA& A, TileOut& Out)
                 asm volatile("" ::: "memory");
             };
             auto wave32_sum = [](float v) {
-                v += __shfl_xor(v, 16, 32);
-                v += __shfl_xor(v, 8, 32);
-                v += __shfl_xor(v, 4, 32);
-                v += __shfl_xor(v, 2, 32);
-                v += __shfl_xor(v, 1, 32);
-                return v;
+                v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xb1, 0xf, 0xf, true));
+                v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x4e, 0xf, 0xf, true));
+                v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x164, 0xf, 0xf, true));
+                v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x168, 0xf, 0xf, true));
+                const float lo = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v), 0));
+                const float hi = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v), 16));
+                return lo + hi;
             };
 
             // Step 1: Factorize top-left 32x32 block A_00 in registers.
@@ -769,12 +770,13 @@ inline __device__ void hip_wave32_cholesky_solve_reg_core(
         return __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, value), source));
     };
     auto wave32_sum = [](float v) {
-        v += __shfl_xor(v, 16, 32);
-        v += __shfl_xor(v, 8, 32);
-        v += __shfl_xor(v, 4, 32);
-        v += __shfl_xor(v, 2, 32);
-        v += __shfl_xor(v, 1, 32);
-        return v;
+        v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xb1, 0xf, 0xf, true));
+        v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x4e, 0xf, 0xf, true));
+        v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x164, 0xf, 0xf, true));
+        v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x168, 0xf, 0xf, true));
+        const float lo = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v), 0));
+        const float hi = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v), 16));
+        return lo + hi;
     };
 
     if constexpr (N <= 32) {
@@ -787,9 +789,10 @@ inline __device__ void hip_wave32_cholesky_solve_reg_core(
             for (int k = 0; k < j; ++k) {
                 value -= factors[k] * readlane(factors[k], j);
             }
-            const float diag = wp::sqrt(readlane(value, j));
-            const float inv_diag = 1.0f / diag;
-            const float solve_inv_diag = (diag != 0.0f) ? inv_diag : 1.0f;
+            const float diag_sq = readlane(value, j);
+            const float inv_diag = (diag_sq > 0.0f) ? rsqrtf(diag_sq) : 0.0f;
+            const float diag = diag_sq * inv_diag;
+            const float solve_inv_diag = (diag_sq > 0.0f) ? inv_diag : 1.0f;
             if (lane == j)
                 my_solve_inv_diag = solve_inv_diag;
             factors[j] = (lane == j) ? diag : value * inv_diag;
@@ -800,10 +803,24 @@ inline __device__ void hip_wave32_cholesky_solve_reg_core(
                 val0 -= factors[j] * pivot;
         }
         store_l(factors, nullptr, nullptr);
+        if (lane == N - 1)
+            val0 *= my_solve_inv_diag;
 #pragma unroll
-        for (int i = N - 1; i >= 0; --i) {
-            const float prod = (lane > i && lane < N) ? (factors[i] * val0) : 0.0f;
-            const float dot = wave32_sum(prod);
+        for (int i = N - 2; i >= 0; --i) {
+            float dot;
+            if (i == N - 2) {
+                dot = readlane(factors[i] * val0, N - 1);
+            } else if (i >= 15) {
+                float v = (lane > i && lane < N) ? (factors[i] * val0) : 0.0f;
+                v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xb1, 0xf, 0xf, true));
+                v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x4e, 0xf, 0xf, true));
+                v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x164, 0xf, 0xf, true));
+                v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x168, 0xf, 0xf, true));
+                dot = readlane(v, 16);
+            } else {
+                const float prod = (lane > i && lane < N) ? (factors[i] * val0) : 0.0f;
+                dot = wave32_sum(prod);
+            }
             if (lane == i)
                 val0 = (val0 - dot) * my_solve_inv_diag;
         }
@@ -819,9 +836,10 @@ inline __device__ void hip_wave32_cholesky_solve_reg_core(
             for (int k = 0; k < j; ++k) {
                 value -= factors[k] * readlane(factors[k], j);
             }
-            const float diag = wp::sqrt(readlane(value, j));
-            const float inv_diag = 1.0f / diag;
-            const float solve_inv_diag = (diag != 0.0f) ? inv_diag : 1.0f;
+            const float diag_sq = readlane(value, j);
+            const float inv_diag = (diag_sq > 0.0f) ? rsqrtf(diag_sq) : 0.0f;
+            const float diag = diag_sq * inv_diag;
+            const float solve_inv_diag = (diag_sq > 0.0f) ? inv_diag : 1.0f;
             if (lane == j) {
                 my_inv_diag0 = inv_diag;
                 my_solve_inv_diag0 = solve_inv_diag;
@@ -883,9 +901,10 @@ inline __device__ void hip_wave32_cholesky_solve_reg_core(
             for (int k = 0; k < j; ++k) {
                 value -= tail[k] * readlane(tail[k], j);
             }
-            const float diag = wp::sqrt(readlane(value, j));
-            const float inv_diag = 1.0f / diag;
-            const float solve_inv_diag = (diag != 0.0f) ? inv_diag : 1.0f;
+            const float diag_sq = readlane(value, j);
+            const float inv_diag = (diag_sq > 0.0f) ? rsqrtf(diag_sq) : 0.0f;
+            const float diag = diag_sq * inv_diag;
+            const float solve_inv_diag = (diag_sq > 0.0f) ? inv_diag : 1.0f;
             if (lane == j)
                 my_solve_inv_diag1 = solve_inv_diag;
             tail[j] = (lane == j) ? diag : value * inv_diag;
@@ -981,12 +1000,13 @@ inline __device__ float hip_wave32_reduce_add(float v0, float v1)
         if (lane < (N - 32))
             acc += v1;
     }
-    acc += __shfl_xor(acc, 16, 32);
-    acc += __shfl_xor(acc, 8, 32);
-    acc += __shfl_xor(acc, 4, 32);
-    acc += __shfl_xor(acc, 2, 32);
-    acc += __shfl_xor(acc, 1, 32);
-    return acc;
+    acc += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, acc), 0xb1, 0xf, 0xf, true));
+    acc += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, acc), 0x4e, 0xf, 0xf, true));
+    acc += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, acc), 0x164, 0xf, 0xf, true));
+    acc += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, acc), 0x168, 0xf, 0xf, true));
+    const float lo = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, acc), 0));
+    const float hi = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, acc), 16));
+    return lo + hi;
 }
 
 template <int N>
@@ -2056,7 +2076,7 @@ inline __device__ int hip_inc_hessian_wave_nosideband(
 //   Mode == 1 (chol_loop):    propagate dirty_panel_mask through prev_u_nz, skip clean panels
 //                             during factorization while running forward TRSV/GEMV on smem_rhs,
 //                             and fall back to full factorization on any invalid/non-finite pivot.
-template <bool WithNewtonDecrement, int VectorSize, int Mode>
+template <bool WithNewtonDecrement, int VectorSize, int Mode, bool SkipZeroU = false>
 inline __device__ bool hip_blocked_cholesky_augmented_factorize_solve_96_sideband(
     const array_t<float>& A,
     const array_t<float>& b,
@@ -2135,6 +2155,9 @@ inline __device__ bool hip_blocked_cholesky_augmented_factorize_solve_96_sideban
                 dirty0 = sb_row[1];
                 dirty1 = sb_row[2];
                 dirty2 = sb_row[3];
+            }
+            if (sideband.shape[1] >= 5) {
+                h_nz_word = sb_row[4];
             }
         }
     }
@@ -2332,12 +2355,7 @@ inline __device__ bool hip_blocked_cholesky_augmented_factorize_solve_96_sideban
             const int base_i = ti << 4;
             const bool i_is_last = (ti == ntiles - 1);
             bool nz = false;
-            if constexpr (Mode == 0) {
-                if (!(((h_nz_word & (1u << 15)) != 0u) && ((h_nz_word & (1u << off_idx(tk, ti))) == 0u))) {
-                    const unsigned int val_nz = load_tile_16x16_nz(work_tile, a_ptr + base_k * a_s0 + base_i, a_s0, i_is_last, lane);
-                    nz = (__ballot(val_nz != 0u) != 0ULL);
-                }
-            } else {
+            if (!(((h_nz_word & (1u << 15)) != 0u) && ((h_nz_word & (1u << off_idx(tk, ti))) == 0u))) {
                 const unsigned int val_nz = load_tile_16x16_nz(work_tile, a_ptr + base_k * a_s0 + base_i, a_s0, i_is_last, lane);
                 nz = (__ballot(val_nz != 0u) != 0ULL);
             }
@@ -2396,7 +2414,8 @@ inline __device__ bool hip_blocked_cholesky_augmented_factorize_solve_96_sideban
             if (!nz) {
                 const unsigned int bit = 1u << off_idx(tk, ti);
                 if (u_ptr != a_ptr && !(((sb_state & kPrevZeroValidBit) != 0u) && ((sb_state & bit) == 0u))) {
-                    zero_tile_16x16(u_ptr + base_k * u_s0 + base_i, u_s0, lane);
+                    if constexpr (!SkipZeroU)
+                        zero_tile_16x16(u_ptr + base_k * u_s0 + base_i, u_s0, lane);
                     if constexpr (Mode == 1) {
                         if ((sb_state & kCanReuseBit) != 0u)
                             or_dirty16(ti, 0xffffu);
@@ -2575,7 +2594,8 @@ inline __device__ bool hip_blocked_cholesky_solve_96(
     const array_t<float>& b,
     int matrix_size,
     array_t<float>& result_out,
-    vec_t<2, float>* ret_sums
+    vec_t<2, float>* ret_sums,
+    unsigned int known_nz_mask = 0x7fffu
 )
 {
     using namespace hip_blocked_cholesky_detail;
@@ -2622,11 +2642,14 @@ inline __device__ bool hip_blocked_cholesky_solve_96(
         const int base_i = ti << 4;
         float acc = 0.0f;
         for (int tj = 0; tj < ti; ++tj) {
+            const unsigned int bit = 1u << off_idx(tj, ti);
+            if (!(known_nz_mask & bit))
+                continue;
             const int base_j = tj << 4;
             const unsigned int val_nz = load_tile_16x16_nz(u_tile_a, u_ptr + base_j * u_s0 + base_i, u_s0, false, lane);
             if (__ballot(val_nz != 0u) == 0ULL)
                 continue;
-            nz_mask |= (1u << off_idx(tj, ti));
+            nz_mask |= bit;
             wave32_sync();
             const float* y_j = smem_rhs + base_j;
 #pragma unroll

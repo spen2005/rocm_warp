@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""In-place forward_body LICM + pyramidal CSE peephole for 1D _efc_contact_jac_sparse (nmaxdim=4) on gfx1201."""
+"""In-place forward_body LICM + CSE peephole for 1D _efc_contact_jac_sparse (pyramidal nmaxdim=4 and elliptic nmaxdim=3) on gfx1201."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ _ADDR_1D_RE = re.compile(r"(var_\d+) = wp::address\((var_\w+), (var_\w+)\);")
 _ADDR_2D_RE = re.compile(r"(var_\d+) = wp::address\((var_\w+), (var_\w+), (var_\w+)\);")
 _LOAD_RE = re.compile(r"(var_\d+) = wp::load\((var_\d+), (var_\w+), (var_\d+)\);")
 _COPY_RE = re.compile(r"(var_\d+) = wp::copy\((var_\d+)\);")
-_VEC4_INIT_RE = re.compile(r"(var_\d+) = wp::vec_t<4, wp::float32>\(\);")
+_VEC_INIT_RE = re.compile(r"(var_\d+) = wp::vec_t<(\d+), wp::float32>\(\);")
 _MAX_RE = re.compile(r"(var_\d+) = wp::max\((var_\w+), (var_\w+)\);")
 _EXTRACT_RE = re.compile(r"(var_\d+) = wp::extract\((var_\w+), (var_\w+)\);")
 _ADD_RE = re.compile(r"(var_\d+) = wp::add\((var_\w+), (var_\w+)\);")
@@ -254,10 +254,65 @@ def _eligible_kernel(adj, options) -> bool:
     return all(_callee_is_pure(f) for f in adj.called_user_functions)
 
 
-def _match_pyramidal_cjac_ast(adj) -> dict[str, str] | None:
-    """Structurally verify `adj` is the 1D pyramidal `_efc_contact_jac_sparse` kernel with `nmaxdim == 4`.
+def _match_elliptic_dimid_branch(adj, stmts: list[ast.stmt], conid_name: str, dimid_name: str, j_name: str, is_rot: bool) -> tuple[str, str] | None:
+    """Match `[frame_row = frame_in[conid, dimid (or dimid - 3)], for xyz in range(3): J += frame_row[xyz] * jac_dif[xyz]]`.
 
-    Returns a dict mapping logical parameter roles to Python parameter names, or None if not matched.
+    Returns `(frame_param, jac_dif_name)` or None.
+    """
+    if len(stmts) != 2:
+        return None
+    s_fr, s_xyz = stmts
+    if not (isinstance(s_fr, ast.Assign) and len(s_fr.targets) == 1):
+        return None
+    fr_name = _is_name(s_fr.targets[0])
+    fsub = _match_sub_2d(s_fr.value)
+    if not (fr_name and fsub and _is_name(fsub[1], conid_name)):
+        return None
+    if is_rot:
+        if not (
+            isinstance(fsub[2], ast.BinOp)
+            and isinstance(fsub[2].op, ast.Sub)
+            and _is_name(fsub[2].left, dimid_name)
+            and _is_int_const(adj, fsub[2].right, 3)
+        ):
+            return None
+    else:
+        if not _is_name(fsub[2], dimid_name):
+            return None
+
+    if not (
+        isinstance(s_xyz, ast.For)
+        and not s_xyz.orelse
+        and isinstance(s_xyz.iter, ast.Call)
+        and _is_name(s_xyz.iter.func, "range")
+        and len(s_xyz.iter.args) == 1
+        and _is_int_const(adj, s_xyz.iter.args[0], 3)
+        and len(s_xyz.body) == 1
+    ):
+        return None
+    xyz_name = _is_name(s_xyz.target)
+    if xyz_name is None:
+        return None
+    xb = s_xyz.body[0]
+    if not (
+        isinstance(xb, ast.AugAssign)
+        and isinstance(xb.op, ast.Add)
+        and _is_name(xb.target, j_name)
+        and isinstance(xb.value, ast.BinOp)
+        and isinstance(xb.value.op, ast.Mult)
+    ):
+        return None
+    lsub = _match_sub_1d(xb.value.left)
+    rsub = _match_sub_1d(xb.value.right)
+    if not (lsub and rsub and lsub[0] == fr_name and _is_name(lsub[1], xyz_name) and _is_name(rsub[1], xyz_name)):
+        return None
+    return fsub[0], rsub[0]
+
+
+def _match_cjac_ast(adj) -> tuple[str, int, dict[str, str]] | None:
+    """Structurally verify `adj` is the 1D `_efc_contact_jac_sparse` kernel (pyramidal nmaxdim=4 or elliptic nmaxdim=3).
+
+    Returns `(mode, nmaxdim, roles)` where `mode` is `"pyramidal"` or `"elliptic"`, or None if not matched.
     """
     tree = getattr(adj, "tree", None)
     if tree is None or not getattr(tree, "body", None) or not isinstance(tree.body[0], ast.FunctionDef):
@@ -389,11 +444,9 @@ def _match_pyramidal_cjac_ast(adj) -> dict[str, str] | None:
         and worldid_param
         and rownnz_param
         and condim_param
-        and frame_param
         and efcid0_name
         and worldid_name
         and condim_name
-        and frame0_name
         and jqvel_name
         and has_efcid0_guard
         and has_lane_guard
@@ -441,14 +494,16 @@ def _match_pyramidal_cjac_ast(adj) -> dict[str, str] | None:
     ):
         return None
 
-    # Verify `for dimid in range(4):`
+    # Verify `for dimid in range(nmaxdim):` (4 for pyramidal, 3 for elliptic)
     dimid_name = _is_name(dimid_for.target)
     if dimid_name is None or not (
         isinstance(dimid_for.iter, ast.Call)
         and _is_name(dimid_for.iter.func, "range")
         and len(dimid_for.iter.args) == 1
-        and _is_int_const(adj, dimid_for.iter.args[0], 4)
     ):
+        return None
+    nmaxdim = _resolve_const(adj, dimid_for.iter.args[0])
+    if type(nmaxdim) is not int or nmaxdim not in (3, 4):
         return None
 
     dbody = dimid_for.body
@@ -477,192 +532,233 @@ def _match_pyramidal_cjac_ast(adj) -> dict[str, str] | None:
     ):
         return None
 
-    # dbody[2]: if False: ... else: <pyramidal computation>
-    pyr_if = dbody[2]
-    if not (isinstance(pyr_if, ast.If) and isinstance(pyr_if.test, ast.Constant) and pyr_if.test.value is False):
-        return None
-    pbody = pyr_if.orelse
-    if len(pbody) != 5:
+    # dbody[2]: `if wp.static(IS_ELLIPTIC): ... else: ...`
+    cone_if = dbody[2]
+    if not (isinstance(cone_if, ast.If) and isinstance(cone_if.test, ast.Constant) and type(cone_if.test.value) is bool):
         return None
 
-    # pbody[0]: J = float(0.0), pbody[1]: Ji = float(0.0)
-    if not (isinstance(pbody[0], ast.Assign) and len(pbody[0].targets) == 1 and isinstance(pbody[1], ast.Assign) and len(pbody[1].targets) == 1):
-        return None
-    j_name = _is_name(pbody[0].targets[0])
-    ji_name = _is_name(pbody[1].targets[0])
-    if not (
-        j_name
-        and ji_name
-        and isinstance(pbody[0].value, ast.Call)
-        and _is_name(pbody[0].value.func, "float")
-        and len(pbody[0].value.args) == 1
-        and _is_float_const(adj, pbody[0].value.args[0], 0.0)
-        and isinstance(pbody[1].value, ast.Call)
-        and _is_name(pbody[1].value.func, "float")
-        and len(pbody[1].value.args) == 1
-        and _is_float_const(adj, pbody[1].value.args[0], 0.0)
-    ):
-        return None
+    friction_param = None
+    if cone_if.test.value is True:
+        # Elliptic branch: nmaxdim == 3 (nmaxdim == 6 increases VGPR/SGPR pressure on gfx1201)
+        if nmaxdim != 3:
+            return None
+        mode = "elliptic"
+        ebody = cone_if.body
+        if len(ebody) != 2:
+            return None
+        if not (isinstance(ebody[0], ast.Assign) and len(ebody[0].targets) == 1):
+            return None
+        j_name = _is_name(ebody[0].targets[0])
+        if not (
+            j_name
+            and isinstance(ebody[0].value, ast.Call)
+            and _is_name(ebody[0].value.func, "float")
+            and len(ebody[0].value.args) == 1
+            and _is_float_const(adj, ebody[0].value.args[0], 0.0)
+        ):
+            return None
+        dim3_if = ebody[1]
+        if not (
+            isinstance(dim3_if, ast.If)
+            and isinstance(dim3_if.test, ast.Compare)
+            and len(dim3_if.test.ops) == 1
+            and isinstance(dim3_if.test.ops[0], ast.Lt)
+            and _is_name(dim3_if.test.left, dimid_name)
+            and _is_int_const(adj, dim3_if.test.comparators[0], 3)
+        ):
+            return None
+        m_lin = _match_elliptic_dimid_branch(adj, dim3_if.body, conid_name, dimid_name, j_name, is_rot=False)
+        m_rot = _match_elliptic_dimid_branch(adj, dim3_if.orelse, conid_name, dimid_name, j_name, is_rot=True)
+        if not (m_lin and m_rot and m_lin[0] == m_rot[0]):
+            return None
+        frame_param = m_lin[0]
+    else:
+        # Pyramidal branch: nmaxdim == 4
+        if nmaxdim != 4 or not (frame_param and frame0_name):
+            return None
+        mode = "pyramidal"
+        pbody = cone_if.orelse
+        if len(pbody) != 5:
+            return None
 
-    # pbody[2]: dimid2 = dimid / 2 + 1
-    if not (isinstance(pbody[2], ast.Assign) and len(pbody[2].targets) == 1):
-        return None
-    dimid2_name = _is_name(pbody[2].targets[0])
-    if not (
-        dimid2_name
-        and isinstance(pbody[2].value, ast.BinOp)
-        and isinstance(pbody[2].value.op, ast.Add)
-        and _is_int_const(adj, pbody[2].value.right, 1)
-        and isinstance(pbody[2].value.left, ast.BinOp)
-        and isinstance(pbody[2].value.left.op, ast.Div)
-        and _is_name(pbody[2].value.left.left, dimid_name)
-        and _is_int_const(adj, pbody[2].value.left.right, 2)
-    ):
-        return None
+        # pbody[0]: J = float(0.0), pbody[1]: Ji = float(0.0)
+        if not (isinstance(pbody[0], ast.Assign) and len(pbody[0].targets) == 1 and isinstance(pbody[1], ast.Assign) and len(pbody[1].targets) == 1):
+            return None
+        j_name = _is_name(pbody[0].targets[0])
+        ji_name = _is_name(pbody[1].targets[0])
+        if not (
+            j_name
+            and ji_name
+            and isinstance(pbody[0].value, ast.Call)
+            and _is_name(pbody[0].value.func, "float")
+            and len(pbody[0].value.args) == 1
+            and _is_float_const(adj, pbody[0].value.args[0], 0.0)
+            and isinstance(pbody[1].value, ast.Call)
+            and _is_name(pbody[1].value.func, "float")
+            and len(pbody[1].value.args) == 1
+            and _is_float_const(adj, pbody[1].value.args[0], 0.0)
+        ):
+            return None
 
-    # pbody[3]: for xyz in range(3):
-    xyz_for = pbody[3]
-    if not (
-        isinstance(xyz_for, ast.For)
-        and not xyz_for.orelse
-        and isinstance(xyz_for.iter, ast.Call)
-        and _is_name(xyz_for.iter.func, "range")
-        and len(xyz_for.iter.args) == 1
-        and _is_int_const(adj, xyz_for.iter.args[0], 3)
-        and len(xyz_for.body) == 2
-    ):
-        return None
-    xyz_name = _is_name(xyz_for.target)
-    if xyz_name is None:
-        return None
+        # pbody[2]: dimid2 = dimid / 2 + 1
+        if not (isinstance(pbody[2], ast.Assign) and len(pbody[2].targets) == 1):
+            return None
+        dimid2_name = _is_name(pbody[2].targets[0])
+        if not (
+            dimid2_name
+            and isinstance(pbody[2].value, ast.BinOp)
+            and isinstance(pbody[2].value.op, ast.Add)
+            and _is_int_const(adj, pbody[2].value.right, 1)
+            and isinstance(pbody[2].value.left, ast.BinOp)
+            and isinstance(pbody[2].value.left.op, ast.Div)
+            and _is_name(pbody[2].value.left.left, dimid_name)
+            and _is_int_const(adj, pbody[2].value.left.right, 2)
+        ):
+            return None
 
-    # xyz_for.body[0]: J += frame_0[xyz] * jacp_dif[xyz]
-    xb0 = xyz_for.body[0]
-    if not (
-        isinstance(xb0, ast.AugAssign)
-        and isinstance(xb0.op, ast.Add)
-        and _is_name(xb0.target, j_name)
-        and isinstance(xb0.value, ast.BinOp)
-        and isinstance(xb0.value.op, ast.Mult)
-    ):
-        return None
-    lsub = _match_sub_1d(xb0.value.left)
-    rsub = _match_sub_1d(xb0.value.right)
-    if not (lsub and rsub and lsub[0] == frame0_name and _is_name(lsub[1], xyz_name) and _is_name(rsub[1], xyz_name)):
-        return None
-    jacp_dif_name = rsub[0]
+        # pbody[3]: for xyz in range(3):
+        xyz_for = pbody[3]
+        if not (
+            isinstance(xyz_for, ast.For)
+            and not xyz_for.orelse
+            and isinstance(xyz_for.iter, ast.Call)
+            and _is_name(xyz_for.iter.func, "range")
+            and len(xyz_for.iter.args) == 1
+            and _is_int_const(adj, xyz_for.iter.args[0], 3)
+            and len(xyz_for.body) == 2
+        ):
+            return None
+        xyz_name = _is_name(xyz_for.target)
+        if xyz_name is None:
+            return None
 
-    # xyz_for.body[1]: if condim > 1: if dimid2 < 3: Ji += frame_in[conid, dimid2][xyz] * jacp_dif[xyz] else: ...
-    xb1 = xyz_for.body[1]
-    if not (
-        isinstance(xb1, ast.If)
-        and not xb1.orelse
-        and len(xb1.body) == 1
-        and isinstance(xb1.test, ast.Compare)
-        and len(xb1.test.ops) == 1
-        and isinstance(xb1.test.ops[0], ast.Gt)
-        and _is_name(xb1.test.left, condim_name)
-        and _is_int_const(adj, xb1.test.comparators[0], 1)
-    ):
-        return None
-    d2_if = xb1.body[0]
-    if not (
-        isinstance(d2_if, ast.If)
-        and len(d2_if.body) == 1
-        and isinstance(d2_if.test, ast.Compare)
-        and len(d2_if.test.ops) == 1
-        and isinstance(d2_if.test.ops[0], ast.Lt)
-        and _is_name(d2_if.test.left, dimid2_name)
-        and _is_int_const(adj, d2_if.test.comparators[0], 3)
-    ):
-        return None
-    ji_aug = d2_if.body[0]
-    if not (
-        isinstance(ji_aug, ast.AugAssign)
-        and isinstance(ji_aug.op, ast.Add)
-        and _is_name(ji_aug.target, ji_name)
-        and isinstance(ji_aug.value, ast.BinOp)
-        and isinstance(ji_aug.value.op, ast.Mult)
-        and isinstance(ji_aug.value.left, ast.Subscript)
-        and _is_name(ji_aug.value.left.slice, xyz_name)
-    ):
-        return None
-    fsub = _match_sub_2d(ji_aug.value.left.value)
-    rsub2 = _match_sub_1d(ji_aug.value.right)
-    if not (
-        fsub
-        and rsub2
-        and fsub[0] == frame_param
-        and _is_name(fsub[1], conid_name)
-        and _is_name(fsub[2], dimid2_name)
-        and rsub2[0] == jacp_dif_name
-        and _is_name(rsub2[1], xyz_name)
-    ):
-        return None
+        # xyz_for.body[0]: J += frame_0[xyz] * jacp_dif[xyz]
+        xb0 = xyz_for.body[0]
+        if not (
+            isinstance(xb0, ast.AugAssign)
+            and isinstance(xb0.op, ast.Add)
+            and _is_name(xb0.target, j_name)
+            and isinstance(xb0.value, ast.BinOp)
+            and isinstance(xb0.value.op, ast.Mult)
+        ):
+            return None
+        lsub = _match_sub_1d(xb0.value.left)
+        rsub = _match_sub_1d(xb0.value.right)
+        if not (lsub and rsub and lsub[0] == frame0_name and _is_name(lsub[1], xyz_name) and _is_name(rsub[1], xyz_name)):
+            return None
+        jacp_dif_name = rsub[0]
 
-    # pbody[4]: if condim > 1: frii = friction_in[conid, dimid2 - 1]; if dimid % 2 == 0: J += Ji * frii else: J -= Ji * frii
-    fri_if = pbody[4]
-    if not (
-        isinstance(fri_if, ast.If)
-        and not fri_if.orelse
-        and len(fri_if.body) == 2
-        and isinstance(fri_if.test, ast.Compare)
-        and len(fri_if.test.ops) == 1
-        and isinstance(fri_if.test.ops[0], ast.Gt)
-        and _is_name(fri_if.test.left, condim_name)
-        and _is_int_const(adj, fri_if.test.comparators[0], 1)
-    ):
-        return None
-    f_ass = fri_if.body[0]
-    if not (isinstance(f_ass, ast.Assign) and len(f_ass.targets) == 1):
-        return None
-    frii_name = _is_name(f_ass.targets[0])
-    frisub = _match_sub_2d(f_ass.value)
-    if not (
-        frii_name
-        and frisub
-        and _is_name(frisub[1], conid_name)
-        and isinstance(frisub[2], ast.BinOp)
-        and isinstance(frisub[2].op, ast.Sub)
-        and _is_name(frisub[2].left, dimid2_name)
-        and _is_int_const(adj, frisub[2].right, 1)
-    ):
-        return None
-    friction_param = frisub[0]
+        # xyz_for.body[1]: if condim > 1: if dimid2 < 3: Ji += frame_in[conid, dimid2][xyz] * jacp_dif[xyz] else: ...
+        xb1 = xyz_for.body[1]
+        if not (
+            isinstance(xb1, ast.If)
+            and not xb1.orelse
+            and len(xb1.body) == 1
+            and isinstance(xb1.test, ast.Compare)
+            and len(xb1.test.ops) == 1
+            and isinstance(xb1.test.ops[0], ast.Gt)
+            and _is_name(xb1.test.left, condim_name)
+            and _is_int_const(adj, xb1.test.comparators[0], 1)
+        ):
+            return None
+        d2_if = xb1.body[0]
+        if not (
+            isinstance(d2_if, ast.If)
+            and len(d2_if.body) == 1
+            and isinstance(d2_if.test, ast.Compare)
+            and len(d2_if.test.ops) == 1
+            and isinstance(d2_if.test.ops[0], ast.Lt)
+            and _is_name(d2_if.test.left, dimid2_name)
+            and _is_int_const(adj, d2_if.test.comparators[0], 3)
+        ):
+            return None
+        ji_aug = d2_if.body[0]
+        if not (
+            isinstance(ji_aug, ast.AugAssign)
+            and isinstance(ji_aug.op, ast.Add)
+            and _is_name(ji_aug.target, ji_name)
+            and isinstance(ji_aug.value, ast.BinOp)
+            and isinstance(ji_aug.value.op, ast.Mult)
+            and isinstance(ji_aug.value.left, ast.Subscript)
+            and _is_name(ji_aug.value.left.slice, xyz_name)
+        ):
+            return None
+        fsub = _match_sub_2d(ji_aug.value.left.value)
+        rsub2 = _match_sub_1d(ji_aug.value.right)
+        if not (
+            fsub
+            and rsub2
+            and fsub[0] == frame_param
+            and _is_name(fsub[1], conid_name)
+            and _is_name(fsub[2], dimid2_name)
+            and rsub2[0] == jacp_dif_name
+            and _is_name(rsub2[1], xyz_name)
+        ):
+            return None
 
-    sign_if = fri_if.body[1]
-    if not (
-        isinstance(sign_if, ast.If)
-        and len(sign_if.body) == 1
-        and len(sign_if.orelse) == 1
-        and isinstance(sign_if.test, ast.Compare)
-        and len(sign_if.test.ops) == 1
-        and isinstance(sign_if.test.ops[0], ast.Eq)
-        and isinstance(sign_if.test.left, ast.BinOp)
-        and isinstance(sign_if.test.left.op, ast.Mod)
-        and _is_name(sign_if.test.left.left, dimid_name)
-        and _is_int_const(adj, sign_if.test.left.right, 2)
-        and _is_int_const(adj, sign_if.test.comparators[0], 0)
-    ):
-        return None
-    s_pos, s_neg = sign_if.body[0], sign_if.orelse[0]
-    if not (
-        isinstance(s_pos, ast.AugAssign)
-        and isinstance(s_pos.op, ast.Add)
-        and _is_name(s_pos.target, j_name)
-        and isinstance(s_pos.value, ast.BinOp)
-        and isinstance(s_pos.value.op, ast.Mult)
-        and _is_name(s_pos.value.left, ji_name)
-        and _is_name(s_pos.value.right, frii_name)
-        and isinstance(s_neg, ast.AugAssign)
-        and isinstance(s_neg.op, ast.Sub)
-        and _is_name(s_neg.target, j_name)
-        and isinstance(s_neg.value, ast.BinOp)
-        and isinstance(s_neg.value.op, ast.Mult)
-        and _is_name(s_neg.value.left, ji_name)
-        and _is_name(s_neg.value.right, frii_name)
-    ):
-        return None
+        # pbody[4]: if condim > 1: frii = friction_in[conid, dimid2 - 1]; if dimid % 2 == 0: J += Ji * frii else: J -= Ji * frii
+        fri_if = pbody[4]
+        if not (
+            isinstance(fri_if, ast.If)
+            and not fri_if.orelse
+            and len(fri_if.body) == 2
+            and isinstance(fri_if.test, ast.Compare)
+            and len(fri_if.test.ops) == 1
+            and isinstance(fri_if.test.ops[0], ast.Gt)
+            and _is_name(fri_if.test.left, condim_name)
+            and _is_int_const(adj, fri_if.test.comparators[0], 1)
+        ):
+            return None
+        f_ass = fri_if.body[0]
+        if not (isinstance(f_ass, ast.Assign) and len(f_ass.targets) == 1):
+            return None
+        frii_name = _is_name(f_ass.targets[0])
+        frisub = _match_sub_2d(f_ass.value)
+        if not (
+            frii_name
+            and frisub
+            and _is_name(frisub[1], conid_name)
+            and isinstance(frisub[2], ast.BinOp)
+            and isinstance(frisub[2].op, ast.Sub)
+            and _is_name(frisub[2].left, dimid2_name)
+            and _is_int_const(adj, frisub[2].right, 1)
+        ):
+            return None
+        friction_param = frisub[0]
+
+        sign_if = fri_if.body[1]
+        if not (
+            isinstance(sign_if, ast.If)
+            and len(sign_if.body) == 1
+            and len(sign_if.orelse) == 1
+            and isinstance(sign_if.test, ast.Compare)
+            and len(sign_if.test.ops) == 1
+            and isinstance(sign_if.test.ops[0], ast.Eq)
+            and isinstance(sign_if.test.left, ast.BinOp)
+            and isinstance(sign_if.test.left.op, ast.Mod)
+            and _is_name(sign_if.test.left.left, dimid_name)
+            and _is_int_const(adj, sign_if.test.left.right, 2)
+            and _is_int_const(adj, sign_if.test.comparators[0], 0)
+        ):
+            return None
+        s_pos, s_neg = sign_if.body[0], sign_if.orelse[0]
+        if not (
+            isinstance(s_pos, ast.AugAssign)
+            and isinstance(s_pos.op, ast.Add)
+            and _is_name(s_pos.target, j_name)
+            and isinstance(s_pos.value, ast.BinOp)
+            and isinstance(s_pos.value.op, ast.Mult)
+            and _is_name(s_pos.value.left, ji_name)
+            and _is_name(s_pos.value.right, frii_name)
+            and isinstance(s_neg, ast.AugAssign)
+            and isinstance(s_neg.op, ast.Sub)
+            and _is_name(s_neg.target, j_name)
+            and isinstance(s_neg.value, ast.BinOp)
+            and isinstance(s_neg.value.op, ast.Mult)
+            and _is_name(s_neg.value.left, ji_name)
+            and _is_name(s_neg.value.right, frii_name)
+        ):
+            return None
 
     # dbody[3]: sparseid = efc_J_rowadr_in[worldid, efcid] + nnz
     if not (isinstance(dbody[3], ast.Assign) and len(dbody[3].targets) == 1):
@@ -710,13 +806,13 @@ def _match_pyramidal_cjac_ast(adj) -> dict[str, str] | None:
     if not (jqsub and jqsub[0] == jqvel_name and _is_name(jqsub[1], dimid_name)):
         return None
 
-    # Verify post_for: `for dimid in range(4): efcid = contact_efc_address_in[conid, dimid]; if efcid >= 0: wp.atomic_add(efc_Jqvel_out, worldid, efcid, Jqvel[dimid])`
+    # Verify post_for: `for dimid in range(nmaxdim): efcid = contact_efc_address_in[conid, dimid]; if efcid >= 0: wp.atomic_add(efc_Jqvel_out, worldid, efcid, Jqvel[dimid])`
     pdim_name = _is_name(post_for.target)
     if pdim_name is None or not (
         isinstance(post_for.iter, ast.Call)
         and _is_name(post_for.iter.func, "range")
         and len(post_for.iter.args) == 1
-        and _is_int_const(adj, post_for.iter.args[0], 4)
+        and _is_int_const(adj, post_for.iter.args[0], nmaxdim)
         and len(post_for.body) == 2
     ):
         return None
@@ -754,22 +850,24 @@ def _match_pyramidal_cjac_ast(adj) -> dict[str, str] | None:
     ):
         return None
 
-    return {
+    roles = {
         "contact_efc_address": contact_efc_addr_param,
         "efc_J_rownnz": rownnz_param,
         "efc_J_rowadr": rowadr_param,
         "condim": condim_param,
         "frame": frame_param,
-        "friction": friction_param,
         "worldid": worldid_param,
         "qvel": qvel_param,
         "efc_J_colind_out": colind_out_param,
         "efc_J_out": j_out_param,
         "efc_Jqvel_out": jqvel_out_param,
     }
+    if friction_param is not None:
+        roles["friction"] = friction_param
+    return mode, nmaxdim, roles
 
 
-def _verify_arg_types(adj, roles: dict[str, str]) -> dict[str, str] | None:
+def _verify_arg_types(adj, roles: dict[str, str], mode: str) -> dict[str, str] | None:
     """Verify argument Warp types and return role -> emitted C++ param name (`var_*`)."""
     args_by_label = {a.label: a for a in adj.args}
     specs = {
@@ -778,16 +876,17 @@ def _verify_arg_types(adj, roles: dict[str, str]) -> dict[str, str] | None:
         "efc_J_rowadr": (2, lambda d: d is int32),
         "condim": (1, lambda d: d is int32),
         "frame": (2, lambda d: type_is_vector(d) and type_length(d) == 3 and type_scalar_type(d) is float32),
-        "friction": (2, lambda d: d is float32),
         "worldid": (1, lambda d: d is int32),
         "qvel": (2, lambda d: d is float32),
         "efc_J_colind_out": (3, lambda d: d is int32),
         "efc_J_out": (3, lambda d: d is float32),
         "efc_Jqvel_out": (2, lambda d: d is float32),
     }
+    if mode == "pyramidal":
+        specs["friction"] = (2, lambda d: d is float32)
     emitted: dict[str, str] = {}
     for role, (ndim, dtype_ok) in specs.items():
-        arg = args_by_label.get(roles[role])
+        arg = args_by_label.get(roles.get(role, ""))
         if arg is None or not matches_array_class(arg.type, array) or arg.type.ndim != ndim or not dtype_ok(arg.type.dtype):
             return None
         emitted[role] = arg.emit()
@@ -890,19 +989,22 @@ def _region_defs_are_dead_outside(body: list[str], region_start: int, region_end
 
 
 def apply_cjac_licm(adj, body: list[str], options: dict) -> list[str]:
-    """In-place LICM + pyramidal CSE on 1D `_efc_contact_jac_sparse` (`nmaxdim == 4`) forward_body."""
+    """In-place LICM + CSE on 1D `_efc_contact_jac_sparse` (pyramidal nmaxdim=4, elliptic nmaxdim=3,6) forward_body."""
     if not _eligible_kernel(adj, options):
         return body
 
-    roles = _match_pyramidal_cjac_ast(adj)
-    if roles is None:
+    matched = _match_cjac_ast(adj)
+    if matched is None:
         return body
+    mode, nmaxdim, roles = matched
 
-    p = _verify_arg_types(adj, roles)
+    p = _verify_arg_types(adj, roles, mode)
     if p is None:
         return body
 
-    hoist_ro_arrays = {p["contact_efc_address"], p["efc_J_rowadr"], p["frame"], p["friction"]}
+    hoist_ro_arrays = {p["contact_efc_address"], p["efc_J_rowadr"], p["frame"]}
+    if mode == "pyramidal":
+        hoist_ro_arrays.add(p["friction"])
     if _is_array_written_in_body(body, hoist_ro_arrays):
         return body
 
@@ -965,22 +1067,27 @@ def apply_cjac_licm(adj, body: list[str], options: dict) -> list[str]:
     ):
         return body
 
-    # Extract `var_efcid0`, `var_worldid`, `var_condim`, `var_frame_0`, `var_Jqvel` between `outer_start` and `inner_start`.
+    # Extract `var_efcid0`, `var_worldid`, `var_condim`, `var_frame_0` (pyramidal), `var_Jqvel` between `outer_start` and `inner_start`.
     efc0_res = _find_load_copy_2d(body, outer_start + 1, inner_start, p["contact_efc_address"], var_conid)
     wid_res = _find_load_copy_1d(body, outer_start + 1, inner_start, p["worldid"], var_conid)
     condim_res = _find_load_copy_1d(body, outer_start + 1, inner_start, p["condim"], var_conid)
-    f0_res = _find_load_copy_2d(body, outer_start + 1, inner_start, p["frame"], var_conid)
-    if not (efc0_res and wid_res and condim_res and f0_res):
+    if not (efc0_res and wid_res and condim_res):
         return body
     var_efcid0 = efc0_res[0]
     var_worldid = wid_res[0]
     var_condim = condim_res[0]
-    var_frame_0 = f0_res[0]
+
+    var_frame_0 = None
+    if mode == "pyramidal":
+        f0_res = _find_load_copy_2d(body, outer_start + 1, inner_start, p["frame"], var_conid)
+        if f0_res is None:
+            return body
+        var_frame_0 = f0_res[0]
 
     var_Jqvel = None
     for i in range(inner_start - 1, outer_start, -1):
-        m = _VEC4_INIT_RE.fullmatch(body[i].strip())
-        if m:
+        m = _VEC_INIT_RE.fullmatch(body[i].strip())
+        if m and int(m[2]) == nmaxdim:
             var_Jqvel = m[1]
             break
     if var_Jqvel is None:
@@ -1023,21 +1130,56 @@ def apply_cjac_licm(adj, body: list[str], options: dict) -> list[str]:
     if not m_first or m_first[2] != p["contact_efc_address"] or m_first[3] != var_conid:
         return body
 
-    # Extract `var_jacp_dif` from the first `wp::extract(var_frame_0, c); wp::extract(var_jacp_dif, c);` pair.
+    # Extract `var_jacp_dif` (and `var_jacr_dif` for elliptic) from the `wp::extract` pairs inside dimid loop.
     var_jacp_dif = None
-    for i in range(first_dimid_code, inner_end - 1):
-        m1 = _EXTRACT_RE.fullmatch(body[i].strip())
-        if m1 and m1[2] == var_frame_0:
-            j = i + 1
-            while j < inner_end and _is_comment_or_blank(body[j]):
-                j += 1
-            if j < inner_end:
-                m2 = _EXTRACT_RE.fullmatch(body[j].strip())
-                if m2 and m2[3] == m1[3]:
-                    var_jacp_dif = m2[2]
-                    break
-    if var_jacp_dif is None:
-        return body
+    var_jacr_dif = None
+    if mode == "pyramidal":
+        for i in range(first_dimid_code, inner_end - 1):
+            m1 = _EXTRACT_RE.fullmatch(body[i].strip())
+            if m1 and m1[2] == var_frame_0:
+                j = i + 1
+                while j < inner_end and _is_comment_or_blank(body[j]):
+                    j += 1
+                if j < inner_end:
+                    m2 = _EXTRACT_RE.fullmatch(body[j].strip())
+                    if m2 and m2[3] == m1[3]:
+                        var_jacp_dif = m2[2]
+                        break
+        if var_jacp_dif is None:
+            return body
+    else:
+        fr_lin = _find_load_copy_2d(body, first_dimid_code, inner_end, p["frame"], var_conid)
+        if fr_lin is None:
+            return body
+        fr_lin_var, fr_lin_line = fr_lin
+        for i in range(fr_lin_line + 1, inner_end - 1):
+            m1 = _EXTRACT_RE.fullmatch(body[i].strip())
+            if m1 and m1[2] == fr_lin_var:
+                j = i + 1
+                while j < inner_end and _is_comment_or_blank(body[j]):
+                    j += 1
+                if j < inner_end:
+                    m2 = _EXTRACT_RE.fullmatch(body[j].strip())
+                    if m2 and m2[3] == m1[3]:
+                        var_jacp_dif = m2[2]
+                        break
+        fr_rot = _find_load_copy_2d(body, fr_lin_line + 1, inner_end, p["frame"], var_conid)
+        if fr_rot is None:
+            return body
+        fr_rot_var, fr_rot_line = fr_rot
+        for i in range(fr_rot_line + 1, inner_end - 1):
+            m1 = _EXTRACT_RE.fullmatch(body[i].strip())
+            if m1 and m1[2] == fr_rot_var:
+                j = i + 1
+                while j < inner_end and _is_comment_or_blank(body[j]):
+                    j += 1
+                if j < inner_end:
+                    m2 = _EXTRACT_RE.fullmatch(body[j].strip())
+                    if m2 and m2[3] == m1[3]:
+                        var_jacr_dif = m2[2]
+                        break
+        if var_jacp_dif is None or var_jacr_dif is None:
+            return body
 
     # Locate `advance_start_idx`: `var_X = wp::add(var_nnz, var_step_const); var_Y = (var_X < var_rownnz);` near `inner_end`.
     const_int_vals = {v.emit(): v.constant for v in adj.variables if type(v.constant) is int}
@@ -1071,7 +1213,7 @@ def apply_cjac_licm(adj, body: list[str], options: dict) -> list[str]:
     if final_goto_idx is None:
         return body
 
-    # Verify post-loop block `[inner_end + 1, final_goto_idx)` has exactly 4 `wp::atomic_add(efc_Jqvel_out, worldid, ...)`.
+    # Verify post-loop block `[inner_end + 1, final_goto_idx)` has exactly `nmaxdim` `wp::atomic_add(efc_Jqvel_out, worldid, ...)`.
     post_atomics = [
         i
         for i in range(inner_end + 1, final_goto_idx)
@@ -1079,7 +1221,7 @@ def apply_cjac_licm(adj, body: list[str], options: dict) -> list[str]:
         and m[2] == p["efc_Jqvel_out"]
         and m[3] == var_worldid
     ]
-    if len(post_atomics) != 4:
+    if len(post_atomics) != nmaxdim:
         return body
 
     # Ensure no replaced SSA variable is referenced outside its replaced region.
@@ -1089,7 +1231,11 @@ def apply_cjac_licm(adj, body: list[str], options: dict) -> list[str]:
         return body
 
     # Build runtime disjointness predicate once before `start_for_0:;` (uniform SGPR check).
-    ro_list = (p["contact_efc_address"], p["efc_J_rowadr"], p["frame"], p["friction"])
+    ro_list = (
+        (p["contact_efc_address"], p["efc_J_rowadr"], p["frame"], p["friction"])
+        if mode == "pyramidal"
+        else (p["contact_efc_address"], p["efc_J_rowadr"], p["frame"])
+    )
     wo_list = (p["efc_J_colind_out"], p["efc_J_out"], p["efc_Jqvel_out"])
     disjoint_expr = " && ".join(
         [f"wp::hip_arrays_disjoint({ro}, {wo})" for ro in ro_list for wo in wo_list]
@@ -1103,6 +1249,147 @@ def apply_cjac_licm(adj, body: list[str], options: dict) -> list[str]:
     inner_pad = body[inner_start][: len(body[inner_start]) - len(body[inner_start].lstrip())]
     dimid_pad = body[first_dimid_code][: len(body[first_dimid_code]) - len(body[first_dimid_code].lstrip())]
     post_pad = inner_pad
+
+    p_efc_addr = p["contact_efc_address"]
+    p_rowadr = p["efc_J_rowadr"]
+    p_frame = p["frame"]
+    p_colind_out = p["efc_J_colind_out"]
+    p_j_out = p["efc_J_out"]
+    p_jqvel_out = p["efc_Jqvel_out"]
+
+    if mode == "elliptic":
+        pre_outer_decls = [
+            f"{outer_pad}const bool wp_cjac_disjoint = ({disjoint_expr});",
+            *[f"{outer_pad}wp::int32 wp_hoist_rowadr_{d};" for d in range(nmaxdim)],
+            f"{outer_pad}wp::vec_t<3, wp::float32> wp_hoist_f0;",
+            f"{outer_pad}wp::vec_t<3, wp::float32> wp_hoist_f1;",
+            f"{outer_pad}wp::vec_t<3, wp::float32> wp_hoist_f2;",
+            f"{outer_pad}wp::int32* wp_cjac_col_base;",
+            f"{outer_pad}wp::float32* wp_cjac_j_base;",
+        ]
+
+        hoist_block = [
+            f"{inner_pad}if (wp_cjac_disjoint && ({var_lane} < {var_rownnz})) {{",
+            f"{inner_pad}    wp_cjac_col_base = reinterpret_cast<wp::int32*>(reinterpret_cast<char*>({p_colind_out}.data) + static_cast<long long>({var_worldid}) * {p_colind_out}.strides[0]);",
+            f"{inner_pad}    wp_cjac_j_base = reinterpret_cast<wp::float32*>(reinterpret_cast<char*>({p_j_out}.data) + static_cast<long long>({var_worldid}) * {p_j_out}.strides[0]);",
+            f"{inner_pad}    const wp::int32 wp_e0 = {var_efcid0};",
+            f"{inner_pad}    const wp::int32 wp_e1 = *wp::address({p_efc_addr}, {var_conid}, static_cast<wp::int32>(1));",
+            f"{inner_pad}    const wp::int32 wp_e2 = *wp::address({p_efc_addr}, {var_conid}, static_cast<wp::int32>(2));",
+            f"{inner_pad}    wp_hoist_rowadr_0 = (wp_e0 >= static_cast<wp::int32>(0)) ? *wp::address({p_rowadr}, {var_worldid}, wp_e0) : static_cast<wp::int32>(-1);",
+            f"{inner_pad}    wp_hoist_rowadr_1 = (wp_e1 >= static_cast<wp::int32>(0)) ? *wp::address({p_rowadr}, {var_worldid}, wp_e1) : static_cast<wp::int32>(-1);",
+            f"{inner_pad}    wp_hoist_rowadr_2 = (wp_e2 >= static_cast<wp::int32>(0)) ? *wp::address({p_rowadr}, {var_worldid}, wp_e2) : static_cast<wp::int32>(-1);",
+        ]
+        if nmaxdim == 6:
+            hoist_block.extend([
+                f"{inner_pad}    wp_hoist_rowadr_3 = static_cast<wp::int32>(-1);",
+                f"{inner_pad}    wp_hoist_rowadr_4 = static_cast<wp::int32>(-1);",
+                f"{inner_pad}    wp_hoist_rowadr_5 = static_cast<wp::int32>(-1);",
+                f"{inner_pad}    if ({var_condim} > static_cast<wp::int32>(3)) {{",
+                f"{inner_pad}        const wp::int32 wp_e3 = *wp::address({p_efc_addr}, {var_conid}, static_cast<wp::int32>(3));",
+                f"{inner_pad}        const wp::int32 wp_e4 = *wp::address({p_efc_addr}, {var_conid}, static_cast<wp::int32>(4));",
+                f"{inner_pad}        const wp::int32 wp_e5 = *wp::address({p_efc_addr}, {var_conid}, static_cast<wp::int32>(5));",
+                f"{inner_pad}        wp_hoist_rowadr_3 = (wp_e3 >= static_cast<wp::int32>(0)) ? *wp::address({p_rowadr}, {var_worldid}, wp_e3) : static_cast<wp::int32>(-1);",
+                f"{inner_pad}        wp_hoist_rowadr_4 = (wp_e4 >= static_cast<wp::int32>(0)) ? *wp::address({p_rowadr}, {var_worldid}, wp_e4) : static_cast<wp::int32>(-1);",
+                f"{inner_pad}        wp_hoist_rowadr_5 = (wp_e5 >= static_cast<wp::int32>(0)) ? *wp::address({p_rowadr}, {var_worldid}, wp_e5) : static_cast<wp::int32>(-1);",
+                f"{inner_pad}    }}",
+            ])
+        hoist_block.extend([
+            f"{inner_pad}    wp_hoist_f0 = wp::vec_t<3, wp::float32>();",
+            f"{inner_pad}    wp_hoist_f1 = wp::vec_t<3, wp::float32>();",
+            f"{inner_pad}    wp_hoist_f2 = wp::vec_t<3, wp::float32>();",
+            *[
+                (
+                    f"{inner_pad}    if (wp_hoist_rowadr_{k} >= static_cast<wp::int32>(0)"
+                    + (f" || wp_hoist_rowadr_{k + 3} >= static_cast<wp::int32>(0)" if nmaxdim == 6 else "")
+                    + f") {{ wp_hoist_f{k} = *wp::address({p_frame}, {var_conid}, static_cast<wp::int32>({k})); }}"
+                )
+                for k in range(3)
+            ],
+            f"{inner_pad}}}",
+        ])
+
+        inner_cse_block = [f"{dimid_pad}if (wp_cjac_disjoint) {{"]
+        for d in range(3):
+            inner_cse_block.extend([
+                f"{dimid_pad}    if (wp_hoist_rowadr_{d} >= static_cast<wp::int32>(0)) {{",
+                f"{dimid_pad}        const wp::float32 wp_cjac_J{d} = wp::dot(wp_hoist_f{d}, {var_jacp_dif});",
+                f"{dimid_pad}        const wp::int32 wp_cjac_sp{d} = wp_hoist_rowadr_{d} + {var_nnz};",
+                f"{dimid_pad}        wp_cjac_col_base[wp_cjac_sp{d}] = {var_dofid};",
+                f"{dimid_pad}        wp_cjac_j_base[wp_cjac_sp{d}] = wp_cjac_J{d};",
+                f"{dimid_pad}        wp::add_inplace({var_Jqvel}, static_cast<wp::int32>({d}), wp_cjac_J{d} * {var_qvel});",
+                f"{dimid_pad}    }}",
+            ])
+        if nmaxdim == 6:
+            inner_cse_block.append(f"{dimid_pad}    if ({var_condim} > static_cast<wp::int32>(3)) {{")
+            for d in range(3, 6):
+                inner_cse_block.extend([
+                    f"{dimid_pad}        if (wp_hoist_rowadr_{d} >= static_cast<wp::int32>(0)) {{",
+                    f"{dimid_pad}            const wp::float32 wp_cjac_J{d} = wp::dot(wp_hoist_f{d - 3}, {var_jacr_dif});",
+                    f"{dimid_pad}            const wp::int32 wp_cjac_sp{d} = wp_hoist_rowadr_{d} + {var_nnz};",
+                    f"{dimid_pad}            wp_cjac_col_base[wp_cjac_sp{d}] = {var_dofid};",
+                    f"{dimid_pad}            wp_cjac_j_base[wp_cjac_sp{d}] = wp_cjac_J{d};",
+                    f"{dimid_pad}            wp::add_inplace({var_Jqvel}, static_cast<wp::int32>({d}), wp_cjac_J{d} * {var_qvel});",
+                    f"{dimid_pad}        }}",
+                ])
+            inner_cse_block.append(f"{dimid_pad}    }}")
+        inner_cse_block.extend([
+            f"{dimid_pad}}} else {{",
+            f"{dimid_pad}    #pragma unroll 1",
+            f"{dimid_pad}    for (wp::int32 wp_cjac_d = static_cast<wp::int32>(0); wp_cjac_d < static_cast<wp::int32>({nmaxdim}); ++wp_cjac_d) {{",
+            f"{dimid_pad}        const wp::int32 wp_cjac_efcid = *wp::address({p_efc_addr}, {var_conid}, wp_cjac_d);",
+            f"{dimid_pad}        if (wp_cjac_efcid < static_cast<wp::int32>(0)) {{ continue; }}",
+            f"{dimid_pad}        const wp::int32 wp_cjac_fidx = (wp_cjac_d < static_cast<wp::int32>(3)) ? wp_cjac_d : (wp_cjac_d - static_cast<wp::int32>(3));",
+            f"{dimid_pad}        const wp::vec_t<3, wp::float32> wp_cjac_fr = *wp::address({p_frame}, {var_conid}, wp_cjac_fidx);",
+            f"{dimid_pad}        const wp::float32 wp_cjac_J = wp::dot(wp_cjac_fr, (wp_cjac_d < static_cast<wp::int32>(3)) ? {var_jacp_dif} : {var_jacr_dif});",
+            f"{dimid_pad}        const wp::int32 wp_cjac_sp = *wp::address({p_rowadr}, {var_worldid}, wp_cjac_efcid) + {var_nnz};",
+            f"{dimid_pad}        wp::array_store({p_colind_out}, {var_worldid}, static_cast<wp::int32>(0), wp_cjac_sp, {var_dofid});",
+            f"{dimid_pad}        wp::array_store({p_j_out}, {var_worldid}, static_cast<wp::int32>(0), wp_cjac_sp, wp_cjac_J);",
+            f"{dimid_pad}        wp::add_inplace({var_Jqvel}, wp_cjac_d, wp_cjac_J * {var_qvel});",
+            f"{dimid_pad}    }}",
+            f"{dimid_pad}}}",
+        ])
+
+        post_atomic_block = [
+            f"{post_pad}if (wp_cjac_disjoint) {{",
+            f"{post_pad}    if (wp_hoist_rowadr_0 >= static_cast<wp::int32>(0)) {{ wp::atomic_add({p_jqvel_out}, {var_worldid}, {var_efcid0}, wp::extract({var_Jqvel}, static_cast<wp::int32>(0))); }}",
+            *[
+                f"{post_pad}    if (wp_hoist_rowadr_{d} >= static_cast<wp::int32>(0)) {{ wp::atomic_add({p_jqvel_out}, {var_worldid}, *wp::address({p_efc_addr}, {var_conid}, static_cast<wp::int32>({d})), wp::extract({var_Jqvel}, static_cast<wp::int32>({d}))); }}"
+                for d in range(1, 3)
+            ],
+        ]
+        if nmaxdim == 6:
+            post_atomic_block.append(f"{post_pad}    if ({var_condim} > static_cast<wp::int32>(3)) {{")
+            for d in range(3, 6):
+                post_atomic_block.append(
+                    f"{post_pad}        if (wp_hoist_rowadr_{d} >= static_cast<wp::int32>(0)) {{ wp::atomic_add({p_jqvel_out}, {var_worldid}, *wp::address({p_efc_addr}, {var_conid}, static_cast<wp::int32>({d})), wp::extract({var_Jqvel}, static_cast<wp::int32>({d}))); }}"
+                )
+            post_atomic_block.append(f"{post_pad}    }}")
+        post_atomic_block.extend([
+            f"{post_pad}}} else {{",
+            f"{post_pad}    #pragma unroll 1",
+            f"{post_pad}    for (wp::int32 wp_cjac_d = static_cast<wp::int32>(0); wp_cjac_d < static_cast<wp::int32>({nmaxdim}); ++wp_cjac_d) {{",
+            f"{post_pad}        const wp::int32 wp_cjac_efcid = *wp::address({p_efc_addr}, {var_conid}, wp_cjac_d);",
+            f"{post_pad}        if (wp_cjac_efcid >= static_cast<wp::int32>(0)) {{",
+            f"{post_pad}            wp::atomic_add({p_jqvel_out}, {var_worldid}, wp_cjac_efcid, wp::extract({var_Jqvel}, wp_cjac_d));",
+            f"{post_pad}        }}",
+            f"{post_pad}    }}",
+            f"{post_pad}}}",
+        ])
+
+        return (
+            body[:outer_start]
+            + pre_outer_decls
+            + body[outer_start:inner_start]
+            + hoist_block
+            + body[inner_start:dimid_start_idx]
+            + inner_cse_block
+            + body[advance_start_idx : inner_end + 1]
+            + post_atomic_block
+            + body[final_goto_idx:]
+        )
+
+    # Pyramidal (nmaxdim == 4) path
+    p_friction = p["friction"]
 
     # Declare hoisted variables BEFORE `start_for_0:;` so `goto end_for_0;` never crosses initialization.
     pre_outer_decls = [
@@ -1122,15 +1409,6 @@ def apply_cjac_licm(adj, body: list[str], options: dict) -> list[str]:
         f"{outer_pad}wp::int32* wp_cjac_col_base;",
         f"{outer_pad}wp::float32* wp_cjac_j_base;",
     ]
-
-    # Hoist loads ONCE immediately before `start_for_<k>:;` (guarded by `wp_cjac_disjoint && lane < rownnz`).
-    p_efc_addr = p["contact_efc_address"]
-    p_rowadr = p["efc_J_rowadr"]
-    p_frame = p["frame"]
-    p_friction = p["friction"]
-    p_colind_out = p["efc_J_colind_out"]
-    p_j_out = p["efc_J_out"]
-    p_jqvel_out = p["efc_Jqvel_out"]
 
     hoist_block = [
         f"{inner_pad}if (wp_cjac_disjoint && ({var_lane} < {var_rownnz})) {{",

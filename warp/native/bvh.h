@@ -565,9 +565,9 @@ bvh_query_test(const bvh_query_t& query, const vec3& node_lower, const vec3& nod
         );
         return hit && !(t > max_dist);
     } else if constexpr (QUERY_KIND == BvhQueryKind::RAY) {
-        // Plain ray: original slab test with its original half-open max_dist bound.
+        // Plain ray: FMA slab test using precomputed neg_origin_rcp (input_lower) and rcp_dir (input_upper).
         float t = FLT_MAX;
-        bool hit = intersect_ray_aabb(query.input_lower, query.input_upper, node_lower, node_upper, t);
+        bool hit = intersect_ray_aabb_fma(query.input_upper, query.input_lower, node_lower, node_upper, t);
         return hit && !(t >= max_dist);
     } else {
         return intersect_aabb_aabb(query.input_lower, query.input_upper, node_lower, node_upper);
@@ -616,7 +616,14 @@ CUDA_CALLABLE inline bvh_query_t bvh_query_aabb(uint64_t id, const vec3& lower, 
 
 CUDA_CALLABLE inline bvh_query_t bvh_query_ray(uint64_t id, const vec3& start, const vec3& dir, int root)
 {
-    bvh_query_t query = bvh_query(id, start, 1.0f / dir, root);
+    const vec3 safe_dir(
+        dir[0] == 0.0f ? 1.0e-20f : dir[0],
+        dir[1] == 0.0f ? 1.0e-20f : dir[1],
+        dir[2] == 0.0f ? 1.0e-20f : dir[2]
+    );
+    const vec3 rcp_dir(1.0f / safe_dir[0], 1.0f / safe_dir[1], 1.0f / safe_dir[2]);
+    const vec3 neg_origin_rcp(-start[0] * rcp_dir[0], -start[1] * rcp_dir[1], -start[2] * rcp_dir[2]);
+    bvh_query_t query = bvh_query(id, neg_origin_rcp, rcp_dir, root);
     query.kind = BvhQueryKind::RAY;
     return query;
 }

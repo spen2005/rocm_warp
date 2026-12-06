@@ -420,6 +420,7 @@ def match_cfrc(adj, options) -> dict | None:
         "out_idx": out_idx,
         "out_label": out_name,
         "in_indices": in_indices,
+        "packed_small": True,
     }
 
 
@@ -476,24 +477,30 @@ def project_rne_cfrc(adj, options, forward_body: str, forward_args: str) -> tupl
     )
 
     kernel_code = f"""
-extern "C" __launch_bounds__(64) __global__ void __WP_RNE_FUSED_NAME__(
+extern "C" __launch_bounds__(128) __global__ void __WP_RNE_FUSED_NAME__(
     {extra_args})
 {{
-    const wp::int32 wp_worldid = static_cast<wp::int32>(blockIdx.x);
-    const wp::int32 wp_bodyid = static_cast<wp::int32>(threadIdx.x);
     const wp::int32 wp_nworld = dim.shape[0];
     const wp::int32 wp_nbody = dim.shape[1];
-    if (wp_worldid >= wp_nworld) return;
-    __shared__ wp::float32 wp_s_frc[64 * 6];
-    __shared__ wp::float32 wp_s_int[64 * 6];
-    if (wp_bodyid < wp_nbody) {{
+    const wp::int32 wp_lanes = (wp_nbody <= 16) ? 16 : ((wp_nbody <= 32) ? 32 : 64);
+    const wp::int32 wp_wpb = (wp_nbody <= 16) ? 8 : ((wp_nbody <= 32) ? 4 : 1);
+    const wp::int32 wp_sub = (wp_nbody <= 16) ? (static_cast<wp::int32>(threadIdx.x) >> 4)
+                           : ((wp_nbody <= 32) ? (static_cast<wp::int32>(threadIdx.x) >> 5) : 0);
+    const wp::int32 wp_bodyid = static_cast<wp::int32>(threadIdx.x) & (wp_lanes - 1);
+    const wp::int32 wp_worldid = static_cast<wp::int32>(blockIdx.x) * wp_wpb + wp_sub;
+    const bool wp_valid_w = (wp_worldid < wp_nworld);
+    __shared__ wp::float32 wp_s_frc_all[128 * 6];
+    __shared__ wp::float32 wp_s_int_all[128 * 6];
+    wp::float32* wp_s_frc = wp_s_frc_all + wp_sub * wp_lanes * 6;
+    wp::float32* wp_s_int = wp_s_int_all + wp_sub * wp_lanes * 6;
+    if (wp_valid_w && wp_bodyid < wp_nbody) {{
 {transformed}
     wp_rne_after_body:;
     }}
     __syncthreads();
-    if (wp_bodyid > 0 && wp_bodyid < wp_nbody) {{
-        const wp::int32 wp_sub = *wp::address(wp_rne_body_subtreenum, wp_bodyid);
-        wp::int32 wp_end = wp_bodyid + wp_sub;
+    if (wp_valid_w && wp_bodyid > 0 && wp_bodyid < wp_nbody) {{
+        const wp::int32 wp_subnum = *wp::address(wp_rne_body_subtreenum, wp_bodyid);
+        wp::int32 wp_end = wp_bodyid + wp_subnum;
         if (wp_end > wp_nbody) wp_end = wp_nbody;
         wp::float32 wp_f0 = wp_s_frc[wp_bodyid * 6 + 0];
         wp::float32 wp_f1 = wp_s_frc[wp_bodyid * 6 + 1];
@@ -519,7 +526,7 @@ extern "C" __launch_bounds__(64) __global__ void __WP_RNE_FUSED_NAME__(
         wp::array_store(wp_rne_cfrc_int_out, wp_worldid, wp_bodyid, wp_out_frc);
     }}
     __syncthreads();
-    if (wp_bodyid == 0 && wp_nbody > 0) {{
+    if (wp_valid_w && wp_bodyid == 0 && wp_nbody > 0) {{
         wp::float32 wp_w0 = 0.0f;
         wp::float32 wp_w1 = 0.0f;
         wp::float32 wp_w2 = 0.0f;

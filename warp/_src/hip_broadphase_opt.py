@@ -261,6 +261,78 @@ def _analyze_filter_fn(adj):
     }
 
 
+def _analyze_emit_fn(adj):
+    """Structurally verify the standard 11-arg broadphase pair emit function.
+
+    Expected semantics:
+        cid = wp.atomic_add(nout, 0, 1)
+        if cid >= nmax: return
+        pair = vec2i(g2, g1) if t1 > t2 else vec2i(g1, g2)
+        out_pair[cid] = pair
+        out_pairid[cid] = pairid
+        out_worldid[cid] = worldid
+    """
+    if adj.uses_grad_call or adj.has_source_loop or adj.called_user_functions:
+        return False
+    if adj.return_var:
+        return False
+    if len(adj.args) != 11:
+        return False
+    (
+        a_nmax,
+        a_g1,
+        a_g2,
+        a_t1,
+        a_t2,
+        a_w,
+        a_pid,
+        a_nout,
+        a_out_pair,
+        a_out_pid,
+        a_out_w,
+    ) = adj.args
+    if not (
+        a_nmax.type is int32
+        and a_g1.type is int32
+        and a_g2.type is int32
+        and a_t1.type is int32
+        and a_t2.type is int32
+        and a_w.type is int32
+        and a_pid.type is vec2i
+        and _is_array_of(a_nout.type, 1, int32)
+        and _is_array_of(a_out_pair.type, 1, vec2i)
+        and _is_array_of(a_out_pid.type, 1, vec2i)
+        and _is_array_of(a_out_w.type, 1, int32)
+    ):
+        return False
+
+    lines = _clean_lines(adj.blocks[0].body_forward)
+    if any("goto " in line for line in lines):
+        return False
+    has_atomic = any("wp::atomic_add(" in line and a_nout.emit() in line for line in lines)
+    has_ge_nmax = any(
+        (m := _CMP_RE.fullmatch(line)) and m[3] == ">=" and m[4] == a_nmax.emit()
+        for line in lines
+    )
+    has_gt_type = any(
+        (m := _CMP_RE.fullmatch(line))
+        and m[2] == a_t1.emit()
+        and m[3] == ">"
+        and m[4] == a_t2.emit()
+        for line in lines
+    )
+    stores = [line for line in lines if "wp::array_store(" in line]
+    if not (has_atomic and has_ge_nmax and has_gt_type and len(stores) == 3):
+        return False
+    if not (
+        any(a_out_pair.emit() in s for s in stores)
+        and any(a_out_pid.emit() in s for s in stores)
+        and any(a_out_w.emit() in s for s in stores)
+    ):
+        return False
+    return True
+
+
 def _match_pair_filter_kernel(adj):
     """Structurally match a 2D pair-filter kernel (worldid, elementid) -> filtered emit."""
     if (
@@ -496,6 +568,22 @@ def _match_pair_filter_kernel(adj):
         else:
             return None
 
+    batched_emit = None
+    emit_fn_obj = callee_by_name[m_ec[2]]
+    if (
+        emit_fn_obj.adj is not None
+        and len(emit_arg_exprs) == 11
+        and emit_arg_exprs[1:7] == ["g1", "g2", "t1", "t2", "worldid", "pairid"]
+        and _analyze_emit_fn(emit_fn_obj.adj)
+    ):
+        batched_emit = {
+            "nmax": emit_arg_exprs[0],
+            "nout": emit_arg_exprs[7],
+            "out_pair": emit_arg_exprs[8],
+            "out_pid": emit_arg_exprs[9],
+            "out_w": emit_arg_exprs[10],
+        }
+
     return {
         "woke_idx": woke_idx,
         "pair_arr_idx": pair_arr_idx,
@@ -516,6 +604,7 @@ def _match_pair_filter_kernel(adj):
         "filter_info": filter_info,
         "emit_fn": m_ec[2],
         "emit_arg_exprs": emit_arg_exprs,
+        "batched_emit": batched_emit,
     }
 
 
@@ -564,109 +653,129 @@ def _emit_sibling_source(adj, forward_name, sib_name, info):
 
     has_sphere = fi["sphere_fn"] is not None
     if has_sphere:
-        fast_sphere_loop = """        unsigned int cand_mask = 0u;
-        if (force_hit || is_plane || use_pm) {
-            cand_mask = active_mask;
-        } else if (active_mask == full_w_mask) {
-            const wp::vec_t<3, wp::float32>* __restrict__ px1 = s_xpos + g1;
-            const wp::vec_t<3, wp::float32>* __restrict__ px2 = s_xpos + g2;
-            if (w_cnt == 8) {
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) {
-                    const wp::vec_t<3, wp::float32> dif = wp::sub(px2[k * ngeom_pad], px1[k * ngeom_pad]);
-                    if (wp::dot(dif, dif) <= bound_sq) cand_mask |= (1u << k);
-                }
-            } else if (w_cnt == 4) {
-                #pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    const wp::vec_t<3, wp::float32> dif = wp::sub(px2[k * ngeom_pad], px1[k * ngeom_pad]);
-                    if (wp::dot(dif, dif) <= bound_sq) cand_mask |= (1u << k);
-                }
-            } else {
-                for (int k = 0; k < w_cnt; ++k) {
-                    const wp::vec_t<3, wp::float32> dif = wp::sub(px2[k * ngeom_pad], px1[k * ngeom_pad]);
-                    if (wp::dot(dif, dif) <= bound_sq) cand_mask |= (1u << k);
-                }
-            }
-        } else {
-            const wp::vec_t<3, wp::float32>* __restrict__ px1 = s_xpos + g1;
-            const wp::vec_t<3, wp::float32>* __restrict__ px2 = s_xpos + g2;
-            unsigned int am = active_mask;
-            while (am != 0u) {
-                const int k = __ffs(am) - 1;
-                am &= (am - 1u);
-                const wp::vec_t<3, wp::float32> dif = wp::sub(px2[k * ngeom_pad], px1[k * ngeom_pad]);
-                if (wp::dot(dif, dif) <= bound_sq) cand_mask |= (1u << k);
-            }
-        }
-        if (cand_mask == 0u) continue;
-"""
-        pm_sphere_check = f"""                if (use_pm) {{
-                    hit = {fi["sphere_fn"]}(rb1, rb2, m1, m2, xpos1, xpos2);
+        step_expr = (
+            "                        const int k_off = k * ngeom;\n"
+            "                        const wp::vec_t<3, wp::float32> dif = wp::sub(px2[k_off], px1[k_off]);\n"
+            "                        if (wp::dot(dif, dif) <= bound_sq) cand_mask |= (1u << k);\n"
+        )
+        sparse_step = (
+            "                    const unsigned int k_bytes = static_cast<unsigned int>(k) * world_stride_bytes;\n"
+            "                    const wp::vec_t<3, wp::float32>& p1 = *reinterpret_cast<const wp::vec_t<3, wp::float32>*>(px1_b + k_bytes);\n"
+            "                    const wp::vec_t<3, wp::float32>& p2 = *reinterpret_cast<const wp::vec_t<3, wp::float32>*>(px2_b + k_bytes);\n"
+            "                    const wp::vec_t<3, wp::float32> dif = wp::sub(p2, p1);\n"
+            "                    if (wp::dot(dif, dif) <= bound_sq) cand_mask |= (1u << k);\n"
+        )
+        fast_sphere_loop = f"""                if (force_hit || is_plane || use_pm) {{
+                    cand_mask = active_mask;
                 }} else {{
-                    hit = true;
+                    const wp::vec_t<3, wp::float32>* __restrict__ px1 = s_xpos + g1;
+                    const wp::vec_t<3, wp::float32>* __restrict__ px2 = s_xpos + g2;
+                    if (__all(active_mask == full_w_mask)) {{
+                        if (w_cnt == 16) {{
+                            #pragma unroll
+                            for (int k = 0; k < 16; ++k) {{
+{step_expr}                            }}
+                        }} else if (w_cnt == 8) {{
+                            #pragma unroll
+                            for (int k = 0; k < 8; ++k) {{
+{step_expr}                            }}
+                        }} else if (w_cnt == 4) {{
+                            #pragma unroll
+                            for (int k = 0; k < 4; ++k) {{
+{step_expr}                            }}
+                        }} else if (w_cnt == 2) {{
+                            #pragma unroll
+                            for (int k = 0; k < 2; ++k) {{
+{step_expr}                            }}
+                        }} else {{
+                            for (int k = 0; k < w_cnt; ++k) {{
+{step_expr}                            }}
+                        }}
+                    }} else {{
+                        const char* __restrict__ px1_b = reinterpret_cast<const char*>(px1);
+                        const char* __restrict__ px2_b = reinterpret_cast<const char*>(px2);
+                        const unsigned int world_stride_bytes = static_cast<unsigned int>(ngeom) * 12u;
+                        unsigned int am = active_mask;
+                        while (am != 0u) {{
+                            const int k = __ffs(am) - 1;
+                            am &= (am - 1u);
+{sparse_step}                        }}
+                    }}
                 }}
 """
+        pm_sphere_check = f"""                        if (use_pm) {{
+                            hit = {fi["sphere_fn"]}(rb1, rb2, m1, m2, xpos1, xpos2);
+                        }} else {{
+                            hit = true;
+                        }}
+"""
     else:
-        fast_sphere_loop = "        unsigned int cand_mask = active_mask;\n"
-        pm_sphere_check = "                hit = true;\n"
+        fast_sphere_loop = "                cand_mask = active_mask;\n"
+        pm_sphere_check = "                        hit = true;\n"
 
-    box_aabb_hoist = ""
     box_code = ""
     if fi["box_fns"]:
-        box_aabb_hoist = f"""        const bool shared_aabb = ({v_aabb}.shape[0] == 1);
-        wp::vec_t<3, wp::float32> sh_c1, sh_s1, sh_c2, sh_s2;
-        if (shared_aabb && !force_hit && !is_plane) {{
-            const wp::vec_t<3, wp::float32>* __restrict__ p_aabb0 = {v_aabb}.data;
-            sh_c1 = p_aabb0[g1 * 2];
-            sh_s1 = p_aabb0[g1 * 2 + 1];
-            sh_c2 = p_aabb0[g2 * 2];
-            sh_s2 = p_aabb0[g2 * 2 + 1];
-        }}
-"""
         box_calls = []
         for bf in fi["box_fns"]:
             box_calls.append(
-                f"                    if (hit) hit = {bf}(c1, c2, s1, s2, m1, m2, xpos1, xpos2, xmat1, xmat2);"
+                f"                            if (hit) hit = {bf}(c1, c2, s1, s2, m1, m2, xpos1, xpos2, xmat1, xmat2);"
             )
         box_calls_str = "\n".join(box_calls)
-        box_code = f"""                if (hit) {{
-                    const wp::quat_t<wp::float32>* __restrict__ p_xq = {v_xquat}.data + static_cast<size_t>(worldid) * static_cast<size_t>(ngeom);
-                    const wp::mat_t<3, 3, wp::float32> xmat1 = {fi["quat_fn"]}(p_xq[g1]);
-                    const wp::mat_t<3, 3, wp::float32> xmat2 = {fi["quat_fn"]}(p_xq[g2]);
-                    wp::vec_t<3, wp::float32> c1, s1, c2, s2;
-                    if (shared_aabb) {{
-                        c1 = sh_c1;
-                        s1 = sh_s1;
-                        c2 = sh_c2;
-                        s2 = sh_s2;
-                    }} else {{
-                        const int aabb_row = worldid % {v_aabb}.shape[0];
-                        const wp::vec_t<3, wp::float32>* __restrict__ p_aabb = {v_aabb}.data + static_cast<size_t>(aabb_row) * static_cast<size_t>(ngeom) * 2u;
-                        c1 = p_aabb[g1 * 2];
-                        s1 = p_aabb[g1 * 2 + 1];
-                        c2 = p_aabb[g2 * 2];
-                        s2 = p_aabb[g2 * 2 + 1];
-                    }}
+        box_code = f"""                        if (hit) {{
+                            const wp::quat_t<wp::float32>* __restrict__ p_xq = {v_xquat}.data + static_cast<size_t>(worldid) * static_cast<size_t>(ngeom);
+                            const wp::mat_t<3, 3, wp::float32> xmat1 = {fi["quat_fn"]}(p_xq[g1]);
+                            const wp::mat_t<3, 3, wp::float32> xmat2 = {fi["quat_fn"]}(p_xq[g2]);
+                            const int aabb_row = shared_aabb ? 0 : (worldid % {v_aabb}.shape[0]);
+                            const wp::vec_t<3, wp::float32>* __restrict__ p_aabb = {v_aabb}.data + static_cast<size_t>(aabb_row) * static_cast<size_t>(ngeom) * 2u;
+                            const wp::vec_t<3, wp::float32> c1 = p_aabb[g1 * 2];
+                            const wp::vec_t<3, wp::float32> s1 = p_aabb[g1 * 2 + 1];
+                            const wp::vec_t<3, wp::float32> c2 = p_aabb[g2 * 2];
+                            const wp::vec_t<3, wp::float32> s2 = p_aabb[g2 * 2 + 1];
 {box_calls_str}
-                }}
+                        }}
 """
 
-    emit_call = f"{info['emit_fn']}({', '.join(info['emit_arg_exprs'])});"
+    batched_emit = info.get("batched_emit")
+    if batched_emit is not None:
+        emit_block = f"""                const unsigned int hit_mask = static_cast<unsigned int>(__ballot(hit));
+                if (hit_mask != 0u) {{
+                    const int wave_cnt = __popc(hit_mask);
+                    const int hit_rank = static_cast<int>(__builtin_amdgcn_mbcnt_lo(hit_mask, 0u));
+                    const int leader = __ffs(hit_mask) - 1;
+                    int base_cid = 0;
+                    if (lane_id == leader) {{
+                        base_cid = atomicAdd({batched_emit["nout"]}.data, wave_cnt);
+                    }}
+                    base_cid = __shfl(base_cid, leader, 32);
+                    if (hit) {{
+                        const int cid = base_cid + hit_rank;
+                        if (cid < {batched_emit["nmax"]}) {{
+                            {batched_emit["out_pair"]}.data[cid] = (t1 > t2) ? wp::vec_t<2, wp::int32>(g2, g1) : wp::vec_t<2, wp::int32>(g1, g2);
+                            {batched_emit["out_pid"]}.data[cid] = pairid;
+                            {batched_emit["out_w"]}.data[cid] = worldid;
+                        }}
+                    }}
+                }}"""
+    else:
+        emit_call = f"{info['emit_fn']}({', '.join(info['emit_arg_exprs'])});"
+        emit_block = f"""                if (hit) {{
+                    {emit_call}
+                }}"""
 
+    sleep_bytes_per_geom = 0
     sleep_lds_decl = ""
     sleep_preload = ""
-    sleep_pair_check = "        unsigned int active_mask = full_w_mask;\n"
+    sleep_pair_check = "            active_mask = full_w_mask;\n"
     if sleep_info is not None:
         v_bodyid = arg_name(info["bodyid_idx"])
         v_awake = arg_name(info["awake_idx"])
         v_awake_prev = arg_name(info["awake_prev_idx"])
         awake_val = sleep_info["awake_val"]
         is_inc = sleep_info["mode"] == "incremental"
+        sleep_bytes_per_geom = 2 if is_inc else 1
         if is_inc:
             sleep_lds_decl = (
-                "    unsigned char* __restrict__ s_awake = reinterpret_cast<unsigned char*>(s_xpos + w_cnt * ngeom_pad);\n"
-                "    unsigned char* __restrict__ s_prev = s_awake + ngeom_pad;\n"
+                "    unsigned short* __restrict__ s_sleep = reinterpret_cast<unsigned short*>(smem_ptr);\n"
                 "    __shared__ unsigned int s_any_active;\n"
                 "    if (tid == 0) s_any_active = 0u;\n"
                 "    __syncthreads();\n"
@@ -684,21 +793,18 @@ def _emit_sibling_source(adj, forward_name, sib_name, info):
             if ({v_awake_prev}.data[w_off] == {awake_val}) pm |= (1u << k);
         }}
         if ((am & ~pm) != 0u) local_active = 1u;
-        s_awake[g] = static_cast<unsigned char>(am);
-        s_prev[g] = static_cast<unsigned char>(pm);
+        s_sleep[g] = static_cast<unsigned short>(am | (pm << 8));
     }}
     if (__any(local_active != 0u) && (__lane_id() == 0)) atomicOr(&s_any_active, 1u);
     __syncthreads();
     if (s_any_active == 0u) return;
 """
-            sleep_pair_check = """        unsigned int active_mask = (static_cast<unsigned int>(s_awake[g1]) | static_cast<unsigned int>(s_awake[g2]))
-                                 & ~(static_cast<unsigned int>(s_prev[g1]) | static_cast<unsigned int>(s_prev[g2]))
-                                 & full_w_mask;
-        if (active_mask == 0u) continue;
+            sleep_pair_check = """            const unsigned int s12 = static_cast<unsigned int>(s_sleep[g1]) | static_cast<unsigned int>(s_sleep[g2]);
+            active_mask = (s12 & ~(s12 >> 8)) & full_w_mask;
 """
         else:
             sleep_lds_decl = (
-                "    unsigned char* __restrict__ s_awake = reinterpret_cast<unsigned char*>(s_xpos + w_cnt * ngeom_pad);\n"
+                "    unsigned char* __restrict__ s_awake = smem_ptr;\n"
                 "    __shared__ unsigned int s_any_active;\n"
                 "    if (tid == 0) s_any_active = 0u;\n"
                 "    __syncthreads();\n"
@@ -720,8 +826,7 @@ def _emit_sibling_source(adj, forward_name, sib_name, info):
     __syncthreads();
     if (s_any_active == 0u) return;
 """
-            sleep_pair_check = """        unsigned int active_mask = (static_cast<unsigned int>(s_awake[g1]) | static_cast<unsigned int>(s_awake[g2])) & full_w_mask;
-        if (active_mask == 0u) continue;
+            sleep_pair_check = """            active_mask = (static_cast<unsigned int>(s_awake[g1]) | static_cast<unsigned int>(s_awake[g2])) & full_w_mask;
 """
 
     return f"""
@@ -731,7 +836,7 @@ struct alignas(8) wp_pf_rb_mg_t_{sib_name} {{
     float mg;
 }};
 
-extern "C" __launch_bounds__(256) __global__ void {sib_name}(
+extern "C" __launch_bounds__(512) __global__ void {sib_name}(
 {sig_str})
 {{
 {woke_check}    const int nworld = dim.shape[0];
@@ -739,12 +844,13 @@ extern "C" __launch_bounds__(256) __global__ void {sib_name}(
     const int tid = static_cast<int>(threadIdx.x);
     const int bdim = static_cast<int>(blockDim.x);
     const int num_blocks = static_cast<int>(gridDim.x);
+    int k_worlds = 1;
     int w_base;
     int w_cnt;
     int e_start;
     int e_step;
     if (num_blocks < nworld) {{
-        const int k_worlds = (nworld + num_blocks - 1) / num_blocks;
+        k_worlds = (nworld + num_blocks - 1) / num_blocks;
         w_base = static_cast<int>(blockIdx.x) * k_worlds;
         if (w_base >= nworld) return;
         w_cnt = nworld - w_base;
@@ -768,89 +874,206 @@ extern "C" __launch_bounds__(256) __global__ void {sib_name}(
 
     const int ngeom = {v_xpos}.shape[1];
     const int ngeom_pad = (ngeom + 3) & ~3;
+    const int total_kg = w_cnt * ngeom;
+
+    constexpr int SLEEP_B = {sleep_bytes_per_geom};
+    const int queue_bytes = bdim * 4;
+    const int max_dyn_lds = (bdim > 256) ? (65536 - 64) : (32768 - 64);
+    const int avail_lds = max_dyn_lds - queue_bytes;
+    const int max_xpos_bytes = (k_worlds * ngeom * 12 + 3) & ~3;
+    const bool use_lds_rb_mg = (ngeom_pad * (8 + SLEEP_B) + max_xpos_bytes <= avail_lds);
 
     extern __shared__ unsigned char wp_pf_smem[];
-    wp_pf_rb_mg_t_{sib_name}* __restrict__ s_rb_mg = reinterpret_cast<wp_pf_rb_mg_t_{sib_name}*>(wp_pf_smem);
-    wp::vec_t<3, wp::float32>* __restrict__ s_xpos = reinterpret_cast<wp::vec_t<3, wp::float32>*>(s_rb_mg + ngeom_pad);
+    unsigned int* __restrict__ s_queue = reinterpret_cast<unsigned int*>(wp_pf_smem);
+    unsigned char* __restrict__ smem_ptr = wp_pf_smem + queue_bytes;
+    wp_pf_rb_mg_t_{sib_name}* __restrict__ s_rb_mg = reinterpret_cast<wp_pf_rb_mg_t_{sib_name}*>(smem_ptr);
+    if (use_lds_rb_mg) {{
+        smem_ptr += static_cast<size_t>(ngeom_pad) * sizeof(wp_pf_rb_mg_t_{sib_name});
+    }}
+    wp::vec_t<3, wp::float32>* __restrict__ s_xpos = reinterpret_cast<wp::vec_t<3, wp::float32>*>(smem_ptr);
+    smem_ptr += ((static_cast<size_t>(total_kg) * 12u + 3u) & ~3u);
 {sleep_lds_decl}{sleep_preload}    const int rb_row = ({v_rbound}.shape[0] > 1) ? (w_base % {v_rbound}.shape[0]) : 0;
     const int m_row = ({v_margin}.shape[0] > 1) ? (w_base % {v_margin}.shape[0]) : 0;
     const int g_row = ({v_gap}.shape[0] > 1) ? (w_base % {v_gap}.shape[0]) : 0;
     const float* __restrict__ p_rbound = {v_rbound}.data + static_cast<size_t>(rb_row) * static_cast<size_t>(ngeom);
     const float* __restrict__ p_margin = {v_margin}.data + static_cast<size_t>(m_row) * static_cast<size_t>(ngeom);
     const float* __restrict__ p_gap = {v_gap}.data + static_cast<size_t>(g_row) * static_cast<size_t>(ngeom);
-    for (int g = tid; g < ngeom; g += bdim) {{
-        wp_pf_rb_mg_t_{sib_name} rm;
-        rm.rb = p_rbound[g];
-        rm.mg = p_margin[g] + p_gap[g];
-        s_rb_mg[g] = rm;
-    }}
-    for (int k = 0; k < w_cnt; ++k) {{
-        const wp::vec_t<3, wp::float32>* __restrict__ p_xpos_k = {v_xpos}.data + static_cast<size_t>(w_base + k) * static_cast<size_t>(ngeom);
-        wp::vec_t<3, wp::float32>* __restrict__ s_xpos_k = s_xpos + k * ngeom_pad;
+    if (use_lds_rb_mg) {{
         for (int g = tid; g < ngeom; g += bdim) {{
-            s_xpos_k[g] = p_xpos_k[g];
+            wp_pf_rb_mg_t_{sib_name} rm;
+            rm.rb = p_rbound[g];
+            rm.mg = p_margin[g] + p_gap[g];
+            s_rb_mg[g] = rm;
         }}
+    }}
+    const wp::vec_t<3, wp::float32>* __restrict__ p_xpos_base = {v_xpos}.data + static_cast<size_t>(w_base) * static_cast<size_t>(ngeom);
+    for (int kg = tid; kg < total_kg; kg += bdim) {{
+        s_xpos[kg] = p_xpos_base[kg];
     }}
     __syncthreads();
 
-    const wp::vec_t<2, wp::int32>* __restrict__ p_geom_pair = {v_pair}.data;
-    const wp::vec_t<2, wp::int32>* __restrict__ p_pairid = {v_pairid}.data;
+    const int2* __restrict__ p_geom_pair = reinterpret_cast<const int2*>({v_pair}.data);
+    const int2* __restrict__ p_pairid = reinterpret_cast<const int2*>({v_pairid}.data);
     const wp::int32* __restrict__ p_geom_type = {v_type}.data;
     const bool has_pmargin = ({v_pmargin}.shape[1] > 0 && {v_pmargin}.shape[1] == {v_pgap}.shape[1]);
     const int pm_n = {v_pmargin}.shape[0];
     const int pg_n = {v_pgap}.shape[0];
     const size_t pm_stride = static_cast<size_t>({v_pmargin}.shape[1]);
     const size_t pg_stride = static_cast<size_t>({v_pgap}.shape[1]);
+    const bool shared_aabb = ({v_aabb}.shape[0] == 1);
 
-    for (int e = e_start; e < npair; e += e_step) {{
-        const wp::vec_t<2, wp::int32> geom = p_geom_pair[e];
-        const int g1 = geom[0];
-        const int g2 = geom[1];
-{sleep_pair_check}        const wp::vec_t<2, wp::int32> pairid = p_pairid[e];
-        const wp_pf_rb_mg_t_{sib_name} rm1 = s_rb_mg[g1];
-        const wp_pf_rb_mg_t_{sib_name} rm2 = s_rb_mg[g2];
-        const float rb1 = rm1.rb;
-        const float rb2 = rm2.rb;
-        const float eff_m1 = rm1.mg;
-        const float eff_m2 = rm2.mg;
-        const int pid0 = pairid[0];
-        const int pid1 = pairid[1];
-        const bool use_pm = (has_pmargin && pid0 >= 0);
-        const bool force_hit = (pid1 >= 0);
-        const bool is_plane = (rb1 == 0.0f || rb2 == 0.0f);
-        const float bound = ((rb1 + rb2) + eff_m1) + eff_m2;
-        const float bound_sq = bound * bound;
+    const int lane_id = tid & 31;
+    const int wave_id = tid >> 5;
+    unsigned int* __restrict__ s_wq = s_queue + wave_id * 32;
+    int q_count = 0;
+    const int e_wave_start = e_start - lane_id;
 
-{fast_sphere_loop}{box_aabb_hoist}        const int t1 = p_geom_type[g1];
-        const int t2 = p_geom_type[g2];
-        while (cand_mask != 0u) {{
-            const int k = __ffs(cand_mask) - 1;
-            cand_mask &= (cand_mask - 1u);
-            const int worldid = w_base + k;
-            const wp::vec_t<3, wp::float32> xpos1 = s_xpos[k * ngeom_pad + g1];
-            const wp::vec_t<3, wp::float32> xpos2 = s_xpos[k * ngeom_pad + g2];
-            bool hit = force_hit;
-            if (!hit) {{
-                float m1 = eff_m1;
-                float m2 = eff_m2;
-                if (use_pm) {{
-                    const int pm_row = (pm_n > 1) ? (worldid % pm_n) : 0;
-                    const int pg_row = (pg_n > 1) ? (worldid % pg_n) : 0;
-                    m1 = {v_pmargin}.data[static_cast<size_t>(pm_row) * pm_stride + pid0]
-                       + {v_pgap}.data[static_cast<size_t>(pg_row) * pg_stride + pid0];
-                    m2 = 0.0f;
-                }}
-                if (rb1 == 0.0f) {{
-{plane_branch_1}
-                }} else if (rb2 == 0.0f) {{
-{plane_branch_2}
+    for (int e_base = e_wave_start; ; e_base += e_step) {{
+        const bool in_loop = (e_base < npair);
+        const int e = e_base + lane_id;
+        unsigned int cand_mask = 0u;
+        if (in_loop && e < npair) {{
+            const int2 geom = p_geom_pair[e];
+            const int g1 = geom.x;
+            const int g2 = geom.y;
+            unsigned int active_mask;
+{sleep_pair_check}            if (active_mask != 0u) {{
+                const int2 pairid = p_pairid[e];
+                float rb1, rb2, eff_m1, eff_m2;
+                if (use_lds_rb_mg) {{
+                    const wp_pf_rb_mg_t_{sib_name} rm1 = s_rb_mg[g1];
+                    const wp_pf_rb_mg_t_{sib_name} rm2 = s_rb_mg[g2];
+                    rb1 = rm1.rb;
+                    rb2 = rm2.rb;
+                    eff_m1 = rm1.mg;
+                    eff_m2 = rm2.mg;
                 }} else {{
-{pm_sphere_check}{box_code}                }}
+                    rb1 = p_rbound[g1];
+                    rb2 = p_rbound[g2];
+                    eff_m1 = p_margin[g1] + p_gap[g1];
+                    eff_m2 = p_margin[g2] + p_gap[g2];
+                }}
+                const int pid0 = pairid.x;
+                const int pid1 = pairid.y;
+                const bool use_pm = (has_pmargin && pid0 >= 0);
+                const bool force_hit = (pid1 >= 0);
+                const bool is_plane = (rb1 == 0.0f || rb2 == 0.0f);
+                const float bound = ((rb1 + rb2) + eff_m1) + eff_m2;
+                const float bound_sq = bound * bound;
+{fast_sphere_loop}            }}
+        }}
+
+        while (true) {{
+            const bool any_cand = __any(cand_mask != 0u);
+            bool do_flush = false;
+            int flush_cnt = 32;
+            bool has_item = false;
+            unsigned int item = 0u;
+            int dst = 0;
+            int next_q_count = q_count;
+
+            if (any_cand) {{
+                has_item = (cand_mask != 0u);
+                if (has_item) {{
+                    const int k = __ffs(cand_mask) - 1;
+                    cand_mask &= (cand_mask - 1u);
+                    item = (static_cast<unsigned int>(e) << 4) | static_cast<unsigned int>(k);
+                }}
+                const unsigned int mask = static_cast<unsigned int>(__ballot(has_item));
+                const int n_new = __popc(mask);
+                const int rank = static_cast<int>(__builtin_amdgcn_mbcnt_lo(mask, 0u));
+                dst = q_count + rank;
+                if (q_count + n_new >= 32) {{
+                    if (has_item && dst < 32) {{
+                        s_wq[dst] = item;
+                    }}
+                    do_flush = true;
+                    flush_cnt = 32;
+                    next_q_count = q_count + n_new - 32;
+                }} else {{
+                    if (has_item) {{
+                        s_wq[dst] = item;
+                    }}
+                    q_count += n_new;
+                }}
+            }} else if (!in_loop && q_count > 0) {{
+                do_flush = true;
+                flush_cnt = q_count;
+                next_q_count = 0;
+            }} else {{
+                break;
             }}
-            if (hit) {{
-                {emit_call}
+
+            if (do_flush) {{
+                asm volatile("" ::: "memory");
+                __builtin_amdgcn_wave_barrier();
+                const bool valid = (lane_id < flush_cnt);
+                bool hit = false;
+                int g1 = 0, g2 = 0, t1 = 0, t2 = 0, worldid = 0;
+                wp::vec_t<2, wp::int32> pairid;
+                if (valid) {{
+                    const unsigned int packed = s_wq[lane_id];
+                    const int e_q = static_cast<int>(packed >> 4);
+                    const int k_q = static_cast<int>(packed & 15u);
+                    worldid = w_base + k_q;
+                    const int2 geom = p_geom_pair[e_q];
+                    g1 = geom.x;
+                    g2 = geom.y;
+                    const int2 pid_raw = p_pairid[e_q];
+                    pairid = wp::vec_t<2, wp::int32>(pid_raw.x, pid_raw.y);
+                    const int pid0 = pid_raw.x;
+                    const int pid1 = pid_raw.y;
+                    const bool force_hit = (pid1 >= 0);
+                    hit = force_hit;
+                    if (!hit) {{
+                        float rb1, rb2, eff_m1, eff_m2;
+                        if (use_lds_rb_mg) {{
+                            const wp_pf_rb_mg_t_{sib_name} rm1 = s_rb_mg[g1];
+                            const wp_pf_rb_mg_t_{sib_name} rm2 = s_rb_mg[g2];
+                            rb1 = rm1.rb;
+                            rb2 = rm2.rb;
+                            eff_m1 = rm1.mg;
+                            eff_m2 = rm2.mg;
+                        }} else {{
+                            rb1 = p_rbound[g1];
+                            rb2 = p_rbound[g2];
+                            eff_m1 = p_margin[g1] + p_gap[g1];
+                            eff_m2 = p_margin[g2] + p_gap[g2];
+                        }}
+                        const wp::vec_t<3, wp::float32> xpos1 = s_xpos[k_q * ngeom + g1];
+                        const wp::vec_t<3, wp::float32> xpos2 = s_xpos[k_q * ngeom + g2];
+                        const bool use_pm = (has_pmargin && pid0 >= 0);
+                        float m1 = eff_m1;
+                        float m2 = eff_m2;
+                        if (use_pm) {{
+                            const int pm_row = (pm_n > 1) ? (worldid % pm_n) : 0;
+                            const int pg_row = (pg_n > 1) ? (worldid % pg_n) : 0;
+                            m1 = {v_pmargin}.data[static_cast<size_t>(pm_row) * pm_stride + pid0]
+                               + {v_pgap}.data[static_cast<size_t>(pg_row) * pg_stride + pid0];
+                            m2 = 0.0f;
+                        }}
+                        if (rb1 == 0.0f) {{
+{plane_branch_1}
+                        }} else if (rb2 == 0.0f) {{
+{plane_branch_2}
+                        }} else {{
+{pm_sphere_check}{box_code}                        }}
+                    }}
+                    if (hit) {{
+                        t1 = p_geom_type[g1];
+                        t2 = p_geom_type[g2];
+                    }}
+                }}
+{emit_block}
+                asm volatile("" ::: "memory");
+                __builtin_amdgcn_wave_barrier();
+                if (has_item && dst >= 32) {{
+                    s_wq[dst - 32] = item;
+                }}
+                q_count = next_q_count;
             }}
         }}
+        if (!in_loop) break;
     }}
 }}
 #endif
@@ -934,7 +1157,7 @@ def select_pair_filter_lds_launch(hooks, values, device, bounds):
         return None
     nworld = int(bounds.shape[0])
     npair = int(bounds.shape[1])
-    if nworld <= 0 or npair < 256:
+    if nworld <= 0 or npair < 256 or npair >= (1 << 28):
         return None
 
     xpos = values[meta["xpos_idx"]]
@@ -959,8 +1182,10 @@ def select_pair_filter_lds_launch(hooks, values, device, bounds):
     if not (
         _is_c_contiguous(pair_arr)
         and pair_arr.shape[0] >= npair
+        and (int(pair_arr.ptr) & 7) == 0
         and _is_c_contiguous(pairid_arr)
         and pairid_arr.shape[0] >= npair
+        and (int(pairid_arr.ptr) & 7) == 0
         and _is_c_contiguous(type_arr)
         and type_arr.shape[0] >= ngeom
         and _is_c_contiguous(rbound)
@@ -1015,24 +1240,40 @@ def select_pair_filter_lds_launch(hooks, values, device, bounds):
     sleep_bytes_per_geom = (2 if meta.get("sleep_incremental") else 1) if has_sleep else 0
     shared_rb_mg = (rbound.shape[0] == 1 and margin.shape[0] == 1 and gap.shape[0] == 1)
 
-    # Choose multi-world factor K in (8, 4, 2, 1) when rbound/margin/gap are shared across worlds:
-    # Each block loads pair_arr/pairid_arr ONCE and tests K worlds from LDS, cutting global
-    # pair-list bandwidth by Kx while keeping dynamic LDS <= 32 KB (>= 2 WGs/WGP).
+    # Choose multi-world factor K in (16, 8, 4, 2, 1) when rbound/margin/gap are shared across worlds.
+    # s_awake/s_prev use 1 byte per geom (8 bits), so cap K <= 8 when sleep is enabled.
+    # For LDS <= 32 KB we use block_dim=256 (2 WGs/CU = 16 waves/CU).
+    # For 32 KB < LDS <= 64 KB we use block_dim=512 (1 WG/CU = 16 waves/CU) to unlock 2x larger K
+    # (cutting global pair-list bandwidth by 2x while preserving full 16 waves/CU occupancy).
     target_blocks = max(256, int(device.sm_count) * 4)
+    cand_ks = (8, 4, 2) if has_sleep else (16, 8, 4, 2)
     k_worlds = 1
+    block_dim = 256
+    avail_lds_256 = (32768 - 64) - 256 * 4
+    avail_lds_512 = (65536 - 64) - 512 * 4
     if shared_rb_mg and nworld >= target_blocks * 2:
-        for cand_k in (8, 4, 2):
+        for cand_k in cand_ks:
             if nworld < target_blocks * cand_k:
                 continue
-            cand_smem = ngeom_pad * (8 + 12 * cand_k + sleep_bytes_per_geom)
-            if cand_smem <= 32768:
+            xpos_bytes = (12 * cand_k * ngeom + 3) & ~3
+            min_smem = ngeom_pad * sleep_bytes_per_geom + xpos_bytes
+            if min_smem <= avail_lds_256:
                 k_worlds = cand_k
+                block_dim = 256
+                break
+            if min_smem <= avail_lds_512:
+                k_worlds = cand_k
+                block_dim = 512
                 break
 
-    smem_bytes = ngeom_pad * (8 + 12 * k_worlds + sleep_bytes_per_geom)
+    queue_bytes = block_dim * 4
+    avail_lds = avail_lds_512 if block_dim > 256 else avail_lds_256
+    xpos_bytes = (12 * k_worlds * ngeom + 3) & ~3
+    rb_bytes = 8 * ngeom_pad if (ngeom_pad * (8 + sleep_bytes_per_geom) + xpos_bytes <= avail_lds) else 0
+
+    smem_bytes = queue_bytes + rb_bytes + xpos_bytes + ngeom_pad * sleep_bytes_per_geom
     smem_bytes = (smem_bytes + 15) & ~15
 
-    block_dim = 256
     if k_worlds > 1:
         num_blocks = (nworld + k_worlds - 1) // k_worlds
     elif nworld >= target_blocks:

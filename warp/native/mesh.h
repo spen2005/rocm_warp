@@ -1440,6 +1440,9 @@ CUDA_CALLABLE WP_MESH_RAY_NOINLINE inline bool mesh_query_ray(
     uint64_t stack[BVH_QUERY_STACK_SIZE];
     float stack_t[BVH_QUERY_STACK_SIZE];
     int stack_size = 0;
+    uint64_t top_node = 0;
+    float top_t = FLT_MAX;
+    bool has_top = false;
     uint64_t cur_node = bvh_query_node_pack(root_lower, root_upper);
 
     float min_t = max_t;
@@ -1454,10 +1457,6 @@ CUDA_CALLABLE WP_MESH_RAY_NOINLINE inline bool mesh_query_ray(
             const int primitive_end = bvh_query_node_upper_payload(cur_node);
             // Leaf: test all primitives in the leaf.
             for (int pc = primitive_begin; pc < primitive_end; ++pc) {
-                // Keep ray-query triangle-index loads ordinary. With CUDA 13.0, the read-only path raises closest-hit
-                // from 62 to 69 registers on sm_100/sm_103/sm_110, reducing 256-thread residency from four blocks per
-                // SM to three. On sm_110 it also regresses any-hit and ordered without crossing a residency boundary,
-                // and count-intersections regresses for packed leaves.
                 int primitive_index = mesh.bvh.primitive_indices[pc];
                 int i = mesh.indices[primitive_index * 3 + 0];
                 int j = mesh.indices[primitive_index * 3 + 1];
@@ -1469,7 +1468,7 @@ CUDA_CALLABLE WP_MESH_RAY_NOINLINE inline bool mesh_query_ray(
 
                 float tri_t, tri_u, tri_v, tri_sign;
 
-                if (intersect_ray_tri_woop(start, woop_ray, p, q, r, tri_t, tri_u, tri_v, tri_sign, nullptr)) {
+                if (intersect_ray_tri_woop_max_t(start, woop_ray, p, q, r, min_t, tri_t, tri_u, tri_v, tri_sign)) {
                     if (tri_t < min_t && tri_t >= 0.0f) {
                         min_t = tri_t;
                         min_face = primitive_index;
@@ -1477,6 +1476,13 @@ CUDA_CALLABLE WP_MESH_RAY_NOINLINE inline bool mesh_query_ray(
                         min_v = tri_v;
                         min_sign = tri_sign;
                     }
+                }
+            }
+            if (has_top) {
+                has_top = false;
+                if (top_t < min_t) {
+                    cur_node = top_node;
+                    continue;
                 }
             }
             bool popped = false;
@@ -1493,7 +1499,7 @@ CUDA_CALLABLE WP_MESH_RAY_NOINLINE inline bool mesh_query_ray(
             continue;
         }
 
-        // Inner node: load both children so we can sort by entry distance.
+        // Inner node: load both children in parallel to hide memory latency.
         const int left_index = bvh_query_node_lower_payload(cur_node);
         const int right_index = bvh_query_node_upper_payload(cur_node);
 
@@ -1519,13 +1525,18 @@ CUDA_CALLABLE WP_MESH_RAY_NOINLINE inline bool mesh_query_ray(
 
         if (h0 && h1) {
             const bool near_left = (t0 < t1);
-            if (stack_size >= BVH_QUERY_STACK_SIZE)
-                break;
             const uint64_t left_node = bvh_query_node_pack(left_lower, left_upper);
             const uint64_t right_node = bvh_query_node_pack(right_lower, right_upper);
-            stack[stack_size] = near_left ? right_node : left_node;
-            stack_t[stack_size] = near_left ? t1 : t0;
-            ++stack_size;
+            if (has_top) {
+                if (stack_size >= BVH_QUERY_STACK_SIZE)
+                    break;
+                stack[stack_size] = top_node;
+                stack_t[stack_size] = top_t;
+                ++stack_size;
+            }
+            top_node = near_left ? right_node : left_node;
+            top_t = near_left ? t1 : t0;
+            has_top = true;
             cur_node = near_left ? left_node : right_node;
         } else if (h0) {
             cur_node = bvh_query_node_pack(left_lower, left_upper);
@@ -1533,6 +1544,13 @@ CUDA_CALLABLE WP_MESH_RAY_NOINLINE inline bool mesh_query_ray(
             cur_node = bvh_query_node_pack(right_lower, right_upper);
         } else {
             // Neither child reachable; pop next non-occluded node.
+            if (has_top) {
+                has_top = false;
+                if (top_t < min_t) {
+                    cur_node = top_node;
+                    continue;
+                }
+            }
             bool popped = false;
             while (stack_size > 0) {
                 --stack_size;
@@ -1615,7 +1633,7 @@ mesh_query_ray_anyhit(uint64_t id, const vec3& start, const vec3& dir, float max
 
                 float tri_t, tri_u, tri_v, tri_sign;
 
-                if (intersect_ray_tri_woop(start, woop_ray, p, q, r, tri_t, tri_u, tri_v, tri_sign, nullptr)) {
+                if (intersect_ray_tri_woop_max_t(start, woop_ray, p, q, r, max_t, tri_t, tri_u, tri_v, tri_sign)) {
                     if (tri_t < max_t && tri_t >= 0.0f) {
                         return true;
                     }

@@ -79,179 +79,50 @@ __global__ void compute_triangle_bounds_and_average_edge_length(
 }
 
 #if defined(__HIP_PLATFORM_AMD__)
-// Fused mesh refit kernel: computes per-triangle AABBs (writing mesh lowers/uppers),
-// accumulates average edge length via block reduction, and refits the entire BVH bottom-up
-// in a single kernel launch (eliminating separate bounds pass and DRAM round-trip of item bounds).
-__launch_bounds__(256)
-__global__ void mesh_refit_bvh_kernel(
-    int num_leaf_nodes,
-    int num_tris,
-    const int* __restrict__ parents,
-    int* __restrict__ child_count,
-    const int* __restrict__ primitive_indices,
-    BVHPackedNodeHalf* __restrict__ node_lowers,
-    BVHPackedNodeHalf* __restrict__ node_uppers,
-    const vec3* WP_RESTRICT points,
-    const int* WP_RESTRICT indices,
-    vec3* WP_RESTRICT item_lowers,
-    vec3* WP_RESTRICT item_uppers,
-    Mesh* WP_RESTRICT mesh
-)
+struct MeshDeviceBlock {
+    wp::Mesh mesh;
+    int refit_block_counter;
+    float refit_edge_accum;
+};
+
+__device__ __forceinline__ void
+bvh_load_node_xyz_coherent(const BVHPackedNodeHalf* ptr, float& x, float& y, float& z)
 {
-    int index = blockDim.x * blockIdx.x + threadIdx.x;
-    float edge_sum = 0.0f;
+    const uint64_t xy = __hip_atomic_load(
+        reinterpret_cast<const uint64_t*>(ptr), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT
+    );
+    const uint32_t zb = __hip_atomic_load(
+        reinterpret_cast<const uint32_t*>(ptr) + 2, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT
+    );
+    x = __uint_as_float(static_cast<uint32_t>(xy));
+    y = __uint_as_float(static_cast<uint32_t>(xy >> 32));
+    z = __uint_as_float(zb);
+}
 
-    if (index < num_leaf_nodes) {
-        const float4 init_l_f4 = *reinterpret_cast<const float4*>(&node_lowers[index]);
-        BVHPackedNodeHalf init_l = *reinterpret_cast<const BVHPackedNodeHalf*>(&init_l_f4);
-        if (init_l.b) {
-            vec3 cur_lo(FLT_MAX, FLT_MAX, FLT_MAX);
-            vec3 cur_hi(-FLT_MAX, -FLT_MAX, -FLT_MAX);
-            bool has_written = false;
-
-            int parent = parents[index];
-            if (parent == -1 || !node_lowers[parent].b) {
-                const float4 init_u_f4 = *reinterpret_cast<const float4*>(&node_uppers[index]);
-                BVHPackedNodeHalf init_u = *reinterpret_cast<const BVHPackedNodeHalf*>(&init_u_f4);
-                const int start = init_l.i;
-                const int end = init_u.i;
-
-                vec3 b_lo(FLT_MAX, FLT_MAX, FLT_MAX);
-                vec3 b_hi(-FLT_MAX, -FLT_MAX, -FLT_MAX);
-                for (int pc = start; pc < end; ++pc) {
-                    const int prim = primitive_indices[pc];
-                    const int i = indices[prim * 3 + 0];
-                    const int j = indices[prim * 3 + 1];
-                    const int k = indices[prim * 3 + 2];
-
-                    const vec3 p = points[i];
-                    const vec3 q = points[j];
-                    const vec3 r = points[k];
-
-                    const vec3 t_lo(fminf(fminf(p[0], q[0]), r[0]), fminf(fminf(p[1], q[1]), r[1]), fminf(fminf(p[2], q[2]), r[2]));
-                    const vec3 t_hi(fmaxf(fmaxf(p[0], q[0]), r[0]), fmaxf(fmaxf(p[1], q[1]), r[1]), fmaxf(fmaxf(p[2], q[2]), r[2]));
-
-                    item_lowers[prim] = t_lo;
-                    item_uppers[prim] = t_hi;
-
-                    b_lo = vec3(fminf(b_lo[0], t_lo[0]), fminf(b_lo[1], t_lo[1]), fminf(b_lo[2], t_lo[2]));
-                    b_hi = vec3(fmaxf(b_hi[0], t_hi[0]), fmaxf(b_hi[1], t_hi[1]), fmaxf(b_hi[2], t_hi[2]));
-                    edge_sum += length(p - q) + length(p - r) + length(q - r);
-                }
-                float4 out_l = init_l_f4;
-                out_l.x = b_lo[0];
-                out_l.y = b_lo[1];
-                out_l.z = b_lo[2];
-                *reinterpret_cast<float4*>(&node_lowers[index]) = out_l;
-
-                float4 out_u = init_u_f4;
-                out_u.x = b_hi[0];
-                out_u.y = b_hi[1];
-                out_u.z = b_hi[2];
-                *reinterpret_cast<float4*>(&node_uppers[index]) = out_u;
-
-                cur_lo = b_lo;
-                cur_hi = b_hi;
-                has_written = true;
-            }
-
-            // Walk up hierarchy
-            for (;;) {
-                parent = parents[index];
-                if (parent == -1)
-                    break;
-
-                // Use RELAXED atomic when climbing out of untouched packed-leaf sub-nodes,
-                // and RELEASE (avoiding L0/L1 invalidation on the 50% exiting threads) when we wrote bounds.
-                const int finished = has_written
-                    ? __hip_atomic_fetch_add(&child_count[parent], 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT)
-                    : __hip_atomic_fetch_add(&child_count[parent], 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-                if (finished == 1) {
-                    __hip_atomic_store(&child_count[parent], 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-
-                    const float4 pl_f4 = *reinterpret_cast<const float4*>(&node_lowers[parent]);
-                    const float4 pu_f4 = *reinterpret_cast<const float4*>(&node_uppers[parent]);
-                    BVHPackedNodeHalf pl = *reinterpret_cast<const BVHPackedNodeHalf*>(&pl_f4);
-                    BVHPackedNodeHalf pu = *reinterpret_cast<const BVHPackedNodeHalf*>(&pu_f4);
-
-                    if (pl.b) {
-                        int parent_parent = parents[parent];
-                        if (parent_parent == -1 || !node_lowers[parent_parent].b) {
-                            const int start = pl.i;
-                            const int end = pu.i;
-                            vec3 b_lo(FLT_MAX, FLT_MAX, FLT_MAX);
-                            vec3 b_hi(-FLT_MAX, -FLT_MAX, -FLT_MAX);
-                            for (int pc = start; pc < end; ++pc) {
-                                const int prim = primitive_indices[pc];
-                                const int i = indices[prim * 3 + 0];
-                                const int j = indices[prim * 3 + 1];
-                                const int k = indices[prim * 3 + 2];
-
-                                const vec3 p = points[i];
-                                const vec3 q = points[j];
-                                const vec3 r = points[k];
-
-                                const vec3 t_lo(fminf(fminf(p[0], q[0]), r[0]), fminf(fminf(p[1], q[1]), r[1]), fminf(fminf(p[2], q[2]), r[2]));
-                                const vec3 t_hi(fmaxf(fmaxf(p[0], q[0]), r[0]), fmaxf(fmaxf(p[1], q[1]), r[1]), fmaxf(fmaxf(p[2], q[2]), r[2]));
-
-                                item_lowers[prim] = t_lo;
-                                item_uppers[prim] = t_hi;
-
-                                b_lo = vec3(fminf(b_lo[0], t_lo[0]), fminf(b_lo[1], t_lo[1]), fminf(b_lo[2], t_lo[2]));
-                                b_hi = vec3(fmaxf(b_hi[0], t_hi[0]), fmaxf(b_hi[1], t_hi[1]), fmaxf(b_hi[2], t_hi[2]));
-                                edge_sum += length(p - q) + length(p - r) + length(q - r);
-                            }
-                            float4 out_l = pl_f4;
-                            out_l.x = b_lo[0];
-                            out_l.y = b_lo[1];
-                            out_l.z = b_lo[2];
-                            *reinterpret_cast<float4*>(&node_lowers[parent]) = out_l;
-
-                            float4 out_u = pu_f4;
-                            out_u.x = b_hi[0];
-                            out_u.y = b_hi[1];
-                            out_u.z = b_hi[2];
-                            *reinterpret_cast<float4*>(&node_uppers[parent]) = out_u;
-
-                            cur_lo = b_lo;
-                            cur_hi = b_hi;
-                            has_written = true;
-                        }
-                    } else {
-                        // Acquire visibility of the sibling thread's node_lowers/node_uppers write.
-                        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
-                        const int left_child = pl.i;
-                        const int right_child = pu.i;
-                        const int sibling = (index == left_child) ? right_child : left_child;
-
-                        const float4 sl = *reinterpret_cast<const float4*>(&node_lowers[sibling]);
-                        const float4 su = *reinterpret_cast<const float4*>(&node_uppers[sibling]);
-
-                        cur_lo = vec3(fminf(cur_lo[0], sl.x), fminf(cur_lo[1], sl.y), fminf(cur_lo[2], sl.z));
-                        cur_hi = vec3(fmaxf(cur_hi[0], su.x), fmaxf(cur_hi[1], su.y), fmaxf(cur_hi[2], su.z));
-
-                        float4 out_l = pl_f4;
-                        out_l.x = cur_lo[0];
-                        out_l.y = cur_lo[1];
-                        out_l.z = cur_lo[2];
-                        *reinterpret_cast<float4*>(&node_lowers[parent]) = out_l;
-
-                        float4 out_u = pu_f4;
-                        out_u.x = cur_hi[0];
-                        out_u.y = cur_hi[1];
-                        out_u.z = cur_hi[2];
-                        *reinterpret_cast<float4*>(&node_uppers[parent]) = out_u;
-                        has_written = true;
-                    }
-                    index = parent;
-                } else {
-                    break;
-                }
-            }
-        }
+__device__ __forceinline__ int bvh_find_sibling_lane(int parent, int lane, int level)
+{
+    if (level >= 5) {
+        return -1;
+    }
+    const unsigned long long active = __ballot(true);
+    if ((active & (active - 1ULL)) == 0ULL) {
+        return -1;
     }
 
-    // Block-level reduction for average edge length
+    // O(1) power-of-2 butterfly sibling check: level 0->xor1, 1->xor2, 2->xor4, 3->xor8, 4->xor16.
+    const int xor_stride = 1 << level;
+    const int partner_lane = lane ^ xor_stride;
+    const int partner_parent = __shfl_xor(parent, xor_stride);
+    if ((((active >> partner_lane) & 1ULL) != 0ULL) && (partner_parent == parent)) {
+        return partner_lane;
+    }
+    return -1;
+}
+
+__device__ __forceinline__ void accumulate_mesh_average_edge_length(
+    float edge_sum, int num_tris, Mesh* WP_RESTRICT mesh, int* WP_RESTRICT block_counter, float* WP_RESTRICT edge_accum
+)
+{
     __shared__ float sdata[32];
     const int lane = threadIdx.x & (warpSize - 1);
     const int wid = threadIdx.x / warpSize;
@@ -271,13 +142,313 @@ __global__ void mesh_refit_bvh_kernel(
             val += __shfl_down(val, offset);
         }
         if (lane == 0 && num_tris > 0) {
-            const float contrib = val / (3.0f * (float)num_tris);
             if (gridDim.x == 1) {
-                mesh->average_edge_length = contrib;
+                mesh->average_edge_length = val / (3.0f * (float)num_tris);
             } else {
-                atomicAdd(&mesh->average_edge_length, contrib);
+                atomicAdd(edge_accum, val);
+                const int done = __hip_atomic_fetch_add(block_counter, 1, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+                if (done == static_cast<int>(gridDim.x) - 1) {
+                    const unsigned int total_bits = atomicExch(reinterpret_cast<unsigned int*>(edge_accum), 0u);
+                    __hip_atomic_store(block_counter, 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    mesh->average_edge_length = __uint_as_float(total_bits) / (3.0f * (float)num_tris);
+                }
             }
         }
+    }
+}
+
+// Fused mesh refit kernel: computes per-triangle AABBs (writing mesh lowers/uppers),
+// accumulates average edge length via block reduction, and refits the entire BVH bottom-up
+// in a single kernel launch (eliminating separate bounds pass and DRAM round-trip of item bounds).
+// Uses intra-wave register sibling merging and L2-coherent cross-wave loads/stores (no global_inv).
+template <bool HAS_MUTED_LEAVES>
+__launch_bounds__(256)
+__global__ void mesh_refit_bvh_kernel(
+    int num_leaf_nodes,
+    int num_tris,
+    const int* __restrict__ parents,
+    int* __restrict__ child_count,
+    const int* __restrict__ primitive_indices,
+    BVHPackedNodeHalf* __restrict__ node_lowers,
+    BVHPackedNodeHalf* __restrict__ node_uppers,
+    const vec3* WP_RESTRICT points,
+    const int* WP_RESTRICT indices,
+    vec3* WP_RESTRICT item_lowers,
+    vec3* WP_RESTRICT item_uppers,
+    Mesh* WP_RESTRICT mesh,
+    int* WP_RESTRICT block_counter,
+    float* WP_RESTRICT edge_accum
+)
+{
+    int index = blockDim.x * blockIdx.x + threadIdx.x;
+    float edge_sum = 0.0f;
+    vec3 cur_lo(FLT_MAX, FLT_MAX, FLT_MAX);
+    vec3 cur_hi(-FLT_MAX, -FLT_MAX, -FLT_MAX);
+    bool has_written = false;
+    bool is_active_leaf = false;
+
+    if (index < num_leaf_nodes) {
+        const float4 init_l_f4 = *reinterpret_cast<const float4*>(&node_lowers[index]);
+        BVHPackedNodeHalf init_l = *reinterpret_cast<const BVHPackedNodeHalf*>(&init_l_f4);
+        if (init_l.b) {
+            is_active_leaf = true;
+            const int init_parent = parents[index];
+            if (!HAS_MUTED_LEAVES || init_parent == -1 || !node_lowers[init_parent].b) {
+                const float4 init_u_f4 = *reinterpret_cast<const float4*>(&node_uppers[index]);
+                BVHPackedNodeHalf init_u = *reinterpret_cast<const BVHPackedNodeHalf*>(&init_u_f4);
+                const int start = init_l.i;
+                const int end = init_u.i;
+
+                vec3 b_lo(FLT_MAX, FLT_MAX, FLT_MAX);
+                vec3 b_hi(-FLT_MAX, -FLT_MAX, -FLT_MAX);
+                for (int pc = start; pc < end; ++pc) {
+                    const int prim = primitive_indices[pc];
+                    const int i = indices[prim * 3 + 0];
+                    const int j = indices[prim * 3 + 1];
+                    const int k = indices[prim * 3 + 2];
+
+                    const vec3 p = points[i];
+                    const vec3 q = points[j];
+                    const vec3 r = points[k];
+
+                    const vec3 t_lo(
+                        fminf(fminf(p[0], q[0]), r[0]),
+                        fminf(fminf(p[1], q[1]), r[1]),
+                        fminf(fminf(p[2], q[2]), r[2])
+                    );
+                    const vec3 t_hi(
+                        fmaxf(fmaxf(p[0], q[0]), r[0]),
+                        fmaxf(fmaxf(p[1], q[1]), r[1]),
+                        fmaxf(fmaxf(p[2], q[2]), r[2])
+                    );
+
+                    item_lowers[prim] = t_lo;
+                    item_uppers[prim] = t_hi;
+
+                    b_lo = vec3(fminf(b_lo[0], t_lo[0]), fminf(b_lo[1], t_lo[1]), fminf(b_lo[2], t_lo[2]));
+                    b_hi = vec3(fmaxf(b_hi[0], t_hi[0]), fmaxf(b_hi[1], t_hi[1]), fmaxf(b_hi[2], t_hi[2]));
+                    edge_sum += length(p - q) + length(p - r) + length(q - r);
+                }
+
+                float4 out_l = init_l_f4;
+                out_l.x = b_lo[0];
+                out_l.y = b_lo[1];
+                out_l.z = b_lo[2];
+                *reinterpret_cast<float4*>(&node_lowers[index]) = out_l;
+
+                float4 out_u = init_u_f4;
+                out_u.x = b_hi[0];
+                out_u.y = b_hi[1];
+                out_u.z = b_hi[2];
+                *reinterpret_cast<float4*>(&node_uppers[index]) = out_u;
+
+                cur_lo = b_lo;
+                cur_hi = b_hi;
+                has_written = true;
+            }
+        }
+    }
+
+    // For compact trees without muted leaves, all edge lengths are already computed here:
+    // perform the block reduction BEFORE the bottom-up walk so finished threads never wait
+    // at a post-walk __syncthreads() for the single thread climbing to the root.
+    if constexpr (!HAS_MUTED_LEAVES) {
+        accumulate_mesh_average_edge_length(edge_sum, num_tris, mesh, block_counter, edge_accum);
+    }
+
+    if (is_active_leaf) {
+        const int lane = threadIdx.x & (warpSize - 1);
+        int parent = parents[index];
+        int level = 0;
+
+        // Walk up hierarchy
+        while (parent != -1) {
+            const int partner_lane = bvh_find_sibling_lane(parent, lane, level);
+            ++level;
+            float sib_lo_x = 0.0f, sib_lo_y = 0.0f, sib_lo_z = 0.0f;
+            float sib_hi_x = 0.0f, sib_hi_y = 0.0f, sib_hi_z = 0.0f;
+            if (__any(partner_lane >= 0)) {
+                const int shfl_src = (partner_lane >= 0) ? partner_lane : lane;
+                sib_lo_x = __shfl(cur_lo[0], shfl_src);
+                sib_lo_y = __shfl(cur_lo[1], shfl_src);
+                sib_lo_z = __shfl(cur_lo[2], shfl_src);
+                sib_hi_x = __shfl(cur_hi[0], shfl_src);
+                sib_hi_y = __shfl(cur_hi[1], shfl_src);
+                sib_hi_z = __shfl(cur_hi[2], shfl_src);
+            }
+
+            if (partner_lane >= 0) {
+                // Both siblings are active in the same wave: merge in registers (0 atomics, 0 global loads).
+                if (lane > partner_lane) {
+                    break;
+                }
+                if constexpr (HAS_MUTED_LEAVES) {
+                    const BVHPackedNodeHalf pl = node_lowers[parent];
+                    if (pl.b) {
+                        const int parent_parent = parents[parent];
+                        if (parent_parent == -1 || !node_lowers[parent_parent].b) {
+                            const BVHPackedNodeHalf pu = node_uppers[parent];
+                            const int start = pl.i;
+                            const int end = pu.i;
+                            vec3 b_lo(FLT_MAX, FLT_MAX, FLT_MAX);
+                            vec3 b_hi(-FLT_MAX, -FLT_MAX, -FLT_MAX);
+                            for (int pc = start; pc < end; ++pc) {
+                                const int prim = primitive_indices[pc];
+                                const int i = indices[prim * 3 + 0];
+                                const int j = indices[prim * 3 + 1];
+                                const int k = indices[prim * 3 + 2];
+                                const vec3 p = points[i];
+                                const vec3 q = points[j];
+                                const vec3 r = points[k];
+                                const vec3 t_lo(
+                                    fminf(fminf(p[0], q[0]), r[0]),
+                                    fminf(fminf(p[1], q[1]), r[1]),
+                                    fminf(fminf(p[2], q[2]), r[2])
+                                );
+                                const vec3 t_hi(
+                                    fmaxf(fmaxf(p[0], q[0]), r[0]),
+                                    fmaxf(fmaxf(p[1], q[1]), r[1]),
+                                    fmaxf(fmaxf(p[2], q[2]), r[2])
+                                );
+                                item_lowers[prim] = t_lo;
+                                item_uppers[prim] = t_hi;
+                                b_lo = vec3(fminf(b_lo[0], t_lo[0]), fminf(b_lo[1], t_lo[1]), fminf(b_lo[2], t_lo[2]));
+                                b_hi = vec3(fmaxf(b_hi[0], t_hi[0]), fmaxf(b_hi[1], t_hi[1]), fmaxf(b_hi[2], t_hi[2]));
+                                edge_sum += length(p - q) + length(p - r) + length(q - r);
+                            }
+                            float4 out_l = *reinterpret_cast<const float4*>(&pl);
+                            out_l.x = b_lo[0];
+                            out_l.y = b_lo[1];
+                            out_l.z = b_lo[2];
+                            *reinterpret_cast<float4*>(&node_lowers[parent]) = out_l;
+                            float4 out_u = *reinterpret_cast<const float4*>(&pu);
+                            out_u.x = b_hi[0];
+                            out_u.y = b_hi[1];
+                            out_u.z = b_hi[2];
+                            *reinterpret_cast<float4*>(&node_uppers[parent]) = out_u;
+                            cur_lo = b_lo;
+                            cur_hi = b_hi;
+                            has_written = true;
+                        }
+                        index = parent;
+                        parent = parents[index];
+                        continue;
+                    }
+                }
+                cur_lo = vec3(fminf(cur_lo[0], sib_lo_x), fminf(cur_lo[1], sib_lo_y), fminf(cur_lo[2], sib_lo_z));
+                cur_hi = vec3(fmaxf(cur_hi[0], sib_hi_x), fmaxf(cur_hi[1], sib_hi_y), fmaxf(cur_hi[2], sib_hi_z));
+                float4 out_l = *reinterpret_cast<const float4*>(&node_lowers[parent]);
+                out_l.x = cur_lo[0];
+                out_l.y = cur_lo[1];
+                out_l.z = cur_lo[2];
+                *reinterpret_cast<float4*>(&node_lowers[parent]) = out_l;
+                float4 out_u = *reinterpret_cast<const float4*>(&node_uppers[parent]);
+                out_u.x = cur_hi[0];
+                out_u.y = cur_hi[1];
+                out_u.z = cur_hi[2];
+                *reinterpret_cast<float4*>(&node_uppers[parent]) = out_u;
+                has_written = true;
+                index = parent;
+                parent = parents[index];
+                continue;
+            }
+
+            // Cross-wave merge: release our L2-coherent write and claim parent slot.
+            const int finished = has_written
+                ? __hip_atomic_fetch_add(&child_count[parent], 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT)
+                : __hip_atomic_fetch_add(&child_count[parent], 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            if (finished == 1) {
+                __hip_atomic_store(&child_count[parent], 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+
+                const BVHPackedNodeHalf pl = node_lowers[parent];
+                const BVHPackedNodeHalf pu = node_uppers[parent];
+
+                if constexpr (HAS_MUTED_LEAVES) {
+                    if (pl.b) {
+                        const int parent_parent = parents[parent];
+                        if (parent_parent == -1 || !node_lowers[parent_parent].b) {
+                            const int start = pl.i;
+                            const int end = pu.i;
+                            vec3 b_lo(FLT_MAX, FLT_MAX, FLT_MAX);
+                            vec3 b_hi(-FLT_MAX, -FLT_MAX, -FLT_MAX);
+                            for (int pc = start; pc < end; ++pc) {
+                                const int prim = primitive_indices[pc];
+                                const int i = indices[prim * 3 + 0];
+                                const int j = indices[prim * 3 + 1];
+                                const int k = indices[prim * 3 + 2];
+                                const vec3 p = points[i];
+                                const vec3 q = points[j];
+                                const vec3 r = points[k];
+                                const vec3 t_lo(
+                                    fminf(fminf(p[0], q[0]), r[0]),
+                                    fminf(fminf(p[1], q[1]), r[1]),
+                                    fminf(fminf(p[2], q[2]), r[2])
+                                );
+                                const vec3 t_hi(
+                                    fmaxf(fmaxf(p[0], q[0]), r[0]),
+                                    fmaxf(fmaxf(p[1], q[1]), r[1]),
+                                    fmaxf(fmaxf(p[2], q[2]), r[2])
+                                );
+                                item_lowers[prim] = t_lo;
+                                item_uppers[prim] = t_hi;
+                                b_lo = vec3(fminf(b_lo[0], t_lo[0]), fminf(b_lo[1], t_lo[1]), fminf(b_lo[2], t_lo[2]));
+                                b_hi = vec3(fmaxf(b_hi[0], t_hi[0]), fmaxf(b_hi[1], t_hi[1]), fmaxf(b_hi[2], t_hi[2]));
+                                edge_sum += length(p - q) + length(p - r) + length(q - r);
+                            }
+                            float4 out_l = *reinterpret_cast<const float4*>(&pl);
+                            out_l.x = b_lo[0];
+                            out_l.y = b_lo[1];
+                            out_l.z = b_lo[2];
+                            *reinterpret_cast<float4*>(&node_lowers[parent]) = out_l;
+                            float4 out_u = *reinterpret_cast<const float4*>(&pu);
+                            out_u.x = b_hi[0];
+                            out_u.y = b_hi[1];
+                            out_u.z = b_hi[2];
+                            *reinterpret_cast<float4*>(&node_uppers[parent]) = out_u;
+                            cur_lo = b_lo;
+                            cur_hi = b_hi;
+                            has_written = true;
+                        }
+                        index = parent;
+                        parent = parents[index];
+                        continue;
+                    }
+                }
+
+                // Targeted L2-coherent load of sibling bounds only (no global_inv L0/L1 flush).
+                const int left_child = pl.i;
+                const int right_child = pu.i;
+                const int sibling = (index == left_child) ? right_child : left_child;
+
+                float sl_x, sl_y, sl_z, su_x, su_y, su_z;
+                bvh_load_node_xyz_coherent(&node_lowers[sibling], sl_x, sl_y, sl_z);
+                bvh_load_node_xyz_coherent(&node_uppers[sibling], su_x, su_y, su_z);
+
+                cur_lo = vec3(fminf(cur_lo[0], sl_x), fminf(cur_lo[1], sl_y), fminf(cur_lo[2], sl_z));
+                cur_hi = vec3(fmaxf(cur_hi[0], su_x), fmaxf(cur_hi[1], su_y), fmaxf(cur_hi[2], su_z));
+
+                float4 out_l = *reinterpret_cast<const float4*>(&pl);
+                out_l.x = cur_lo[0];
+                out_l.y = cur_lo[1];
+                out_l.z = cur_lo[2];
+                *reinterpret_cast<float4*>(&node_lowers[parent]) = out_l;
+
+                float4 out_u = *reinterpret_cast<const float4*>(&pu);
+                out_u.x = cur_hi[0];
+                out_u.y = cur_hi[1];
+                out_u.z = cur_hi[2];
+                *reinterpret_cast<float4*>(&node_uppers[parent]) = out_u;
+                has_written = true;
+                index = parent;
+                parent = parents[index];
+            } else {
+                break;
+            }
+        }
+    }
+
+    if constexpr (HAS_MUTED_LEAVES) {
+        accumulate_mesh_average_edge_length(edge_sum, num_tris, mesh, block_counter, edge_accum);
     }
 }
 #endif
@@ -595,8 +766,20 @@ uint64_t wp_mesh_create_device(
         );
     }
 
+#if defined(__HIP_PLATFORM_AMD__)
+    wp::MeshDeviceBlock host_block {};
+    host_block.mesh = mesh;
+    host_block.refit_block_counter = 0;
+    host_block.refit_edge_accum = 0.0f;
+    wp::MeshDeviceBlock* block_device = (wp::MeshDeviceBlock*)wp_alloc_device(
+        WP_CURRENT_CONTEXT, sizeof(wp::MeshDeviceBlock), "(native:mesh)"
+    );
+    wp_memcpy_h2d(WP_CURRENT_CONTEXT, block_device, &host_block, sizeof(wp::MeshDeviceBlock));
+    wp::Mesh* mesh_device = &block_device->mesh;
+#else
     wp::Mesh* mesh_device = (wp::Mesh*)wp_alloc_device(WP_CURRENT_CONTEXT, sizeof(wp::Mesh), "(native:mesh)");
     wp_memcpy_h2d(WP_CURRENT_CONTEXT, mesh_device, &mesh, sizeof(wp::Mesh));
+#endif
 
     // save descriptor
     uint64_t mesh_id = (uint64_t)mesh_device;
@@ -682,15 +865,24 @@ int wp_mesh_refit_device(uint64_t id)
         if (!m.solid_angle_props && m.num_tris > 0 && m.bvh.node_lowers && m.bvh.node_uppers && m.bvh.node_parents
             && m.bvh.node_counts && m.bvh.primitive_indices && m.bvh.num_leaf_nodes > 0
             && !wp::bvh_use_depth_refit(m.bvh)) {
-            wp::Mesh* mesh_device = (wp::Mesh*)id;
-            if (m.bvh.num_leaf_nodes > 256) {
-                wp_memset_device(WP_CURRENT_CONTEXT, &mesh_device->average_edge_length, 0, sizeof(float));
+            wp::MeshDeviceBlock* block_device = (wp::MeshDeviceBlock*)id;
+            wp::Mesh* mesh_device = &block_device->mesh;
+            const bool has_muted_leaves = (m.bvh.constructor_type == BVH_CONSTRUCTOR_LBVH);
+            if (has_muted_leaves) {
+                wp_launch_device(
+                    WP_CURRENT_CONTEXT, wp::mesh_refit_bvh_kernel<true>, m.bvh.num_leaf_nodes,
+                    (m.bvh.num_leaf_nodes, m.num_tris, m.bvh.node_parents, m.bvh.node_counts, m.bvh.primitive_indices,
+                     m.bvh.node_lowers, m.bvh.node_uppers, m.points, m.indices, m.lowers, m.uppers, mesh_device,
+                     &block_device->refit_block_counter, &block_device->refit_edge_accum)
+                );
+            } else {
+                wp_launch_device(
+                    WP_CURRENT_CONTEXT, wp::mesh_refit_bvh_kernel<false>, m.bvh.num_leaf_nodes,
+                    (m.bvh.num_leaf_nodes, m.num_tris, m.bvh.node_parents, m.bvh.node_counts, m.bvh.primitive_indices,
+                     m.bvh.node_lowers, m.bvh.node_uppers, m.points, m.indices, m.lowers, m.uppers, mesh_device,
+                     &block_device->refit_block_counter, &block_device->refit_edge_accum)
+                );
             }
-            wp_launch_device(
-                WP_CURRENT_CONTEXT, wp::mesh_refit_bvh_kernel, m.bvh.num_leaf_nodes,
-                (m.bvh.num_leaf_nodes, m.num_tris, m.bvh.node_parents, m.bvh.node_counts, m.bvh.primitive_indices,
-                 m.bvh.node_lowers, m.bvh.node_uppers, m.points, m.indices, m.lowers, m.uppers, mesh_device)
-            );
             return 1;
         }
 #endif

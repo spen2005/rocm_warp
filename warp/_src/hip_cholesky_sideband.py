@@ -911,13 +911,12 @@ def match_solve_done(adj, options) -> dict | None:
         return None
     iters_idx = iters_entry[0]
 
-    # 10.0: if not done and niter[w] == opt_iters: overflow[w] = overflow[w] | overflow_bit
-    # (Rejects automatically if wp.printf is active after static folding since len(body) != 1.)
+    # 10.0: if not done and niter[w] == opt_iters: [wp.printf(...);] overflow[w] = overflow[w] | overflow_bit
     inner_if, set_done, dec_nsolving = s10.body
     if (
         not isinstance(inner_if, ast.If)
         or inner_if.orelse
-        or len(inner_if.body) != 1
+        or len(inner_if.body) not in (1, 2)
         or not isinstance(inner_if.test, ast.BoolOp)
         or not isinstance(inner_if.test.op, ast.And)
         or len(inner_if.test.values) != 2
@@ -935,7 +934,19 @@ def match_solve_done(adj, options) -> dict | None:
     ):
         return None
 
-    ov_stmt = inner_if.body[0]
+    if len(inner_if.body) == 2:
+        pf_stmt, ov_stmt = inner_if.body
+        if not (
+            isinstance(pf_stmt, ast.Expr)
+            and isinstance(pf_stmt.value, ast.Call)
+            and isinstance(pf_stmt.value.func, ast.Attribute)
+            and pf_stmt.value.func.attr == "printf"
+            and isinstance(pf_stmt.value.func.value, ast.Name)
+            and adj.resolve_path([pf_stmt.value.func.value.id]) is wp
+        ):
+            return None
+    else:
+        ov_stmt = inner_if.body[0]
     if (
         isinstance(ov_stmt, ast.Assign)
         and len(ov_stmt.targets) == 1

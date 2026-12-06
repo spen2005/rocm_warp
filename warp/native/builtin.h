@@ -652,13 +652,27 @@ template <typename T> CUDA_CALLABLE inline void adj_float64(T x, T& adj_x, float
 
 #define kEps 0.0f
 
+#if defined(__HIP_DEVICE_COMPILE__)
+#define WP_FAST_INT_MOD(T) \
+inline CUDA_CALLABLE T mod(T a, T b) { \
+    if (!__builtin_constant_p(b)) { \
+        if (__builtin_expect(b == T(1), 1)) return T(0); \
+        if (!(a < T(0)) && a < b) return a; \
+    } \
+    return a % b; \
+}
+#else
+#define WP_FAST_INT_MOD(T) \
+inline CUDA_CALLABLE T mod(T a, T b) { return a % b; }
+#endif
+
 // basic ops for integer types
 #define DECLARE_INT_OPS(T) \
 inline CUDA_CALLABLE T mul(T a, T b) { return a*b; } \
 inline CUDA_CALLABLE T div(T a, T b) { return a/b; } \
 inline CUDA_CALLABLE T add(T a, T b) { return a+b; } \
 inline CUDA_CALLABLE T sub(T a, T b) { return a-b; } \
-inline CUDA_CALLABLE T mod(T a, T b) { return a%b; } \
+WP_FAST_INT_MOD(T) \
 inline CUDA_CALLABLE T min(T a, T b) { return a<b?a:b; } \
 inline CUDA_CALLABLE T max(T a, T b) { return a>b?a:b; } \
 inline CUDA_CALLABLE T clamp(T x, T a, T b) { return min(max(a, x), b); } \
@@ -752,6 +766,17 @@ inline CUDA_CALLABLE int32 bit_count(int64 x) { return bit_count(static_cast<uin
    results with opposite signs to round toward negative infinity. */
 template <typename T> inline CUDA_CALLABLE T floordiv_signed(T a, T b)
 {
+#if defined(__HIP_DEVICE_COMPILE__)
+    if (!__builtin_constant_p(b)) {
+        if (__builtin_expect(b == T(1), 0))
+            return a;
+        if (!(a < T(0)) && b > T(0)) {
+            if (a < b)
+                return T(0);
+            return a / b;
+        }
+    }
+#endif
     T q = a / b;
 
 #if !defined(__CUDA_ARCH__) && (defined(__clang__) || defined(__GNUC__))

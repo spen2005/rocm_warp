@@ -510,6 +510,83 @@ CUDA_CALLABLE inline bool intersect_ray_tri_woop(
     return true;
 }
 
+// Variant of intersect_ray_tri_woop with early max_t rejection before 1/det division.
+CUDA_CALLABLE inline bool intersect_ray_tri_woop_max_t(
+    const vec3& p,
+    const WoopRay& ray,
+    const vec3& a,
+    const vec3& b,
+    const vec3& c,
+    float max_t,
+    float& t,
+    float& u,
+    float& v,
+    float& sign
+)
+{
+    const vec3 A = a - p;
+    const vec3 B = b - p;
+    const vec3 C = c - p;
+
+    const float Az_raw = vec3_select(A, ray.kz);
+    const float Bz_raw = vec3_select(B, ray.kz);
+    const float Cz_raw = vec3_select(C, ray.kz);
+
+    const float Ax = vec3_select(A, ray.kx) - ray.Sx * Az_raw;
+    const float Ay = vec3_select(A, ray.ky) - ray.Sy * Az_raw;
+    const float Bx = vec3_select(B, ray.kx) - ray.Sx * Bz_raw;
+    const float By = vec3_select(B, ray.ky) - ray.Sy * Bz_raw;
+    const float Cx = vec3_select(C, ray.kx) - ray.Sx * Cz_raw;
+    const float Cy = vec3_select(C, ray.ky) - ray.Sy * Cz_raw;
+
+    float U = diff_product(Cx, By, Cy, Bx);
+    float V = diff_product(Ax, Cy, Ay, Cx);
+    float W = diff_product(Bx, Ay, By, Ax);
+
+#if defined(__GNUC__) || defined(__clang__)
+    if (__builtin_expect(U == 0.0f || V == 0.0f || W == 0.0f, 0)) {
+#else
+    if (U == 0.0f || V == 0.0f || W == 0.0f) {
+#endif
+        double CxBy = (double)Cx * (double)By;
+        double CyBx = (double)Cy * (double)Bx;
+        U = (float)(CxBy - CyBx);
+        double AxCy = (double)Ax * (double)Cy;
+        double AyCx = (double)Ay * (double)Cx;
+        V = (float)(AxCy - AyCx);
+        double BxAy = (double)Bx * (double)Ay;
+        double ByAx = (double)By * (double)Ax;
+        W = (float)(BxAy - ByAx);
+    }
+
+    if ((U < 0.0f || V < 0.0f || W < 0.0f) && (U > 0.0f || V > 0.0f || W > 0.0f)) {
+        return false;
+    }
+
+    const float det = U + V + W;
+    if (det == 0.0f) {
+        return false;
+    }
+
+    const float Az = ray.Sz * Az_raw;
+    const float Bz = ray.Sz * Bz_raw;
+    const float Cz = ray.Sz * Cz_raw;
+    const float T = U * Az + V * Bz + W * Cz;
+
+    const int det_sign = sign_mask(det);
+    const float T_signed = xorf(T, det_sign);
+    if (T_signed < 0.0f || T_signed > max_t * xorf(det, det_sign)) {
+        return false;
+    }
+
+    const float rcpDet = 1.0f / det;
+    u = U * rcpDet;
+    v = V * rcpDet;
+    t = T * rcpDet;
+    sign = det;
+    return true;
+}
+
 CUDA_CALLABLE inline bool intersect_ray_tri_woop(
     const vec3& p,
     const vec3& dir,

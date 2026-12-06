@@ -141,10 +141,13 @@ def extract_linesearch_persistent_meta(adj, options) -> dict[str, Any] | None:
     if len(body) < 12:
         return None
 
-    # Reject if wp.printf appears anywhere in the folded AST (e.g. warn_overflow != 0).
-    for n in ast.walk(ast.Module(body=body, type_ignores=[])):
-        if isinstance(n, ast.Call) and _is_wp_call(adj, n, "printf"):
-            return None
+    # Reject if wp.printf appears outside the overflow warning branch in the final tid==0 epilogue.
+    printf_nodes = [
+        n for n in ast.walk(ast.Module(body=body, type_ignores=[]))
+        if isinstance(n, ast.Call) and _is_wp_call(adj, n, "printf")
+    ]
+    if len(printf_nodes) > 1:
+        return None
 
     arg_map = {arg.label: (i, arg.type) for i, arg in enumerate(adj.args)}
 
@@ -281,10 +284,12 @@ def extract_linesearch_persistent_meta(adj, options) -> dict[str, Any] | None:
                         if jc is not None and sc is not None and jv_o is not None:
                             j_idx, search_idx, jv_out_idx = jc, sc, jv_o
                             is_sparse_jv = False
-    if is_sparse_jv is None or search_unchanged_idx is None or j_idx is None or search_idx is None or jv_out_idx is None:
-        return None
-    if is_sparse_jv and any(x is None for x in (rownnz_idx, rowadr_idx, colind_idx)):
-        return None
+    fuse_jv = is_sparse_jv is not None
+    if fuse_jv:
+        if search_unchanged_idx is None or j_idx is None or search_idx is None or jv_out_idx is None:
+            return None
+        if is_sparse_jv and any(x is None for x in (rownnz_idx, rowadr_idx, colind_idx)):
+            return None
 
     # 4. tolerance, ls_tolerance, snorm = wp.sqrt(sdot[w]), gtol = tol * ls_tol * snorm / scale[w]
     tol_idx = ls_tol_idx = sdot_idx = scale_idx = None
@@ -368,7 +373,9 @@ def extract_linesearch_persistent_meta(adj, options) -> dict[str, Any] | None:
                             nv_idx = arg_map[a1.id][0]
                     elif isinstance(s0, ast.Assign) and isinstance(s1, ast.AugAssign) and isinstance(s1.op, ast.Add):
                         # local_gauss
-                        if _match_2d_sub(s0.value, w_name, dof_var, arg_map, float32) == search_idx:
+                        s_cand = _match_2d_sub(s0.value, w_name, dof_var, arg_map, float32)
+                        if s_cand is not None and (search_idx is None or s_cand == search_idx):
+                            search_idx = s_cand
                             nv_idx = arg_map[a1.id][0]
                             if isinstance(s1.value, ast.Call) and len(s1.value.args) == 2:
                                 e0, e1 = s1.value.args
@@ -472,27 +479,45 @@ def extract_linesearch_persistent_meta(adj, options) -> dict[str, Any] | None:
         if (
             isinstance(s_ov, ast.If)
             and not s_ov.orelse
-            and len(s_ov.body) == 1
-            and isinstance(s_ov.body[0], ast.Expr)
-            and isinstance(s_ov.body[0].value, ast.Call)
-            and _is_wp_call(adj, s_ov.body[0].value, "atomic_or")
-            and len(s_ov.body[0].value.args) == 3
+            and len(s_ov.body) in (1, 2)
         ):
-            oa = s_ov.body[0].value.args
-            if isinstance(oa[0], ast.Name) and oa[0].id in arg_map and isinstance(oa[1], ast.Name) and oa[1].id == w_name:
-                ai, at = arg_map[oa[0].id]
-                bit = _resolve_int_const(adj, oa[2])
-                if matches_array_class(at, array) and at.ndim == 1 and at.dtype == int32 and bit is not None:
-                    overflow_idx = ai
-                    overflow_ls_bit = bit
+            ov_atomic_stmt = None
+            if len(s_ov.body) == 1:
+                if printf_nodes:
+                    return None
+                ov_atomic_stmt = s_ov.body[0]
+            else:
+                pf_s, ov_atomic_stmt = s_ov.body
+                if not (
+                    isinstance(pf_s, ast.Expr)
+                    and isinstance(pf_s.value, ast.Call)
+                    and _is_wp_call(adj, pf_s.value, "printf")
+                    and pf_s.value in printf_nodes
+                ):
+                    return None
+            if (
+                isinstance(ov_atomic_stmt, ast.Expr)
+                and isinstance(ov_atomic_stmt.value, ast.Call)
+                and _is_wp_call(adj, ov_atomic_stmt.value, "atomic_or")
+                and len(ov_atomic_stmt.value.args) == 3
+            ):
+                oa = ov_atomic_stmt.value.args
+                if isinstance(oa[0], ast.Name) and oa[0].id in arg_map and isinstance(oa[1], ast.Name) and oa[1].id == w_name:
+                    ai, at = arg_map[oa[0].id]
+                    bit = _resolve_int_const(adj, oa[2])
+                    if matches_array_class(at, array) and at.ndim == 1 and at.dtype == int32 and bit is not None:
+                        overflow_idx = ai
+                        overflow_ls_bit = bit
 
-    req = (
+    req: tuple[Any, ...] = (
         nv_idx, tol_idx, ls_tol_idx, ne_idx, nf_idx, nefc_idx, qfrc_smooth_idx,
-        j_idx, d_idx, floss_idx, njmax_idx,
-        scale_idx, search_unchanged_idx, jaref_in_idx, search_idx, sdot_idx, mv_idx, jv_in_idx, done_idx,
-        qacc_idx, ma_idx, overflow_idx, jaref_out_idx, jv_out_idx, imp_idx, alpha_idx, ls_exh_idx,
+        d_idx, floss_idx, njmax_idx,
+        scale_idx, jaref_in_idx, search_idx, sdot_idx, mv_idx, jv_in_idx, done_idx,
+        qacc_idx, ma_idx, overflow_idx, jaref_out_idx, imp_idx, alpha_idx, ls_exh_idx,
         ls_iterations, overflow_ls_bit,
     )
+    if fuse_jv:
+        req = req + (j_idx, search_unchanged_idx, jv_out_idx)
     if any(x is None for x in req):
         return None
 
@@ -529,8 +554,8 @@ def extract_linesearch_persistent_meta(adj, options) -> dict[str, Any] | None:
         "ls_exh_idx": ls_exh_idx,
         "ls_iterations": int(ls_iterations),
         "overflow_ls_bit": int(overflow_ls_bit),
-        "fuse_jv": True,
-        "is_sparse": bool(is_sparse_jv),
+        "fuse_jv": bool(fuse_jv),
+        "is_sparse": bool(is_sparse_jv) if fuse_jv else False,
         "incremental": True,
         "is_elliptic": False,
     }
@@ -1405,7 +1430,22 @@ def _emit_persistent_solver_cu(
     always_rc_s = "true" if always_rc else "false"
     fuse_init_s = "true" if fuse_init else "false"
     sub_shift = 4 if subwave_size == 16 else 5
-    rc_chunks = rc_cap >> sub_shift
+    worlds_per_wg = 128 // subwave_size
+    tri_nv = (nv_const * (nv_const + 1)) >> 1
+    lds_h_cols = tri_nv if fuse_init else 1
+    lds_buf_cols = nv_const if nv_const > 0 else 1
+    # Keep total static LDS <= 16,384 B (4 WG/CU on gfx1201's 64 KB LDS/CU) when
+    # shrinking rc_cap to a multiple of subwave_size still leaves >= max(96, lds_buf_cols) rows.
+    lds_bytes = worlds_per_wg * (lds_buf_cols + 3 * rc_cap + lds_h_cols) * 4
+    if lds_bytes > 16384:
+        max_rc_floats = (16384 // (4 * worlds_per_wg)) - lds_buf_cols - lds_h_cols
+        budget_rc = (max_rc_floats // 3) & ~(subwave_size - 1)
+        if budget_rc >= max(96, lds_buf_cols) and budget_rc < rc_cap:
+            rc_cap = budget_rc
+            always_rc = False
+            always_rc_s = "false"
+    rc_chunks = (rc_cap + subwave_size - 1) >> sub_shift
+    min_blocks = 20 if nv_const <= 24 else (16 if nv_const <= 48 else 4)
     fi_suf = "_fi1" if fuse_init else ""
     sw_suf = f"_sw{subwave_size}" if subwave_size != 32 else ""
     kernel_name = (
@@ -1514,11 +1554,12 @@ constexpr bool kFuseInit = {fuse_init_s};
 constexpr int kTriTile = (kTileSize * (kTileSize + 1)) >> 1;
 constexpr int kTriNv = (kNv * (kNv + 1)) >> 1;
 constexpr int kRcCap = {rc_cap};
+constexpr int kRcSlots = {(rc_cap + 31) // 32};
 constexpr int kRcChunks = {rc_chunks};
 constexpr int kSubWave = {subwave_size};
 constexpr int kSubShift = {sub_shift};
 constexpr int kWorldsPerWg = 128 / kSubWave;
-constexpr int kLdsBufCols = (kSubWave == 16) ? 16 : 64;
+constexpr int kLdsBufCols = (kNv > 0) ? kNv : 1;
 constexpr bool kAlwaysRc = {always_rc_s};
 constexpr int kStSat = {st_sat};
 constexpr int kStQuad = {st_quad};
@@ -1533,20 +1574,26 @@ __device__ __forceinline__ float ps_safe_div(float x, float y) {{
 }}
 
 __device__ __forceinline__ float ps_wave_sum_f32(float v) {{
-    if constexpr (kSubWave == 32) v += __shfl_xor(v, 16, 32);
-    v += __shfl_xor(v, 8, kSubWave);
-    v += __shfl_xor(v, 4, kSubWave);
-    v += __shfl_xor(v, 2, kSubWave);
-    v += __shfl_xor(v, 1, kSubWave);
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xb1, 0xf, 0xf, true));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x4e, 0xf, 0xf, true));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x164, 0xf, 0xf, true));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x168, 0xf, 0xf, true));
+    if constexpr (kSubWave == 32) {{
+        const float lo = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v), 0));
+        const float hi = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v), 16));
+        return lo + hi;
+    }}
     return v;
 }}
 
 __device__ __forceinline__ int ps_wave_sum_i32(int v) {{
-    if constexpr (kSubWave == 32) v += __shfl_xor(v, 16, 32);
-    v += __shfl_xor(v, 8, kSubWave);
-    v += __shfl_xor(v, 4, kSubWave);
-    v += __shfl_xor(v, 2, kSubWave);
-    v += __shfl_xor(v, 1, kSubWave);
+    v += __builtin_amdgcn_mov_dpp(v, 0xb1, 0xf, 0xf, true);
+    v += __builtin_amdgcn_mov_dpp(v, 0x4e, 0xf, 0xf, true);
+    v += __builtin_amdgcn_mov_dpp(v, 0x164, 0xf, 0xf, true);
+    v += __builtin_amdgcn_mov_dpp(v, 0x168, 0xf, 0xf, true);
+    if constexpr (kSubWave == 32) {{
+        return __builtin_amdgcn_readlane(v, 0) + __builtin_amdgcn_readlane(v, 16);
+    }}
     return v;
 }}
 
@@ -1586,6 +1633,10 @@ __device__ __forceinline__ void ps_subwave16_cholesky_solve_reg_core(float& val0
 __device__ __forceinline__ void ps_wave_barrier() {{
     asm volatile("" ::: "memory");
     __builtin_amdgcn_wave_barrier();
+}}
+
+__device__ __forceinline__ float ps_readlane_f32(float v, int src) {{
+    return __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v), src));
 }}
 
 struct Vec3f {{
@@ -2031,6 +2082,110 @@ __device__ __forceinline__ void ps_inc_hessian_dense_lds(
     }}
 }}
 
+__device__ __forceinline__ void ps_accum_outer_tri_lds(
+    float* __restrict__ H_tri, int lane, int rnnz, int c_lane, float j_lane, float d)
+{{
+    if (rnnz <= 15) {{
+        const int half = (rnnz + 1) >> 1;
+        const int slot_half = lane >> 4;
+        const int pos = lane & 15;
+        for (int t = 0; (t << 1) < half; ++t) {{
+            const int k = (t << 1) + slot_half;
+            int ia = 0;
+            int ib = 0;
+            bool valid = false;
+            if (k < half && pos <= rnnz) {{
+                const int len_first = rnnz - k;
+                if (pos < len_first) {{
+                    ia = k;
+                    ib = k + pos;
+                    valid = true;
+                }} else {{
+                    const int b = rnnz - 1 - k;
+                    if (b > k) {{
+                        ia = b;
+                        ib = b + (pos - len_first);
+                        valid = (ib < rnnz);
+                    }}
+                }}
+            }}
+            const int ca = __shfl(c_lane, ia, 32);
+            const int cb = __shfl(c_lane, ib, 32);
+            const float ja = __shfl(j_lane, ia, 32);
+            const float jb = __shfl(j_lane, ib, 32);
+            if (valid) {{
+                const float prod = (d * ja) * jb;
+                if (prod != 0.0f) {{
+                    const int lo = (ca <= cb) ? ca : cb;
+                    const int hi = (ca <= cb) ? cb : ca;
+                    H_tri[((hi * (hi + 1)) >> 1) + lo] += prod;
+                }}
+            }}
+        }}
+    }} else {{
+        for (int a = 0; a < rnnz; ++a) {{
+            const int ca = __shfl(c_lane, a, 32);
+            const float dja = d * __shfl(j_lane, a, 32);
+            if (lane >= a && lane < rnnz && dja != 0.0f) {{
+                const float prod = dja * j_lane;
+                if (prod != 0.0f) {{
+                    const int lo = (ca <= c_lane) ? ca : c_lane;
+                    const int hi = (ca <= c_lane) ? c_lane : ca;
+                    H_tri[((hi * (hi + 1)) >> 1) + lo] += prod;
+                }}
+            }}
+        }}
+    }}
+}}
+
+__device__ __forceinline__ void ps_inc_hessian_sparse_lds(
+    const wp::int32* __restrict__ qids_w,
+    int qcnt,
+    const float* __restrict__ D_w,
+    const wp::int32* __restrict__ state_w,
+    const wp::int32* __restrict__ rownnz_w,
+    const wp::int32* __restrict__ rowadr_w,
+    const wp::int32* __restrict__ colind_w,
+    const float* __restrict__ J_w,
+    float* __restrict__ H_tri,
+    int qids_cols,
+    int lane)
+{{
+    const int n_changes = (qcnt < qids_cols) ? qcnt : qids_cols;
+    for (int change_idx = 0; change_idx < n_changes; ++change_idx) {{
+        const int efcid = qids_w[change_idx];
+        const float D = D_w[efcid];
+        const float sign = (state_w[efcid] == kStQuad) ? D : -D;
+        if (sign == 0.0f) continue;
+        const int rnnz = rownnz_w[efcid];
+        const int radr = rowadr_w[efcid];
+        if (rnnz <= 32) {{
+            int c_lane = 0;
+            float j_lane = 0.0f;
+            if (lane < rnnz) {{
+                const int sid = radr + lane;
+                c_lane = colind_w[sid];
+                j_lane = J_w[sid];
+            }}
+            ps_accum_outer_tri_lds(H_tri, lane, rnnz, c_lane, j_lane, sign);
+        }} else {{
+            for (int a = 0; a < rnnz; ++a) {{
+                const int sa = radr + a;
+                const int ca = colind_w[sa];
+                const float dja = sign * J_w[sa];
+                if (dja == 0.0f) continue;
+                for (int b = a + lane; b < rnnz; b += 32) {{
+                    const int sb = radr + b;
+                    const int cb = colind_w[sb];
+                    const int lo = (ca <= cb) ? ca : cb;
+                    const int hi = (ca <= cb) ? cb : ca;
+                    ::atomicAdd(&H_tri[((hi * (hi + 1)) >> 1) + lo], dja * J_w[sb]);
+                }}
+            }}
+        }}
+    }}
+}}
+
 }}  // namespace
 
 extern "C" __launch_bounds__(128, 8) __global__ void {kernel_name}(PersistentSolveArgs args) {{
@@ -2038,7 +2193,7 @@ extern "C" __launch_bounds__(128, 8) __global__ void {kernel_name}(PersistentSol
     __shared__ float lds_D[kWorldsPerWg][kRcCap];
     __shared__ float lds_ja[kWorldsPerWg][kRcCap];
     __shared__ float lds_jv[kWorldsPerWg][kRcCap];
-    __shared__ float lds_H[kWorldsPerWg][kFuseInit ? kTriTile : 1];
+    __shared__ float lds_H[kWorldsPerWg][kFuseInit ? kTriNv : 1];
 
     const int wave = static_cast<int>(threadIdx.x >> kSubShift);
     const int lane = static_cast<int>(threadIdx.x & (kSubWave - 1));
@@ -2061,6 +2216,7 @@ extern "C" __launch_bounds__(128, 8) __global__ void {kernel_name}(PersistentSol
     float grad_scale = 1.0f;
     bool search_unchanged = false;
     float s0 = 0.0f, s1 = 0.0f;
+    float g0 = 0.0f, g1 = 0.0f;
     float ma0 = 0.0f, ma1 = 0.0f;
     float mv0 = 0.0f, mv1 = 0.0f;
     unsigned int rc_st_bits = 0u;
@@ -2081,14 +2237,269 @@ extern "C" __launch_bounds__(128, 8) __global__ void {kernel_name}(PersistentSol
         if (has1) lds_buf[wave][lane + 32] = qacc_w[lane + 32];
         ps_wave_barrier();
 
-        const float* __restrict__ J_w = args.efc_J + uw * static_cast<size_t>(args.s0_J);
-        const size_t s1_J = static_cast<size_t>(args.s1_J);
         const float* __restrict__ aref_w = args.efc_aref + uw * static_cast<size_t>(args.s0_aref);
         const float* __restrict__ D_w = args.efc_D + uw * static_cast<size_t>(args.s0_D);
         const float* __restrict__ fl_w = args.efc_frictionloss + uw * static_cast<size_t>(args.s0_floss);
         float* __restrict__ Jaref_w = args.Jaref + uw * static_cast<size_t>(args.s0_Jaref);
         float* __restrict__ force_w = args.efc_force + uw * static_cast<size_t>(args.s0_efc_force);
         wp::int32* __restrict__ state_w = args.efc_state + uw * static_cast<size_t>(args.s0_efc_state);
+        float* __restrict__ H_tri = lds_H[wave];
+
+        if constexpr (kIsSparse) {{
+            if (!is_done) {{
+                for (int e = lane; e < kTriNv; e += kSubWave) H_tri[e] = 0.0f;
+                if (has0) lds_jv[wave][lane] = 0.0f;
+                if (has1) lds_jv[wave][lane + 32] = 0.0f;
+                ps_wave_barrier();
+            }}
+
+            const wp::int32* __restrict__ rownnz_w = args.efc_J_rownnz + uw * static_cast<size_t>(args.s0_rownnz);
+            const wp::int32* __restrict__ rowadr_w = args.efc_J_rowadr + uw * static_cast<size_t>(args.s0_rowadr);
+            const wp::int32* __restrict__ colind_w = args.efc_J_colind + uw * static_cast<size_t>(args.s0_colind);
+            const float* __restrict__ J_w = args.efc_J + uw * static_cast<size_t>(args.s0_J);
+
+            for (int efcid = 0; efcid < nefc; ) {{
+                const int rnnz0 = rownnz_w[efcid];
+                const int rnnz1 = (efcid + 1 < nefc) ? rownnz_w[efcid + 1] : 99;
+                if (kSubWave == 32 && rnnz0 <= 16 && rnnz1 <= 16) {{
+                    const int half = lane >> 4;
+                    const int sub = lane & 15;
+                    const int my_efc = efcid + half;
+                    const int my_rnnz = half ? rnnz1 : rnnz0;
+                    const int radr = rowadr_w[my_efc];
+                    int c_sub = 0;
+                    float j_sub = 0.0f;
+                    float dp = 0.0f;
+                    if (sub < my_rnnz) {{
+                        const int sid = radr + sub;
+                        c_sub = colind_w[sid];
+                        j_sub = J_w[sid];
+                        dp = j_sub * lds_buf[wave][c_sub];
+                    }}
+                    dp += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, dp), 0xb1, 0xf, 0xf, true));
+                    dp += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, dp), 0x4e, 0xf, 0xf, true));
+                    dp += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, dp), 0x164, 0xf, 0xf, true));
+                    dp += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, dp), 0x168, 0xf, 0xf, true));
+                    const float ja = dp - aref_w[my_efc];
+                    if (is_done) {{
+                        if (sub == 0) Jaref_w[my_efc] = ja;
+                    }} else {{
+                        const float d = D_w[my_efc];
+                        float f_val = 0.0f;
+                        int st = kStSat;
+                        if (my_efc < ne) {{
+                            f_val = -d * ja; st = kStQuad;
+                        }} else if (nf > 0 && my_efc < ne + nf) {{
+                            const float fl = fl_w[my_efc];
+                            const float rf = ps_safe_div(fl, d);
+                            if (ja <= -rf) {{ f_val = fl; st = kStLneg; }}
+                            else if (ja >= rf) {{ f_val = -fl; st = kStLpos; }}
+                            else {{ f_val = -d * ja; st = kStQuad; }}
+                        }} else {{
+                            if (ja < 0.0f) {{ f_val = -d * ja; st = kStQuad; }}
+                        }}
+                        const int st0_b = __builtin_amdgcn_readlane(st, 0);
+                        const int st1_b = __builtin_amdgcn_readlane(st, 16);
+                        if (sub == 0) {{
+                            force_w[my_efc] = f_val;
+                            state_w[my_efc] = st;
+                            if (use_rc) {{
+                                lds_D[wave][my_efc] = d;
+                                lds_ja[wave][my_efc] = ja;
+                            }} else {{
+                                Jaref_w[my_efc] = ja;
+                            }}
+                        }}
+                        if (use_rc) {{
+                            if ((efcid & 31) == lane) {{
+                                rc_st_bits |= (static_cast<unsigned int>(st0_b) & 3u) << ((efcid >> 5) * 2);
+                            }}
+                            if (((efcid + 1) & 31) == lane) {{
+                                rc_st_bits |= (static_cast<unsigned int>(st1_b) & 3u) << (((efcid + 1) >> 5) * 2);
+                            }}
+                        }}
+                        if (f_val != 0.0f && sub < my_rnnz) {{
+                            ::atomicAdd(&lds_jv[wave][c_sub], j_sub * f_val);
+                        }}
+                        const float d0_b = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, d), 0));
+                        const float d1_b = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, d), 16));
+                        if (st0_b == kStQuad && d0_b != 0.0f) {{
+                            ps_accum_outer_tri_lds(H_tri, lane, rnnz0, c_sub, j_sub, d0_b);
+                        }}
+                        if (st1_b == kStQuad && d1_b != 0.0f) {{
+                            const int c1_lane = __shfl(c_sub, (lane & 15) + 16, 32);
+                            const float j1_lane = __shfl(j_sub, (lane & 15) + 16, 32);
+                            ps_accum_outer_tri_lds(H_tri, lane, rnnz1, c1_lane, j1_lane, d1_b);
+                        }}
+                    }}
+                    efcid += 2;
+                    continue;
+                }}
+                const int rnnz = rnnz0;
+                const int radr = rowadr_w[efcid];
+                if (rnnz <= 32) {{
+                    int c_lane = 0;
+                    float j_lane = 0.0f;
+                    float dp = 0.0f;
+                    if (lane < rnnz) {{
+                        const int sid = radr + lane;
+                        c_lane = colind_w[sid];
+                        j_lane = J_w[sid];
+                        dp = j_lane * lds_buf[wave][c_lane];
+                    }}
+                    const float ja = ps_wave_sum_f32(dp) - aref_w[efcid];
+                    if (is_done) {{
+                        if (lane == 0) Jaref_w[efcid] = ja;
+                    }} else {{
+                        const float d = D_w[efcid];
+                        float f_val = 0.0f;
+                        int st = kStSat;
+                        if (efcid < ne) {{
+                            f_val = -d * ja; st = kStQuad;
+                        }} else if (nf > 0 && efcid < ne + nf) {{
+                            const float fl = fl_w[efcid];
+                            const float rf = ps_safe_div(fl, d);
+                            if (ja <= -rf) {{ f_val = fl; st = kStLneg; }}
+                            else if (ja >= rf) {{ f_val = -fl; st = kStLpos; }}
+                            else {{ f_val = -d * ja; st = kStQuad; }}
+                        }} else {{
+                            if (ja < 0.0f) {{ f_val = -d * ja; st = kStQuad; }}
+                        }}
+                        if (lane == 0) {{
+                            force_w[efcid] = f_val;
+                            state_w[efcid] = st;
+                            if (use_rc) {{
+                                lds_D[wave][efcid] = d;
+                                lds_ja[wave][efcid] = ja;
+                            }} else {{
+                                Jaref_w[efcid] = ja;
+                            }}
+                        }}
+                        if (use_rc && ((efcid & (kSubWave - 1)) == lane)) {{
+                            rc_st_bits |= (static_cast<unsigned int>(st) & 3u) << ((efcid >> kSubShift) * 2);
+                        }}
+                        if (f_val != 0.0f && lane < rnnz) {{
+                            lds_jv[wave][c_lane] += j_lane * f_val;
+                        }}
+                        if (st == kStQuad && d != 0.0f) {{
+                            ps_accum_outer_tri_lds(H_tri, lane, rnnz, c_lane, j_lane, d);
+                        }}
+                    }}
+                }} else {{
+                    float dp = 0.0f;
+                    for (int k = lane; k < rnnz; k += kSubWave) {{
+                        const int sid = radr + k;
+                        dp += J_w[sid] * lds_buf[wave][colind_w[sid]];
+                    }}
+                    const float ja = ps_wave_sum_f32(dp) - aref_w[efcid];
+                    if (is_done) {{
+                        if (lane == 0) Jaref_w[efcid] = ja;
+                    }} else {{
+                        const float d = D_w[efcid];
+                        float f_val = 0.0f;
+                        int st = kStSat;
+                        if (efcid < ne) {{
+                            f_val = -d * ja; st = kStQuad;
+                        }} else if (nf > 0 && efcid < ne + nf) {{
+                            const float fl = fl_w[efcid];
+                            const float rf = ps_safe_div(fl, d);
+                            if (ja <= -rf) {{ f_val = fl; st = kStLneg; }}
+                            else if (ja >= rf) {{ f_val = -fl; st = kStLpos; }}
+                            else {{ f_val = -d * ja; st = kStQuad; }}
+                        }} else {{
+                            if (ja < 0.0f) {{ f_val = -d * ja; st = kStQuad; }}
+                        }}
+                        if (lane == 0) {{
+                            force_w[efcid] = f_val;
+                            state_w[efcid] = st;
+                            if (use_rc) {{
+                                lds_D[wave][efcid] = d;
+                                lds_ja[wave][efcid] = ja;
+                            }} else {{
+                                Jaref_w[efcid] = ja;
+                            }}
+                        }}
+                        if (use_rc && ((efcid & (kSubWave - 1)) == lane)) {{
+                            rc_st_bits |= (static_cast<unsigned int>(st) & 3u) << ((efcid >> kSubShift) * 2);
+                        }}
+                        if (f_val != 0.0f) {{
+                            for (int k = lane; k < rnnz; k += kSubWave) {{
+                                const int sid = radr + k;
+                                ::atomicAdd(&lds_jv[wave][colind_w[sid]], J_w[sid] * f_val);
+                            }}
+                        }}
+                        if (st == kStQuad && d != 0.0f) {{
+                            for (int a = 0; a < rnnz; ++a) {{
+                                const int sa = radr + a;
+                                const int ca = colind_w[sa];
+                                const float dja = d * J_w[sa];
+                                if (dja == 0.0f) continue;
+                                for (int b = a + lane; b < rnnz; b += kSubWave) {{
+                                    const int sb = radr + b;
+                                    const int cb = colind_w[sb];
+                                    const int lo = (ca <= cb) ? ca : cb;
+                                    const int hi = (ca <= cb) ? cb : ca;
+                                    ::atomicAdd(&H_tri[((hi * (hi + 1)) >> 1) + lo], dja * J_w[sb]);
+                                }}
+                            }}
+                        }}
+                    }}
+                }}
+                efcid += 1;
+            }}
+            if (is_done) return;
+            ps_wave_barrier();
+
+            const float* __restrict__ M_w = args.M_in + uw * static_cast<size_t>(args.s0_M);
+            if (has0) {{
+                const int start = args.M_mulm_rowadr[lane];
+                const int end = args.M_mulm_rowadr[lane + 1];
+                float acc = 0.0f;
+                for (int k = start; k < end; ++k) {{
+                    const wp::uint64 ent = args.M_mulm_entry[k];
+                    const int col = static_cast<int>(ent);
+                    const float mv = M_w[static_cast<int>(ent >> 32ull)];
+                    acc = fmaf(mv, lds_buf[wave][col], acc);
+                    if (col >= lane) H_tri[((col * (col + 1)) >> 1) + lane] += mv;
+                }}
+                ma0 = acc;
+            }}
+            if (has1) {{
+                const int dof = lane + 32;
+                const int start = args.M_mulm_rowadr[dof];
+                const int end = args.M_mulm_rowadr[dof + 1];
+                float acc = 0.0f;
+                for (int k = start; k < end; ++k) {{
+                    const wp::uint64 ent = args.M_mulm_entry[k];
+                    const int col = static_cast<int>(ent);
+                    const float mv = M_w[static_cast<int>(ent >> 32ull)];
+                    acc = fmaf(mv, lds_buf[wave][col], acc);
+                    if (col >= dof) H_tri[((col * (col + 1)) >> 1) + dof] += mv;
+                }}
+                ma1 = acc;
+            }}
+            const float* __restrict__ qs_w = args.qfrc_smooth + uw * static_cast<size_t>(args.s0_qfrc_smooth);
+            float* __restrict__ qfrc_w = args.qfrc_constraint + uw * static_cast<size_t>(args.s0_qfrc_constraint);
+            float* __restrict__ grad_w = args.grad + uw * static_cast<size_t>(args.s0_grad);
+            float loc_gdot = 0.0f;
+            if (has0) {{
+                const float qf0 = lds_jv[wave][lane];
+                qfrc_w[lane] = qf0;
+                g0 = (ma0 - qs_w[lane]) - qf0;
+                grad_w[lane] = g0;
+                loc_gdot += g0 * g0;
+            }}
+            if (has1) {{
+                const float qf1 = lds_jv[wave][lane + 32];
+                qfrc_w[lane + 32] = qf1;
+                g1 = (ma1 - qs_w[lane + 32]) - qf1;
+                grad_w[lane + 32] = g1;
+                loc_gdot += g1 * g1;
+            }}
+            grad_dot = ps_wave_sum_f32(loc_gdot);
+        }} else {{
+        const float* __restrict__ J_w = args.efc_J + uw * static_cast<size_t>(args.s0_J);
+        const size_t s1_J = static_cast<size_t>(args.s1_J);
 
         for (int efcid = lane; efcid < nefc; efcid += kSubWave) {{
             const float* __restrict__ J_row = J_w + static_cast<size_t>(efcid) * s1_J;
@@ -2165,7 +2576,7 @@ extern "C" __launch_bounds__(128, 8) __global__ void {kernel_name}(PersistentSol
         const float* __restrict__ qs_w = args.qfrc_smooth + uw * static_cast<size_t>(args.s0_qfrc_smooth);
         float* __restrict__ qfrc_w = args.qfrc_constraint + uw * static_cast<size_t>(args.s0_qfrc_constraint);
         float* __restrict__ grad_w = args.grad + uw * static_cast<size_t>(args.s0_grad);
-        float g0 = 0.0f, g1 = 0.0f, loc_gdot = 0.0f;
+        float loc_gdot = 0.0f;
         if (has0) {{
             qfrc_w[lane] = qf0;
             g0 = (ma0 - qs_w[lane]) - qf0;
@@ -2181,16 +2592,12 @@ extern "C" __launch_bounds__(128, 8) __global__ void {kernel_name}(PersistentSol
         grad_dot = ps_wave_sum_f32(loc_gdot);
 
         // Init H_tri = M + J^T D_quad J directly in lds_H[wave] (ZERO global H traffic!)
-        float* __restrict__ H_tri = lds_H[wave];
-        for (int e = lane; e < kTriTile; e += kSubWave) H_tri[e] = 0.0f;
+        for (int e = lane; e < kTriNv; e += kSubWave) H_tri[e] = 0.0f;
         ps_wave_barrier();
         for (int ec = lane; ec < args.nC; ec += kSubWave) {{
             const int r = args.M_colind[ec];
             const int c = args.M_hinit_i[ec];
             H_tri[((c * (c + 1)) >> 1) + r] = M_w[ec];
-        }}
-        for (int dof = kNv + lane; dof < kTileSize; dof += kSubWave) {{
-            H_tri[((dof * (dof + 1)) >> 1) + dof] = 1.0f;
         }}
         ps_wave_barrier();
 
@@ -2242,46 +2649,15 @@ extern "C" __launch_bounds__(128, 8) __global__ void {kernel_name}(PersistentSol
                 }}
             }}
         }}
+        }}
         ps_wave_barrier();
 
-        // Init Cholesky solve directly from H_tri in LDS
-        float sol0 = g0, sol1 = g1;
-        auto load_tri_init = [&](int row, int col) -> float {{
-            const int r_i = kUpper ? col : row;
-            const int c_i = kUpper ? row : col;
-            if (static_cast<unsigned int>(r_i) >= static_cast<unsigned int>(kTileSize)
-                || static_cast<unsigned int>(c_i) >= static_cast<unsigned int>(kTileSize)) {{
-                return 0.0f;
-            }}
-            const int lo = (r_i < c_i) ? r_i : c_i;
-            const int hi = (r_i < c_i) ? c_i : r_i;
-            return H_tri[((hi * (hi + 1)) >> 1) + lo];
-        }};
-        auto noop_store_init = [](const float*, const float*, const float*) {{}};
-        if constexpr (kSubWave == 16) {{
-            ps_subwave16_cholesky_solve_reg_core<kTileSize, kUpper>(sol0, load_tri_init);
-        }} else {{
-            wp::hip_wave32_cholesky_solve_reg_core<kTileSize, kUpper>(sol0, sol1, load_tri_init, noop_store_init);
-        }}
-
-        const float ss0 = (lane < kTileSize) ? (sol0 * sol0) : 0.0f;
-        const float gs0 = (lane < kTileSize) ? (g0 * sol0) : 0.0f;
-        const float ss1 = (kTileSize > 32 && (lane + 32) < kTileSize) ? (sol1 * sol1) : 0.0f;
-        const float gs1 = (kTileSize > 32 && (lane + 32) < kTileSize) ? (g1 * sol1) : 0.0f;
-        search_dot = ps_wave_sum_f32(ss0 + ss1);
-        ndec = ps_wave_sum_f32(gs0 + gs1);
-        s0 = -sol0;
-        s1 = -sol1;
         grad_scale = 1.0f;
         search_unchanged = false;
         search_dirty = true;
         jv_dirty = false;
         need_mul_m = true;
         niter = args.solver_niter[w];
-
-        if (has0) lds_buf[wave][lane] = s0;
-        if (has1) lds_buf[wave][lane + 32] = s1;
-        ps_wave_barrier();
     }} else {{
         if (args.done[w]) {{
             if (lane == 0) {{
@@ -2316,7 +2692,7 @@ extern "C" __launch_bounds__(128, 8) __global__ void {kernel_name}(PersistentSol
             const wp::int32* __restrict__ state_w = args.efc_state + uw * static_cast<size_t>(args.s0_efc_state);
             const float* __restrict__ jv_w = args.jv + uw * static_cast<size_t>(args.s0_jv);
             for (int k = 0; k < kRcChunks; ++k) {{
-                const int efcid = lane + (k << 5);
+                const int efcid = lane + (k << kSubShift);
                 if (efcid < nefc) {{
                     lds_D[wave][efcid] = D_w[efcid];
                     lds_ja[wave][efcid] = Jaref_w[efcid];
@@ -2335,8 +2711,16 @@ extern "C" __launch_bounds__(128, 8) __global__ void {kernel_name}(PersistentSol
     const float tol = args.opt_tol[w % args.opt_tol_len];
     const float ls_tol = args.opt_ls_tol[w % args.opt_ls_tol_len];
     const float scale = args.inertia_scale[w];
+    bool init_pass = kFuseInit;
 
     while (true) {{
+        float alpha = 0.0f;
+        float imp = 0.0f;
+        bool ls_exhausted = false;
+        int qcnt = 0;
+        int changed_sum = 1;
+
+        if (!init_pass) {{
         // -------------------------------------------------------------------
         // Stage 1: mul_m (mv = M @ search)
         // -------------------------------------------------------------------
@@ -2504,8 +2888,8 @@ extern "C" __launch_bounds__(128, 8) __global__ void {kernel_name}(PersistentSol
         const float gtol_accept = fmaxf(gtol, kAlphaNoiseEps * q1_abs);
         const float noise_floor = kAlphaNoiseEps * fmaxf(1.0f, ps_safe_div(q1_abs, p0.z));
 
-        float alpha = 0.0f;
-        float imp = 0.0f;
+        alpha = 0.0f;
+        imp = 0.0f;
         bool ls_converged = (fabsf(p0.y) < kAlphaNoiseEps * q1_abs);
         const float lo_alpha_in = -ps_safe_div(p0.y, p0.z);
         Vec3f lo_in(0.0f, 0.0f, 0.0f);
@@ -2653,7 +3037,7 @@ extern "C" __launch_bounds__(128, 8) __global__ void {kernel_name}(PersistentSol
             }}
         }}
 
-        const bool ls_exhausted = (fabsf(alpha) < noise_floor);
+        ls_exhausted = (fabsf(alpha) < noise_floor);
         if (!ls_converged && lane == 0) {{
             ::atomicOr(&args.overflow[w], args.overflow_ls_bit);
         }}
@@ -2662,7 +3046,7 @@ extern "C" __launch_bounds__(128, 8) __global__ void {kernel_name}(PersistentSol
         // Stage 3: update_constraint_qfrc_gradient_sparse_tiled
         // -------------------------------------------------------------------
         int changed = (lane == 0 && ls_exhausted) ? 1 : 0;
-        int qcnt = 0;
+        qcnt = 0;
         const unsigned int lower_mask = (1u << lane) - 1u;
         float* __restrict__ force_w = args.efc_force + uw * static_cast<size_t>(args.s0_efc_force);
         wp::int32* __restrict__ state_w = args.efc_state + uw * static_cast<size_t>(args.s0_efc_state);
@@ -2730,11 +3114,11 @@ extern "C" __launch_bounds__(128, 8) __global__ void {kernel_name}(PersistentSol
             }}
         }}
 
-        const int changed_sum = ps_wave_sum_i32(changed);
+        changed_sum = ps_wave_sum_i32(changed);
         search_unchanged = (changed_sum == 0);
 
-        float g0 = 0.0f;
-        float g1 = 0.0f;
+        g0 = 0.0f;
+        g1 = 0.0f;
 
         if (changed_sum == 0) {{
             const float new_sigma = grad_scale - alpha;
@@ -2813,16 +3197,30 @@ extern "C" __launch_bounds__(128, 8) __global__ void {kernel_name}(PersistentSol
             // ---------------------------------------------------------------
             if (qcnt > 0) {{
                 if constexpr (kIsSparse) {{
-                    ps_inc_hessian(
-                        qids_w, qcnt,
-                        args.efc_D + uw * static_cast<size_t>(args.s0_D),
-                        state_w,
-                        args.efc_J_rownnz + uw * static_cast<size_t>(args.s0_rownnz),
-                        args.efc_J_rowadr + uw * static_cast<size_t>(args.s0_rowadr),
-                        args.efc_J_colind + uw * static_cast<size_t>(args.s0_colind),
-                        args.efc_J + uw * static_cast<size_t>(args.s0_J),
-                        args.H + uw * static_cast<size_t>(args.s0_H),
-                        args.h_shape1, args.h_shape2, args.s1_H, args.j_flat_len, args.qids_cols, lane);
+                    if constexpr (kFuseInit) {{
+                        ps_inc_hessian_sparse_lds(
+                            qids_w, qcnt,
+                            args.efc_D + uw * static_cast<size_t>(args.s0_D),
+                            state_w,
+                            args.efc_J_rownnz + uw * static_cast<size_t>(args.s0_rownnz),
+                            args.efc_J_rowadr + uw * static_cast<size_t>(args.s0_rowadr),
+                            args.efc_J_colind + uw * static_cast<size_t>(args.s0_colind),
+                            args.efc_J + uw * static_cast<size_t>(args.s0_J),
+                            lds_H[wave],
+                            args.qids_cols, lane);
+                        ps_wave_barrier();
+                    }} else {{
+                        ps_inc_hessian(
+                            qids_w, qcnt,
+                            args.efc_D + uw * static_cast<size_t>(args.s0_D),
+                            state_w,
+                            args.efc_J_rownnz + uw * static_cast<size_t>(args.s0_rownnz),
+                            args.efc_J_rowadr + uw * static_cast<size_t>(args.s0_rowadr),
+                            args.efc_J_colind + uw * static_cast<size_t>(args.s0_colind),
+                            args.efc_J + uw * static_cast<size_t>(args.s0_J),
+                            args.H + uw * static_cast<size_t>(args.s0_H),
+                            args.h_shape1, args.h_shape2, args.s1_H, args.j_flat_len, args.qids_cols, lane);
+                    }}
                 }} else {{
                     if constexpr (kFuseInit) {{
                         ps_inc_hessian_dense_lds(
@@ -2847,6 +3245,7 @@ extern "C" __launch_bounds__(128, 8) __global__ void {kernel_name}(PersistentSol
                 }}
             }}
         }}
+        }}  // if (!init_pass)
 
         // -------------------------------------------------------------------
         // Stage 5: unblocked_chol_solve
@@ -2867,13 +3266,19 @@ extern "C" __launch_bounds__(128, 8) __global__ void {kernel_name}(PersistentSol
                 const int r_i = kUpper ? col : row;
                 const int c_i = kUpper ? row : col;
                 if constexpr (kFuseInit) {{
-                    if (static_cast<unsigned int>(r_i) >= static_cast<unsigned int>(kTileSize)
-                        || static_cast<unsigned int>(c_i) >= static_cast<unsigned int>(kTileSize)) {{
-                        return 0.0f;
+                    if constexpr (kNv >= 2 && kNv <= kTileSize) {{
+                        const int lo = (r_i < c_i) ? r_i : c_i;
+                        const int hi = (r_i < c_i) ? c_i : r_i;
+                        return lds_H[wave][((hi * (hi + 1)) >> 1) + lo];
+                    }} else {{
+                        if (static_cast<unsigned int>(r_i) >= static_cast<unsigned int>(kNv)
+                            || static_cast<unsigned int>(c_i) >= static_cast<unsigned int>(kNv)) {{
+                            return (r_i == c_i && static_cast<unsigned int>(r_i) < static_cast<unsigned int>(kTileSize)) ? 1.0f : 0.0f;
+                        }}
+                        const int lo = (r_i < c_i) ? r_i : c_i;
+                        const int hi = (r_i < c_i) ? c_i : r_i;
+                        return lds_H[wave][((hi * (hi + 1)) >> 1) + lo];
                     }}
-                    const int lo = (r_i < c_i) ? r_i : c_i;
-                    const int hi = (r_i < c_i) ? c_i : r_i;
-                    return lds_H[wave][((hi * (hi + 1)) >> 1) + lo];
                 }} else {{
                     if (static_cast<unsigned int>(r_i) >= static_cast<unsigned int>(h_rows)
                         || static_cast<unsigned int>(c_i) >= static_cast<unsigned int>(h_cols)) {{
@@ -2883,17 +3288,18 @@ extern "C" __launch_bounds__(128, 8) __global__ void {kernel_name}(PersistentSol
                 }}
             }};
             auto noop_store = [](const float*, const float*, const float*) {{}};
+            constexpr int kCholN = (kFuseInit && kNv >= 2 && kNv < kTileSize) ? kNv : kTileSize;
             if constexpr (kSubWave == 16) {{
-                ps_subwave16_cholesky_solve_reg_core<kTileSize, kUpper>(sol0, load_tri);
+                ps_subwave16_cholesky_solve_reg_core<kCholN, kUpper>(sol0, load_tri);
             }} else {{
-                wp::hip_wave32_cholesky_solve_reg_core<kTileSize, kUpper>(sol0, sol1, load_tri, noop_store);
+                wp::hip_wave32_cholesky_solve_reg_core<kCholN, kUpper>(sol0, sol1, load_tri, noop_store);
             }}
 
-            // solve_search_sums: (sol*sol, grad*sol) reduced over 0..kTileSize-1
-            const float ss0 = (lane < kTileSize) ? (sol0 * sol0) : 0.0f;
-            const float gs0 = (lane < kTileSize) ? (g0 * sol0) : 0.0f;
-            const float ss1 = (kTileSize > 32 && (lane + 32) < kTileSize) ? (sol1 * sol1) : 0.0f;
-            const float gs1 = (kTileSize > 32 && (lane + 32) < kTileSize) ? (g1 * sol1) : 0.0f;
+            // solve_search_sums: (sol*sol, grad*sol) reduced over 0..kCholN-1
+            const float ss0 = (lane < kCholN) ? (sol0 * sol0) : 0.0f;
+            const float gs0 = (lane < kCholN) ? (g0 * sol0) : 0.0f;
+            const float ss1 = (kCholN > 32 && (lane + 32) < kCholN) ? (sol1 * sol1) : 0.0f;
+            const float gs1 = (kCholN > 32 && (lane + 32) < kCholN) ? (g1 * sol1) : 0.0f;
             search_dot = ps_wave_sum_f32(ss0 + ss1);
             ndec = ps_wave_sum_f32(gs0 + gs1);
 
@@ -2906,6 +3312,9 @@ extern "C" __launch_bounds__(128, 8) __global__ void {kernel_name}(PersistentSol
         // -------------------------------------------------------------------
         // Stage 6: solve_done
         // -------------------------------------------------------------------
+        if (init_pass) {{
+            init_pass = false;
+        }} else {{
         niter += 1;
         const float imp_scaled = scale * imp;
         const float grad_scaled = scale * sqrtf(grad_dot);
@@ -2960,6 +3369,7 @@ extern "C" __launch_bounds__(128, 8) __global__ void {kernel_name}(PersistentSol
             }}
             break;
         }}
+        }}  // if (!init_pass)
 
         // Prepare LDS with updated search vector for next iteration's Stage 1 & Stage 2.
         if (changed_sum > 0 || !kSkipNoflip) {{
@@ -3134,9 +3544,12 @@ def match_linesearch_elliptic(adj) -> dict[str, Any] | None:
     if len(body) < 12:
         return None
 
-    for n in ast.walk(ast.Module(body=body, type_ignores=[])):
-        if isinstance(n, ast.Call) and _is_wp_call(adj, n, "printf"):
-            return None
+    printf_nodes = [
+        n for n in ast.walk(ast.Module(body=body, type_ignores=[]))
+        if isinstance(n, ast.Call) and _is_wp_call(adj, n, "printf")
+    ]
+    if len(printf_nodes) > 1:
+        return None
 
     arg_map = {arg.label: (i, arg.type) for i, arg in enumerate(adj.args)}
     tid_names = _extract_tid2d_names(adj, body[0])
@@ -3543,19 +3956,35 @@ def match_linesearch_elliptic(adj) -> dict[str, Any] | None:
         if (
             isinstance(s_ov, ast.If)
             and not s_ov.orelse
-            and len(s_ov.body) == 1
-            and isinstance(s_ov.body[0], ast.Expr)
-            and isinstance(s_ov.body[0].value, ast.Call)
-            and _is_wp_call(adj, s_ov.body[0].value, "atomic_or")
-            and len(s_ov.body[0].value.args) == 3
+            and len(s_ov.body) in (1, 2)
         ):
-            oa = s_ov.body[0].value.args
-            if isinstance(oa[0], ast.Name) and oa[0].id in arg_map and isinstance(oa[1], ast.Name) and oa[1].id == w_name:
-                ai, at = arg_map[oa[0].id]
-                bit = _resolve_int_const(adj, oa[2])
-                if matches_array_class(at, array) and at.ndim == 1 and at.dtype == int32 and bit is not None:
-                    overflow_idx = ai
-                    overflow_ls_bit = bit
+            ov_atomic_stmt = None
+            if len(s_ov.body) == 1:
+                if printf_nodes:
+                    return None
+                ov_atomic_stmt = s_ov.body[0]
+            else:
+                pf_s, ov_atomic_stmt = s_ov.body
+                if not (
+                    isinstance(pf_s, ast.Expr)
+                    and isinstance(pf_s.value, ast.Call)
+                    and _is_wp_call(adj, pf_s.value, "printf")
+                    and pf_s.value in printf_nodes
+                ):
+                    return None
+            if (
+                isinstance(ov_atomic_stmt, ast.Expr)
+                and isinstance(ov_atomic_stmt.value, ast.Call)
+                and _is_wp_call(adj, ov_atomic_stmt.value, "atomic_or")
+                and len(ov_atomic_stmt.value.args) == 3
+            ):
+                oa = ov_atomic_stmt.value.args
+                if isinstance(oa[0], ast.Name) and oa[0].id in arg_map and isinstance(oa[1], ast.Name) and oa[1].id == w_name:
+                    ai, at = arg_map[oa[0].id]
+                    bit = _resolve_int_const(adj, oa[2])
+                    if matches_array_class(at, array) and at.ndim == 1 and at.dtype == int32 and bit is not None:
+                        overflow_idx = ai
+                        overflow_ls_bit = bit
 
     if is_sparse_jv is None:
         if jv_in_idx is None:
@@ -4656,6 +5085,18 @@ class PersistentEllipticSolveArgs(ctypes.Structure):
 _ELLIPTIC_KERNEL_CACHE: dict[tuple[Any, ...], tuple[int, int]] = {}
 
 
+def elliptic_rc_cap(njmax: int) -> int:
+    if njmax <= 64:
+        return 64
+    if njmax <= 160:
+        return ((njmax + 31) // 32) * 32
+    return 128
+
+
+def elliptic_worlds_per_wg(tile_size: int, is_compact: bool, rc_cap: int) -> int:
+    return 1
+
+
 def _emit_persistent_elliptic_solver_cu(
     tile_size: int,
     nv_const: int,
@@ -4679,17 +5120,19 @@ def _emit_persistent_elliptic_solver_cu(
     always_rc_s = "true" if always_rc else "false"
     fuse_init_s = "true" if fuse_init else "false"
     compact_s = "true" if is_compact else "false"
-    worlds_per_wg = 2 if (tile_size > 48 or is_compact) else 4
+    worlds_per_wg = elliptic_worlds_per_wg(tile_size, is_compact, rc_cap)
     block_dim = worlds_per_wg * 32
-    tri_entries = (tile_size * (tile_size + 1)) >> 1
+    tri_entries = (nv_const * (nv_const + 1)) >> 1
     # Compact elliptic contact cache unions with lds_H_tri (11 floats per contact: +precomputed T0).
-    max_lds_contacts = max(32, min(64, tri_entries // 11))
+    max_lds_contacts = max(32, tri_entries // 11)
     stage_floats = max(tri_entries, max_lds_contacts * 11)
+    min_blocks = 20 if nv_const <= 24 else (16 if nv_const <= 48 else 4)
     fi_suf = "_fi1" if fuse_init else ""
     cm_suf = "_cm1" if is_compact else ""
     kernel_name = (
         f"wp_hip_persistent_elliptic_wave32_t{tile_size}_nv{nv_const}_ls{ls_iterations}"
-        f"_u{int(upper)}_sp{int(is_sparse)}_cd{max_condim}_rc{rc_cap}_ar{int(always_rc)}{fi_suf}{cm_suf}"
+        f"_u{int(upper)}_sp{int(is_sparse)}_cd{max_condim}_rc{rc_cap}_ar{int(always_rc)}"
+        f"_w{worlds_per_wg}{fi_suf}{cm_suf}"
     )
     src = f"""#define WP_NO_BFLOAT16
 #define WP_TILE_BLOCK_DIM 32
@@ -4814,11 +5257,16 @@ constexpr bool kIsCompact = {compact_s};
 constexpr int kWorldsPerWg = {worlds_per_wg};
 constexpr int kMaxCondim = {max_condim};
 constexpr int kRcCap = {rc_cap};
+constexpr int kRcSlots = {(rc_cap + 31) // 32};
 constexpr bool kAlwaysRc = {always_rc_s};
 constexpr int kTriEntries = {tri_entries};
 constexpr int kTriNv = (kNv * (kNv + 1)) >> 1;
 constexpr int kMaxLdsContacts = {max_lds_contacts};
 constexpr int kStageFloats = {stage_floats};
+constexpr bool kUnionJv = kAlwaysRc && (kStageFloats >= kRcCap + 32 * 11);
+constexpr int kStageEcCap = kUnionJv ? ((kStageFloats - kRcCap) / 11) : kMaxLdsContacts;
+constexpr int kJvOff = kUnionJv ? (kStageFloats - kRcCap) : 0;
+constexpr int kJvArrLen = kUnionJv ? 1 : kRcCap;
 constexpr int kCtElliptic = {ct_elliptic};
 constexpr int kStSat = {st_sat};
 constexpr int kStQuad = {st_quad};
@@ -4834,12 +5282,13 @@ __device__ __forceinline__ float ps_safe_div(float x, float y) {{
 }}
 
 __device__ __forceinline__ float ps_wave_sum_f32(float v) {{
-    v += __shfl_xor(v, 16, 32);
-    v += __shfl_xor(v, 8, 32);
-    v += __shfl_xor(v, 4, 32);
-    v += __shfl_xor(v, 2, 32);
-    v += __shfl_xor(v, 1, 32);
-    return v;
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xb1, 0xf, 0xf, true));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x4e, 0xf, 0xf, true));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x164, 0xf, 0xf, true));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x168, 0xf, 0xf, true));
+    const float lo = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v), 0));
+    const float hi = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v), 16));
+    return lo + hi;
 }}
 
 __device__ __forceinline__ int ps_tri_col(int entry) {{
@@ -4853,6 +5302,10 @@ __device__ __forceinline__ int ps_tri_col(int entry) {{
 __device__ __forceinline__ void ps_wave_barrier() {{
     asm volatile("" ::: "memory");
     __builtin_amdgcn_wave_barrier();
+}}
+
+__device__ __forceinline__ float ps_readlane_f32(float v, int src) {{
+    return __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v), src));
 }}
 
 struct Vec3f {{
@@ -4941,7 +5394,7 @@ __device__ __forceinline__ Vec3f ps_eval_elliptic_alpha0_t0(
         const float dm = q2.z;
         const float T0_inv = 1.0f / T0;
         const float T1 = u_par * v_norm * T0_inv;
-        const float T2 = (u_perp_sq / (T0 * T0)) * (v_norm * v_norm * T0_inv);
+        const float T2 = (u_perp_sq * (T0_inv * T0_inv)) * (v_norm * v_norm * T0_inv);
         const float r1 = q1.y - mu * T1;
         return Vec3f(cost0, dm * r0 * r1, dm * (r1 * r1 - mu * r0 * T2));
     }}
@@ -4983,7 +5436,7 @@ __device__ __forceinline__ Vec3f ps_eval_elliptic_alpha0(
         const float dm = q2.z;
         const float T0_inv = 1.0f / T0;
         const float T1 = u_par * v_norm * T0_inv;
-        const float T2 = (u_perp_sq / (T0 * T0)) * (v_norm * v_norm * T0_inv);
+        const float T2 = (u_perp_sq * (T0_inv * T0_inv)) * (v_norm * v_norm * T0_inv);
         const float r1 = q1.y - mu * T1;
         return Vec3f(cost0, dm * r0 * r1, dm * (r1 * r1 - mu * r0 * T2));
     }}
@@ -5023,13 +5476,13 @@ __device__ __forceinline__ Vec3f ps_eval_elliptic_shifted(
         if (N < 0.0f) return ps_eval_elliptic_quad_shifted(mu, q, alpha, N, Tsqr, u0, T0, dm, state0);
         return Vec3f(-cost0, 0.0f, 0.0f);
     }}
-    const float T = sqrtf(Tsqr);
+    const float T_inv = rsqrtf(Tsqr);
+    const float T = Tsqr * T_inv;
     if (N >= mu * T) return Vec3f(-cost0, 0.0f, 0.0f);
     if (mu * N + T <= 0.0f) return ps_eval_elliptic_quad_shifted(mu, q, alpha, N, Tsqr, u0, T0, dm, state0);
 
-    const float T_inv = 1.0f / T;
     const float T1 = w_par * v_norm * T_inv;
-    const float T2 = (u_perp_sq / Tsqr) * (v_norm * v_norm * T_inv);
+    const float T2 = (u_perp_sq * (T_inv * T_inv)) * (v_norm * v_norm * T_inv);
     const float r = N - mu * T;
     const float r1 = v0 - mu * T1;
 
@@ -5117,15 +5570,15 @@ __device__ __forceinline__ void ps_eval_non_elliptic_3alphas(
 
 }}  // namespace
 
-extern "C" __launch_bounds__({block_dim}, 4) __global__ void {kernel_name}(PersistentEllipticSolveArgs args) {{
-    __shared__ float lds_buf[kWorldsPerWg][64];
+extern "C" __launch_bounds__({block_dim}, {min_blocks}) __global__ void {kernel_name}(PersistentEllipticSolveArgs args) {{
+    __shared__ float lds_buf[kWorldsPerWg][kNv];
     __shared__ float lds_D[kWorldsPerWg][kRcCap];
     __shared__ float lds_ja[kWorldsPerWg][kRcCap];
-    __shared__ float lds_jv[kWorldsPerWg][kRcCap];
+    __shared__ float lds_jv[kWorldsPerWg][kJvArrLen];
     // Unioned per-stage scratch: Stage 2 compact elliptic contacts (11 floats/contact),
     // Stage 4/5 upper-triangle Hessian H_tri (kTriEntries floats).
     __shared__ float lds_stage[kWorldsPerWg][kStageFloats];
-    __shared__ wp::int32 lds_cdof[kWorldsPerWg][kIsCompact ? 64 : 1];
+    __shared__ signed char lds_cdof[kWorldsPerWg][kIsCompact ? 256 : 1];
 
     const int wave = static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31);
@@ -5158,7 +5611,8 @@ extern "C" __launch_bounds__({block_dim}, 4) __global__ void {kernel_name}(Persi
         return use_rc ? lds_ja[wave][idx] : args.Jaref[uw * static_cast<size_t>(args.s0_Jaref) + idx];
     }};
     auto read_jv = [&](int idx) -> float {{
-        return use_rc ? lds_jv[wave][idx] : args.jv[uw * static_cast<size_t>(args.s0_jv) + idx];
+        if constexpr (kUnionJv) return lds_stage[wave][kJvOff + idx];
+        else return use_rc ? lds_jv[wave][idx] : args.jv[uw * static_cast<size_t>(args.s0_jv) + idx];
     }};
 
     int niter = 0;
@@ -5171,6 +5625,7 @@ extern "C" __launch_bounds__({block_dim}, 4) __global__ void {kernel_name}(Persi
     int my_dof0 = lane;
     int my_dof1 = lane + 32;
     const wp::int32* __restrict__ dof_cdof_w = nullptr;
+    bool cdof_in_lds = false;
     if constexpr (kIsCompact) {{
         dof_cdof_w = args.dof_cdof + uw * static_cast<size_t>(args.s0_dof_cdof);
         const wp::int32* __restrict__ cdof_dof_w = args.cdof_dof + uw * static_cast<size_t>(args.s0_cdof_dof);
@@ -5179,12 +5634,77 @@ extern "C" __launch_bounds__({block_dim}, 4) __global__ void {kernel_name}(Persi
         if (ncdof < 0) ncdof = 0;
         my_dof0 = has0 ? cdof_dof_w[lane] : -1;
         my_dof1 = has1 ? cdof_dof_w[lane + 32] : -1;
-        if (has0) lds_cdof[wave][lane] = my_dof0;
-        if (has1) lds_cdof[wave][lane + 32] = my_dof1;
+        cdof_in_lds = (args.s0_dof_cdof <= 256);
+        if (cdof_in_lds) {{
+            for (int d = lane; d < args.s0_dof_cdof; d += 32) {{
+                lds_cdof[wave][d] = static_cast<signed char>(dof_cdof_w[d]);
+            }}
+        }}
         ps_wave_barrier();
     }}
+    auto read_dof_cdof = [&](int dof) -> int {{
+        return cdof_in_lds ? static_cast<int>(lds_cdof[wave][dof]) : dof_cdof_w[dof];
+    }};
 
-    if constexpr (kFuseInit && !kIsSparse) {{
+    auto mul_m_from_lds = [&](float& out0, float& out1) {{
+        const float* __restrict__ M_w = args.M_in + uw * static_cast<size_t>(args.s0_M);
+        if constexpr (kIsCompact) {{
+            if (has0) {{
+                float acc = 0.0f;
+                if (my_dof0 >= 0) {{
+                    const int start = args.M_mulm_rowadr[my_dof0];
+                    const int end = args.M_mulm_rowadr[my_dof0 + 1];
+#pragma clang loop unroll_count(4)
+                    for (int k = start; k < end; ++k) {{
+                        const wp::uint64 ent = args.M_mulm_entry[k];
+                        const int cj = read_dof_cdof(static_cast<int>(ent));
+                        if (cj >= 0) acc += M_w[static_cast<int>(ent >> 32ull)] * lds_buf[wave][cj];
+                    }}
+                }}
+                out0 = acc;
+            }}
+            if (has1) {{
+                float acc = 0.0f;
+                if (my_dof1 >= 0) {{
+                    const int start = args.M_mulm_rowadr[my_dof1];
+                    const int end = args.M_mulm_rowadr[my_dof1 + 1];
+#pragma clang loop unroll_count(4)
+                    for (int k = start; k < end; ++k) {{
+                        const wp::uint64 ent = args.M_mulm_entry[k];
+                        const int cj = read_dof_cdof(static_cast<int>(ent));
+                        if (cj >= 0) acc += M_w[static_cast<int>(ent >> 32ull)] * lds_buf[wave][cj];
+                    }}
+                }}
+                out1 = acc;
+            }}
+        }} else {{
+            if (has0) {{
+                const int start = args.M_mulm_rowadr[lane];
+                const int end = args.M_mulm_rowadr[lane + 1];
+                float acc = 0.0f;
+#pragma clang loop unroll_count(4)
+                for (int k = start; k < end; ++k) {{
+                    const wp::uint64 ent = args.M_mulm_entry[k];
+                    acc += M_w[static_cast<int>(ent >> 32ull)] * lds_buf[wave][static_cast<int>(ent)];
+                }}
+                out0 = acc;
+            }}
+            if (has1) {{
+                const int dof = lane + 32;
+                const int start = args.M_mulm_rowadr[dof];
+                const int end = args.M_mulm_rowadr[dof + 1];
+                float acc = 0.0f;
+#pragma clang loop unroll_count(4)
+                for (int k = start; k < end; ++k) {{
+                    const wp::uint64 ent = args.M_mulm_entry[k];
+                    acc += M_w[static_cast<int>(ent >> 32ull)] * lds_buf[wave][static_cast<int>(ent)];
+                }}
+                out1 = acc;
+            }}
+        }}
+    }};
+
+    if constexpr (kFuseInit) {{
         const bool is_done = (args.done[w] != 0);
         if (lane == 0) {{
             args.search_unchanged[w] = 0;
@@ -5197,658 +5717,55 @@ extern "C" __launch_bounds__({block_dim}, 4) __global__ void {kernel_name}(Persi
         if (has1) lds_buf[wave][lane + 32] = qacc_w[lane + 32];
         ps_wave_barrier();
 
-        const float* __restrict__ J_w = args.efc_J + uw * static_cast<size_t>(args.s0_J);
-        const size_t s1_J = static_cast<size_t>(args.s1_J);
         const float* __restrict__ aref_w = args.efc_aref + uw * static_cast<size_t>(args.s0_aref);
         const float* __restrict__ D_w = args.efc_D + uw * static_cast<size_t>(args.s0_D);
         float* __restrict__ Jaref_w = args.Jaref + uw * static_cast<size_t>(args.s0_Jaref);
-        float* __restrict__ force_w = args.efc_force + uw * static_cast<size_t>(args.s0_efc_force);
-        wp::int32* __restrict__ state_w = args.efc_state + uw * static_cast<size_t>(args.s0_efc_state);
 
-        for (int efcid = lane; efcid < nefc; efcid += 32) {{
-            const float* __restrict__ J_row = J_w + static_cast<size_t>(efcid) * s1_J;
-            float ja = 0.0f;
+        if constexpr (kIsSparse) {{
+            const wp::int32* __restrict__ rownnz_w = args.efc_J_rownnz + uw * static_cast<size_t>(args.s0_rownnz);
+            const wp::int32* __restrict__ rowadr_w = args.efc_J_rowadr + uw * static_cast<size_t>(args.s0_rowadr);
+            const wp::int32* __restrict__ colind_w = args.efc_J_colind + uw * static_cast<size_t>(args.s0_colind);
+            const float* __restrict__ J_w = args.efc_J + uw * static_cast<size_t>(args.s0_J);
+            for (int efcid = lane; efcid < nefc; efcid += 32) {{
+                const int rnnz = rownnz_w[efcid];
+                const int radr = rowadr_w[efcid];
+                float ja = 0.0f;
+                for (int i = 0; i < rnnz; ++i) {{
+                    const int sid = radr + i;
+                    const int col = kIsCompact ? read_dof_cdof(colind_w[sid]) : colind_w[sid];
+                    if (!kIsCompact || col >= 0) ja += J_w[sid] * lds_buf[wave][col];
+                }}
+                ja -= aref_w[efcid];
+                if (is_done || !use_rc) {{
+                    Jaref_w[efcid] = ja;
+                }} else {{
+                    lds_D[wave][efcid] = D_w[efcid];
+                    lds_ja[wave][efcid] = ja;
+                }}
+            }}
+        }} else {{
+            const float* __restrict__ J_w = args.efc_J + uw * static_cast<size_t>(args.s0_J);
+            const size_t s1_J = static_cast<size_t>(args.s1_J);
+            for (int efcid = lane; efcid < nefc; efcid += 32) {{
+                const float* __restrict__ J_row = J_w + static_cast<size_t>(efcid) * s1_J;
+                float ja = 0.0f;
 #pragma clang loop unroll_count(4)
-            for (int i = 0; i < kNv; ++i) ja += J_row[i] * lds_buf[wave][i];
-            ja -= aref_w[efcid];
-            if (is_done || !use_rc) {{
-                Jaref_w[efcid] = ja;
-            }} else {{
-                lds_D[wave][efcid] = D_w[efcid];
-                lds_ja[wave][efcid] = ja;
+                for (int i = 0; i < kNv; ++i) ja += J_row[i] * lds_buf[wave][i];
+                ja -= aref_w[efcid];
+                if (is_done || !use_rc) {{
+                    Jaref_w[efcid] = ja;
+                }} else {{
+                    lds_D[wave][efcid] = D_w[efcid];
+                    lds_ja[wave][efcid] = ja;
+                }}
             }}
         }}
         if (is_done) return;
         ps_wave_barrier();
 
         // Init Ma = M @ qacc (kept hot in ma0/ma1 registers)
-        const float* __restrict__ M_w = args.M_in + uw * static_cast<size_t>(args.s0_M);
-        if (has0) {{
-            const int start = args.M_mulm_rowadr[lane];
-            const int end = args.M_mulm_rowadr[lane + 1];
-            float acc = 0.0f;
-#pragma clang loop unroll_count(4)
-            for (int k = start; k < end; ++k) {{
-                const wp::uint64 ent = args.M_mulm_entry[k];
-                acc += M_w[static_cast<int>(ent >> 32ull)] * lds_buf[wave][static_cast<int>(ent)];
-            }}
-            ma0 = acc;
-        }}
-        if (has1) {{
-            const int dof = lane + 32;
-            const int start = args.M_mulm_rowadr[dof];
-            const int end = args.M_mulm_rowadr[dof + 1];
-            float acc = 0.0f;
-#pragma clang loop unroll_count(4)
-            for (int k = start; k < end; ++k) {{
-                const wp::uint64 ent = args.M_mulm_entry[k];
-                acc += M_w[static_cast<int>(ent >> 32ull)] * lds_buf[wave][static_cast<int>(ent)];
-            }}
-            ma1 = acc;
-        }}
-
-        // Init update_efc_elliptic (exact match with _emit_dense_elliptic_solve_init_cu)
-        for (int efcid = lane; efcid < nefc; efcid += 32) {{
-            const bool is_eq = (efcid < ne);
-            const bool is_fr = (!is_eq && efcid < ne + nf);
-            const bool is_ell = (etype_w[efcid] == kCtElliptic);
-            const float ja = read_ja(efcid);
-            const float d = read_D(efcid);
-            float f_val = 0.0f;
-            int st = kStSat;
-
-            if (is_ell) {{
-                const int conid = eid_w[efcid];
-                if (conid >= 0 && conid < nacon_clamped) {{
-                    const int efcid0 = args.contact_efc_addr[static_cast<size_t>(conid) * s0_cea + 0];
-                    if (efcid0 >= 0) {{
-                        const int dim = args.contact_dim[conid];
-                        const float* __restrict__ fric = args.contact_friction + static_cast<size_t>(conid) * 5;
-                        const float ja0 = read_ja(efcid0);
-                        const float d0 = read_D(efcid0);
-                        const float mu = fric[0] * impratio_invsqrt;
-                        float TT = 0.0f, ufricj = 0.0f;
-                        bool valid = true;
-                        for (int j = 1; j < dim; ++j) {{
-                            const int efcidj = args.contact_efc_addr[static_cast<size_t>(conid) * s0_cea + j];
-                            if (efcidj < 0) {{ valid = false; break; }}
-                            const float fj = fric[j - 1];
-                            const float uj = read_ja(efcidj) * fj;
-                            TT += uj * uj;
-                            if (efcid == efcidj) ufricj = uj * fj;
-                        }}
-                        if (valid) {{
-                            const float N = ja0 * mu;
-                            const float T = (TT <= 0.0f) ? 0.0f : sqrtf(TT);
-                            if (N >= mu * T || (T <= 0.0f && N >= 0.0f)) {{
-                                f_val = 0.0f; st = kStSat;
-                            }} else if (mu * N + T <= 0.0f || (T <= 0.0f && N < 0.0f)) {{
-                                f_val = -d * ja; st = kStQuad;
-                            }} else {{
-                                const float dm = ps_safe_div(d0, mu * mu * (1.0f + mu * mu));
-                                const float fn = -dm * (N - mu * T) * mu;
-                                f_val = (efcid == efcid0) ? fn : (-ps_safe_div(fn, T) * ufricj);
-                                st = kStCone;
-                            }}
-                        }}
-                    }}
-                }}
-            }} else if (is_eq) {{
-                f_val = -d * ja; st = kStQuad;
-            }} else if (is_fr) {{
-                const float fl = fl_w[efcid];
-                const float rf = ps_safe_div(fl, d);
-                if (ja <= -rf) {{ f_val = fl; st = kStLneg; }}
-                else if (ja >= rf) {{ f_val = -fl; st = kStLpos; }}
-                else {{ f_val = -d * ja; st = kStQuad; }}
-            }} else {{
-                if (ja < 0.0f) {{ f_val = -d * ja; st = kStQuad; }}
-            }}
-            force_w[efcid] = f_val;
-            state_w[efcid] = st;
-        }}
-        ps_wave_barrier();
-
-        // Init qfrc_constraint = J^T @ force, grad = Ma - qfrc_smooth - qfrc_constraint
-        float qf0 = 0.0f, qf1 = 0.0f;
-        for (int efcid = 0; efcid < nefc; ++efcid) {{
-            const float f_val = force_w[efcid];
-            if (f_val == 0.0f) continue;
-            const float* __restrict__ J_row = J_w + static_cast<size_t>(efcid) * s1_J;
-            if (has0) qf0 += J_row[lane] * f_val;
-            if (has1) qf1 += J_row[lane + 32] * f_val;
-        }}
-        const float* __restrict__ qs_w = args.qfrc_smooth + uw * static_cast<size_t>(args.s0_qfrc_smooth);
-        float* __restrict__ qfrc_w = args.qfrc_constraint + uw * static_cast<size_t>(args.s0_qfrc_constraint);
-        float* __restrict__ grad_w = args.grad + uw * static_cast<size_t>(args.s0_grad);
-        float g0 = 0.0f, g1 = 0.0f;
-        if (has0) {{
-            qfrc_w[lane] = qf0;
-            g0 = (ma0 - qs_w[lane]) - qf0;
-            grad_w[lane] = g0;
-        }}
-        if (has1) {{
-            qfrc_w[lane + 32] = qf1;
-            g1 = (ma1 - qs_w[lane + 32]) - qf1;
-            grad_w[lane + 32] = g1;
-        }}
-
-        // Init H_tri in lds_stage[wave]
-        float* __restrict__ H_tri = lds_stage[wave];
-        for (int e = lane; e < kTriEntries; e += 32) H_tri[e] = 0.0f;
-        ps_wave_barrier();
-        for (int ec = lane; ec < args.nC; ec += 32) {{
-            const int r = args.M_colind[ec];
-            const int c = args.M_hinit_i[ec];
-            H_tri[((c * (c + 1)) >> 1) + r] = M_w[ec];
-        }}
-        for (int dof = kNv + lane; dof < kTileSize; dof += 32) {{
-            H_tri[((dof * (dof + 1)) >> 1) + dof] = 1.0f;
-        }}
-        ps_wave_barrier();
-
-        if constexpr (kNv <= 32) {{
-            int q_b = 0;
-            float q_d[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
-            float q_j[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
-            auto flush_q = [&]() {{
-                if (q_b == 0) return;
-                for (int base = 0; base < kTriNv; base += 32) {{
-                    const int entry = base + lane;
-                    const int clamped = (entry < kTriNv) ? entry : 0;
-                    const int col = wp::hip_inc_tri_c(clamped);
-                    const int row = clamped - ((col * (col + 1)) >> 1);
-                    float delta = q_d[0] * __shfl(q_j[0], row, 32) * __shfl(q_j[0], col, 32);
-                    if (q_b > 1) delta += q_d[1] * __shfl(q_j[1], row, 32) * __shfl(q_j[1], col, 32);
-                    if (q_b > 2) delta += q_d[2] * __shfl(q_j[2], row, 32) * __shfl(q_j[2], col, 32);
-                    if (q_b > 3) delta += q_d[3] * __shfl(q_j[3], row, 32) * __shfl(q_j[3], col, 32);
-                    if (entry < kTriNv && delta != 0.0f) H_tri[entry] += delta;
-                }}
-                q_b = 0;
-            }};
-            for (int efcid = 0; efcid < nefc; ++efcid) {{
-                const int st = state_w[efcid];
-                if (st == kStQuad) {{
-                    const float d = read_D(efcid);
-                    if (d != 0.0f) {{
-                        q_d[q_b] = d;
-                        q_j[q_b] = has0 ? J_w[static_cast<size_t>(efcid) * s1_J + lane] : 0.0f;
-                        ++q_b;
-                        if (q_b == 4) flush_q();
-                    }}
-                }} else if (st == kStCone) {{
-                    const int conid = eid_w[efcid];
-                    const int efcid0 = args.contact_efc_addr[static_cast<size_t>(conid) * s0_cea + 0];
-                    if (efcid != efcid0) continue;
-                    flush_q();
-                    const int dim = args.contact_dim[conid];
-                    const float* __restrict__ fric = args.contact_friction + static_cast<size_t>(conid) * 5;
-                    const float d0 = read_D(efcid0);
-                    const float mu = fric[0] * impratio_invsqrt;
-                    const float mu2 = mu * mu;
-                    const float dm = ps_safe_div(d0, mu2 * (1.0f + mu2));
-                    if (dm == 0.0f) continue;
-                    const float n_val = read_ja(efcid0) * mu;
-                    float uhat[6] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
-                    int rows[6] = {{efcid0, efcid0, efcid0, efcid0, efcid0, efcid0}};
-                    float tt = 0.0f;
-                    for (int d = 1; d < dim; ++d) {{
-                        const int r_d = args.contact_efc_addr[static_cast<size_t>(conid) * s0_cea + d];
-                        rows[d] = r_d;
-                        if (r_d >= 0 && r_d < nefc) {{
-                            const float uj = read_ja(r_d) * fric[d - 1];
-                            uhat[d] = uj;
-                            tt += uj * uj;
-                        }}
-                    }}
-                    const float t = fmaxf(sqrtf(tt), kMjMinval);
-                    const float inv_t = ps_safe_div(1.0f, t);
-                    for (int d = 1; d < dim; ++d) uhat[d] *= inv_t;
-                    const float mu_n_over_t = mu * n_val * inv_t;
-                    const float tangent_diag = mu2 - mu_n_over_t;
-                    const float z0 = has0 ? (mu * J_w[static_cast<size_t>(efcid0) * s1_J + lane]) : 0.0f;
-                    float zd[5] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
-                    float proj = 0.0f;
-                    for (int d = 1; d < dim; ++d) {{
-                        if (rows[d] >= 0 && rows[d] < nefc) {{
-                            const float v = has0 ? (fric[d - 1] * J_w[static_cast<size_t>(rows[d]) * s1_J + lane]) : 0.0f;
-                            zd[d - 1] = v;
-                            proj += uhat[d] * v;
-                        }}
-                    }}
-                    for (int base = 0; base < kTriNv; base += 32) {{
-                        const int entry = base + lane;
-                        const int clamped = (entry < kTriNv) ? entry : 0;
-                        const int col = wp::hip_inc_tri_c(clamped);
-                        const int row = clamped - ((col * (col + 1)) >> 1);
-                        const float z0_r = __shfl(z0, row, 32);
-                        const float z0_c = __shfl(z0, col, 32);
-                        const float p_r = __shfl(proj, row, 32);
-                        const float p_c = __shfl(proj, col, 32);
-                        float tdot = 0.0f;
-                        for (int d = 1; d < dim; ++d) tdot += __shfl(zd[d - 1], row, 32) * __shfl(zd[d - 1], col, 32);
-                        const float hval = dm * (z0_r * z0_c - mu * (z0_r * p_c + z0_c * p_r) + mu_n_over_t * p_r * p_c + tangent_diag * tdot);
-                        if (entry < kTriNv && hval != 0.0f) H_tri[entry] += hval;
-                    }}
-                }}
-            }}
-            flush_q();
-        }} else {{
-            for (int efcid = 0; efcid < nefc; ++efcid) {{
-                const int st = state_w[efcid];
-                if (st == kStQuad) {{
-                    const float d = read_D(efcid);
-                    if (d == 0.0f) continue;
-                    const float* __restrict__ J_row = J_w + static_cast<size_t>(efcid) * s1_J;
-                    if (has0) lds_buf[wave][lane] = J_row[lane];
-                    if (has1) lds_buf[wave][lane + 32] = J_row[lane + 32];
-                    ps_wave_barrier();
-                    for (int entry = lane; entry < kTriNv; entry += 32) {{
-                        const int col = ps_tri_col(entry);
-                        const int row = entry - ((col * (col + 1)) >> 1);
-                        const float delta = d * lds_buf[wave][row] * lds_buf[wave][col];
-                        if (delta != 0.0f) H_tri[entry] += delta;
-                    }}
-                    ps_wave_barrier();
-                }} else if (st == kStCone) {{
-                    const int conid = eid_w[efcid];
-                    const int efcid0 = args.contact_efc_addr[static_cast<size_t>(conid) * s0_cea + 0];
-                    if (efcid != efcid0) continue;
-                    const int dim = args.contact_dim[conid];
-                    const float* __restrict__ fric = args.contact_friction + static_cast<size_t>(conid) * 5;
-                    const float d0 = read_D(efcid0);
-                    const float mu = fric[0] * impratio_invsqrt;
-                    const float mu2 = mu * mu;
-                    const float dm = ps_safe_div(d0, mu2 * (1.0f + mu2));
-                    if (dm == 0.0f) continue;
-                    const float n_val = read_ja(efcid0) * mu;
-                    float uhat[6] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
-                    int rows[6] = {{efcid0, efcid0, efcid0, efcid0, efcid0, efcid0}};
-                    float tt = 0.0f;
-                    for (int d = 1; d < dim; ++d) {{
-                        const int r_d = args.contact_efc_addr[static_cast<size_t>(conid) * s0_cea + d];
-                        rows[d] = r_d;
-                        if (r_d >= 0 && r_d < nefc) {{
-                            const float uj = read_ja(r_d) * fric[d - 1];
-                            uhat[d] = uj;
-                            tt += uj * uj;
-                        }}
-                    }}
-                    const float t = fmaxf(sqrtf(tt), kMjMinval);
-                    const float inv_t = ps_safe_div(1.0f, t);
-                    for (int d = 1; d < dim; ++d) uhat[d] *= inv_t;
-                    const float mu_n_over_t = mu * n_val * inv_t;
-                    const float tangent_diag = mu2 - mu_n_over_t;
-                    for (int entry = lane; entry < kTriNv; entry += 32) {{
-                        const int col = ps_tri_col(entry);
-                        const int row = entry - ((col * (col + 1)) >> 1);
-                        const float z0_r = mu * J_w[static_cast<size_t>(efcid0) * s1_J + row];
-                        const float z0_c = mu * J_w[static_cast<size_t>(efcid0) * s1_J + col];
-                        float p_r = 0.0f, p_c = 0.0f, tdot = 0.0f;
-                        for (int d = 1; d < dim; ++d) {{
-                            if (rows[d] >= 0 && rows[d] < nefc) {{
-                                const float z_r = fric[d - 1] * J_w[static_cast<size_t>(rows[d]) * s1_J + row];
-                                const float z_c = fric[d - 1] * J_w[static_cast<size_t>(rows[d]) * s1_J + col];
-                                p_r += uhat[d] * z_r;
-                                p_c += uhat[d] * z_c;
-                                tdot += z_r * z_c;
-                            }}
-                        }}
-                        const float hval = dm * (z0_r * z0_c - mu * (z0_r * p_c + z0_c * p_r) + mu_n_over_t * p_r * p_c + tangent_diag * tdot);
-                        if (hval != 0.0f) H_tri[entry] += hval;
-                    }}
-                }}
-            }}
-        }}
-        ps_wave_barrier();
-
-        float sol0 = g0, sol1 = g1;
-        auto load_tri_init = [&](int row, int col) -> float {{
-            const int r_i = kUpper ? col : row;
-            const int c_i = kUpper ? row : col;
-            if (static_cast<unsigned int>(r_i) >= static_cast<unsigned int>(kTileSize)
-                || static_cast<unsigned int>(c_i) >= static_cast<unsigned int>(kTileSize)) {{
-                return 0.0f;
-            }}
-            const int lo = (r_i < c_i) ? r_i : c_i;
-            const int hi = (r_i < c_i) ? c_i : r_i;
-            return H_tri[((hi * (hi + 1)) >> 1) + lo];
-        }};
-        auto noop_store_init = [](const float*, const float*, const float*) {{}};
-        wp::hip_wave32_cholesky_solve_reg_core<kTileSize, kUpper>(sol0, sol1, load_tri_init, noop_store_init);
-        const float ss0 = (lane < kTileSize) ? (sol0 * sol0) : 0.0f;
-        const float ss1 = (kTileSize > 32 && (lane + 32) < kTileSize) ? (sol1 * sol1) : 0.0f;
-        search_dot = ps_wave_sum_f32(ss0 + ss1);
-        s0 = -sol0;
-        s1 = -sol1;
+        mul_m_from_lds(ma0, ma1);
         niter = args.solver_niter[w];
-        if (has0) lds_buf[wave][lane] = s0;
-        if (has1) lds_buf[wave][lane + 32] = s1;
-        ps_wave_barrier();
-    }} else if constexpr (kFuseInit && kIsCompact && kIsSparse) {{
-        const bool is_done = (args.done[w] != 0);
-        if (lane == 0) {{
-            args.search_unchanged[w] = 0;
-            if (w == 0) *args.nsolving = 0;
-        }}
-        if (is_done && nefc == 0) return;
-
-        const float* __restrict__ qacc_w = args.qacc + uw * static_cast<size_t>(args.s0_qacc);
-        if (has0) lds_buf[wave][lane] = qacc_w[lane];
-        if (has1) lds_buf[wave][lane + 32] = qacc_w[lane + 32];
-        ps_wave_barrier();
-
-        // Init 1: Jaref = J_full @ qacc_compact - aref (unconditional since skip=zeros)
-        const wp::int32* __restrict__ rownnz_w = args.efc_J_rownnz + uw * static_cast<size_t>(args.s0_rownnz);
-        const wp::int32* __restrict__ rowadr_w = args.efc_J_rowadr + uw * static_cast<size_t>(args.s0_rowadr);
-        const wp::int32* __restrict__ colind_w = args.efc_J_colind + uw * static_cast<size_t>(args.s0_colind);
-        const float* __restrict__ J_w = args.efc_J + uw * static_cast<size_t>(args.s0_J);
-        const float* __restrict__ aref_w = args.efc_aref + uw * static_cast<size_t>(args.s0_aref);
-        const float* __restrict__ D_w = args.efc_D + uw * static_cast<size_t>(args.s0_D);
-        float* __restrict__ Jaref_w = args.Jaref + uw * static_cast<size_t>(args.s0_Jaref);
-        float* __restrict__ force_w = args.efc_force + uw * static_cast<size_t>(args.s0_efc_force);
-        wp::int32* __restrict__ state_w = args.efc_state + uw * static_cast<size_t>(args.s0_efc_state);
-
-        for (int efcid = lane; efcid < nefc; efcid += 32) {{
-            const int rnnz = rownnz_w[efcid];
-            const int radr = rowadr_w[efcid];
-            float ja = 0.0f;
-            for (int i = 0; i < rnnz; ++i) {{
-                const int sid = radr + i;
-                const int col = dof_cdof_w[colind_w[sid]];
-                if (col >= 0) ja += J_w[sid] * lds_buf[wave][col];
-            }}
-            ja -= aref_w[efcid];
-            if (is_done || !use_rc) {{
-                Jaref_w[efcid] = ja;
-            }} else {{
-                lds_D[wave][efcid] = D_w[efcid];
-                lds_ja[wave][efcid] = ja;
-            }}
-        }}
-        if (is_done) return;
-        ps_wave_barrier();
-
-        // Init 2: Ma = M_full @ qacc_compact (kept hot in ma0/ma1 registers)
-        const float* __restrict__ M_w = args.M_in + uw * static_cast<size_t>(args.s0_M);
-        if (has0) {{
-            float acc = 0.0f;
-            if (my_dof0 >= 0) {{
-                const int start = args.M_mulm_rowadr[my_dof0];
-                const int end = args.M_mulm_rowadr[my_dof0 + 1];
-#pragma clang loop unroll_count(4)
-                for (int k = start; k < end; ++k) {{
-                    const wp::uint64 ent = args.M_mulm_entry[k];
-                    const int cj = dof_cdof_w[static_cast<int>(ent)];
-                    if (cj >= 0) acc += M_w[static_cast<int>(ent >> 32ull)] * lds_buf[wave][cj];
-                }}
-            }}
-            ma0 = acc;
-        }}
-        if (has1) {{
-            float acc = 0.0f;
-            if (my_dof1 >= 0) {{
-                const int start = args.M_mulm_rowadr[my_dof1];
-                const int end = args.M_mulm_rowadr[my_dof1 + 1];
-#pragma clang loop unroll_count(4)
-                for (int k = start; k < end; ++k) {{
-                    const wp::uint64 ent = args.M_mulm_entry[k];
-                    const int cj = dof_cdof_w[static_cast<int>(ent)];
-                    if (cj >= 0) acc += M_w[static_cast<int>(ent >> 32ull)] * lds_buf[wave][cj];
-                }}
-            }}
-            ma1 = acc;
-        }}
-
-        // Init 3: update_efc_elliptic
-        for (int efcid = lane; efcid < nefc; efcid += 32) {{
-            const bool is_eq = (efcid < ne);
-            const bool is_fr = (!is_eq && efcid < ne + nf);
-            const bool is_ell = (etype_w[efcid] == kCtElliptic);
-            const float ja = read_ja(efcid);
-            const float d = read_D(efcid);
-            float f_val = 0.0f;
-            int st = kStSat;
-
-            if (is_ell) {{
-                const int conid = eid_w[efcid];
-                if (conid >= 0 && conid < nacon_clamped) {{
-                    const int efcid0 = args.contact_efc_addr[static_cast<size_t>(conid) * s0_cea + 0];
-                    if (efcid0 >= 0) {{
-                        const int dim = args.contact_dim[conid];
-                        const float* __restrict__ fric = args.contact_friction + static_cast<size_t>(conid) * 5;
-                        const float ja0 = read_ja(efcid0);
-                        const float d0 = read_D(efcid0);
-                        const float mu = fric[0] * impratio_invsqrt;
-                        float TT = 0.0f, ufricj = 0.0f;
-                        bool valid = true;
-                        for (int j = 1; j < dim; ++j) {{
-                            const int efcidj = args.contact_efc_addr[static_cast<size_t>(conid) * s0_cea + j];
-                            if (efcidj < 0) {{ valid = false; break; }}
-                            const float fj = fric[j - 1];
-                            const float uj = read_ja(efcidj) * fj;
-                            TT += uj * uj;
-                            if (efcid == efcidj) ufricj = uj * fj;
-                        }}
-                        if (valid) {{
-                            const float N = ja0 * mu;
-                            const float T = (TT <= 0.0f) ? 0.0f : sqrtf(TT);
-                            if (N >= mu * T || (T <= 0.0f && N >= 0.0f)) {{
-                                f_val = 0.0f; st = kStSat;
-                            }} else if (mu * N + T <= 0.0f || (T <= 0.0f && N < 0.0f)) {{
-                                f_val = -d * ja; st = kStQuad;
-                            }} else {{
-                                const float dm = ps_safe_div(d0, mu * mu * (1.0f + mu * mu));
-                                const float fn = -dm * (N - mu * T) * mu;
-                                f_val = (efcid == efcid0) ? fn : (-ps_safe_div(fn, T) * ufricj);
-                                st = kStCone;
-                            }}
-                        }}
-                    }}
-                }}
-            }} else if (is_eq) {{
-                f_val = -d * ja; st = kStQuad;
-            }} else if (is_fr) {{
-                const float fl = fl_w[efcid];
-                const float rf = ps_safe_div(fl, d);
-                if (ja <= -rf) {{ f_val = fl; st = kStLneg; }}
-                else if (ja >= rf) {{ f_val = -fl; st = kStLpos; }}
-                else {{ f_val = -d * ja; st = kStQuad; }}
-            }} else {{
-                if (ja < 0.0f) {{ f_val = -d * ja; st = kStQuad; }}
-            }}
-            force_w[efcid] = f_val;
-            state_w[efcid] = st;
-        }}
-        ps_wave_barrier();
-
-        // Init 4: qfrc_constraint = J^T @ force (compact), grad = Ma - qfrc_smooth - qfrc_constraint
-        if (has0) lds_buf[wave][lane] = 0.0f;
-        if (has1) lds_buf[wave][lane + 32] = 0.0f;
-        ps_wave_barrier();
-        for (int efcid = lane; efcid < nefc; efcid += 32) {{
-            const float f_val = force_w[efcid];
-            if (f_val == 0.0f) continue;
-            const int rnnz = rownnz_w[efcid];
-            const int radr = rowadr_w[efcid];
-            for (int i = 0; i < rnnz; ++i) {{
-                const int sid = radr + i;
-                const int col = dof_cdof_w[colind_w[sid]];
-                if (static_cast<unsigned int>(col) < static_cast<unsigned int>(kNv)) {{
-                    ::atomicAdd(&lds_buf[wave][col], J_w[sid] * f_val);
-                }}
-            }}
-        }}
-        ps_wave_barrier();
-        const float qf0 = has0 ? lds_buf[wave][lane] : 0.0f;
-        const float qf1 = has1 ? lds_buf[wave][lane + 32] : 0.0f;
-        const float* __restrict__ qs_w = args.qfrc_smooth + uw * static_cast<size_t>(args.s0_qfrc_smooth);
-        float* __restrict__ qfrc_w = args.qfrc_constraint + uw * static_cast<size_t>(args.s0_qfrc_constraint);
-        float* __restrict__ grad_w = args.grad + uw * static_cast<size_t>(args.s0_grad);
-        float g0 = 0.0f, g1 = 0.0f;
-        if (has0) {{
-            qfrc_w[lane] = qf0;
-            g0 = (ma0 - qs_w[lane]) - qf0;
-            grad_w[lane] = g0;
-        }}
-        if (has1) {{
-            qfrc_w[lane + 32] = qf1;
-            g1 = (ma1 - qs_w[lane + 32]) - qf1;
-            grad_w[lane + 32] = g1;
-        }}
-
-        // Init 5: Compact sparse H_tri in lds_stage[wave] (ZERO global H traffic!)
-        float* __restrict__ H_tri = lds_stage[wave];
-        const wp::int32* __restrict__ fric_w = args.dof_frictionadr + uw * static_cast<size_t>(args.s0_dof_frictionadr);
-        const int s0_me = args.s0_M_elemid;
-        const int act_tri = (ncdof * (ncdof + 1)) >> 1;
-        for (int entry = lane; entry < act_tri; entry += 32) {{
-            const int col = ps_tri_col(entry);
-            const int row = entry - ((col * (col + 1)) >> 1);
-            const int dof_r = lds_cdof[wave][row];
-            const int dof_c = lds_cdof[wave][col];
-            float h = 0.0f;
-            if (dof_r >= 0 && dof_c >= 0) {{
-                const int elemid = args.M_elemid[dof_c * s0_me + dof_r];
-                if (elemid >= 0) h = M_w[elemid];
-                if (row == col && nf > 0) {{
-                    const int fefc = fric_w[dof_r];
-                    if (fefc >= 0 && state_w[fefc] == kStQuad) h += read_D(fefc);
-                }}
-            }}
-            H_tri[entry] = h;
-        }}
-        ps_wave_barrier();
-
-        const wp::int32* __restrict__ adr_w = args.efc_jtdaj_adr + uw * static_cast<size_t>(args.s0_jtdaj_adr);
-        const wp::int32* __restrict__ nrow_w = args.efc_jtdaj_nrow + uw * static_cast<size_t>(args.s0_jtdaj_nrow);
-        const int nblock = args.efc_jtdaj_nblock[w];
-        for (int grp = 0; grp < nblock; ++grp) {{
-            const int head_row = adr_w[grp];
-            const int block_rows = nrow_w[grp];
-            const int head_adr = rowadr_w[head_row];
-            const int support = rownnz_w[head_row];
-            const int n_entries = (support * (support + 1)) >> 1;
-            const bool is_cone = (state_w[head_row] == kStCone);
-            if (is_cone) {{
-                const int conid = eid_w[head_row];
-                const int condim = (kMaxCondim == 3) ? 3 : args.contact_dim[conid];
-                const float* __restrict__ fric = args.contact_friction + static_cast<size_t>(conid) * 5;
-                const float d0 = read_D(head_row);
-                const float mu = fric[0] * impratio_invsqrt;
-                const float mu2 = mu * mu;
-                const float dm = ps_safe_div(d0, mu2 * (1.0f + mu2));
-                if (dm != 0.0f) {{
-                    const float n_val = read_ja(head_row) * mu;
-                    float uhat[6] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
-                    float sc[6] = {{mu, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
-                    int radr[6] = {{head_adr, head_adr, head_adr, head_adr, head_adr, head_adr}};
-                    float tt = 0.0f;
-                    for (int d = 1; d < condim; ++d) {{
-                        if (d < block_rows) {{
-                            const float fsc = fric[d - 1];
-                            const float uj = read_ja(head_row + d) * fsc;
-                            uhat[d] = uj; sc[d] = fsc; radr[d] = head_adr + d * support; tt += uj * uj;
-                        }}
-                    }}
-                    const float t = fmaxf(sqrtf(tt), kMjMinval);
-                    const float inv_t = ps_safe_div(1.0f, t);
-                    for (int d = 1; d < condim; ++d) uhat[d] *= inv_t;
-                    const float mu_n_over_t = mu * n_val * inv_t;
-                    const float tangent_diag = mu2 - mu_n_over_t;
-                    for (int entry = lane; entry < n_entries; entry += 32) {{
-                        const int bc = ps_tri_col(entry);
-                        const int br = entry - ((bc * (bc + 1)) >> 1);
-                        const float z01 = sc[0] * J_w[radr[0] + br];
-                        const float z02 = sc[0] * J_w[radr[0] + bc];
-                        float p1 = 0.0f, p2 = 0.0f, tdot = 0.0f;
-                        for (int d = 1; d < condim; ++d) {{
-                            const float z1 = sc[d] * J_w[radr[d] + br];
-                            const float z2 = sc[d] * J_w[radr[d] + bc];
-                            p1 += uhat[d] * z1; p2 += uhat[d] * z2; tdot += z1 * z2;
-                        }}
-                        const float hval = dm * (z01 * z02 - mu * (z01 * p2 + z02 * p1) + mu_n_over_t * p1 * p2 + tangent_diag * tdot);
-                        if (hval != 0.0f) {{
-                            const int dr = dof_cdof_w[colind_w[head_adr + br]];
-                            const int dc = dof_cdof_w[colind_w[head_adr + bc]];
-                            if (dr >= 0 && dc >= 0 && dr < ncdof && dc < ncdof) {{
-                                const int r = (dr < dc) ? dr : dc;
-                                const int c = (dr < dc) ? dc : dr;
-                                ::atomicAdd(&H_tri[((c * (c + 1)) >> 1) + r], hval);
-                            }}
-                        }}
-                    }}
-                }}
-            }} else {{
-                for (int entry = lane; entry < n_entries; entry += 32) {{
-                    const int bc = ps_tri_col(entry);
-                    const int br = entry - ((bc * (bc + 1)) >> 1);
-                    float hval = 0.0f;
-                    for (int m = 0; m < block_rows; ++m) {{
-                        const int mrow = head_row + m;
-                        if (state_w[mrow] == kStQuad) {{
-                            const int madr = rowadr_w[mrow];
-                            hval += J_w[madr + br] * read_D(mrow) * J_w[madr + bc];
-                        }}
-                    }}
-                    if (hval != 0.0f) {{
-                        const int dr = dof_cdof_w[colind_w[head_adr + br]];
-                        const int dc = dof_cdof_w[colind_w[head_adr + bc]];
-                        if (dr >= 0 && dc >= 0 && dr < ncdof && dc < ncdof) {{
-                            const int r = (dr < dc) ? dr : dc;
-                            const int c = (dr < dc) ? dc : dr;
-                            ::atomicAdd(&H_tri[((c * (c + 1)) >> 1) + r], hval);
-                        }}
-                    }}
-                }}
-            }}
-        }}
-        ps_wave_barrier();
-
-        // Init 6: In-place LDS wave32 Cholesky solve over 0..ncdof-1
-        float sol0 = (lane < ncdof) ? g0 : 0.0f;
-        float sol1 = ((lane + 32) < ncdof) ? g1 : 0.0f;
-        const int base0 = (lane * (lane + 1)) >> 1;
-        const int base1 = ((lane + 32) * (lane + 33)) >> 1;
-        float inv_d0 = 1.0f, inv_d1 = 1.0f;
-        for (int k = 0; k < ncdof; ++k) {{
-            const int base_k = (k * (k + 1)) >> 1;
-            float v0 = (lane >= k && lane < ncdof) ? H_tri[base0 + k] : 0.0f;
-            float v1 = ((lane + 32) >= k && (lane + 32) < ncdof) ? H_tri[base1 + k] : 0.0f;
-            for (int p = 0; p < k; ++p) {{
-                const float l_kp = H_tri[base_k + p];
-                if (lane >= k && lane < ncdof) v0 -= H_tri[base0 + p] * l_kp;
-                if ((lane + 32) >= k && (lane + 32) < ncdof) v1 -= H_tri[base1 + p] * l_kp;
-            }}
-            const float diag_val = (k < 32) ? __shfl(v0, k, 32) : __shfl(v1, k - 32, 32);
-            const float diag = sqrtf(fmaxf(diag_val, 0.0f));
-            const float inv_d = (diag != 0.0f) ? (1.0f / diag) : 0.0f;
-            const float solve_inv_d = (diag != 0.0f) ? inv_d : 1.0f;
-            if (k < 32) {{
-                if (lane == k) {{ inv_d0 = solve_inv_d; H_tri[base0 + k] = diag; sol0 *= solve_inv_d; }}
-            }} else {{
-                if (lane == k - 32) {{ inv_d1 = solve_inv_d; H_tri[base1 + k] = diag; sol1 *= solve_inv_d; }}
-            }}
-            const float piv = (k < 32) ? __shfl(sol0, k, 32) : __shfl(sol1, k - 32, 32);
-            if (lane > k && lane < ncdof) {{ const float lik = v0 * inv_d; H_tri[base0 + k] = lik; sol0 -= lik * piv; }}
-            if ((lane + 32) > k && (lane + 32) < ncdof) {{ const float lik = v1 * inv_d; H_tri[base1 + k] = lik; sol1 -= lik * piv; }}
-            ps_wave_barrier();
-        }}
-        for (int i = ncdof - 1; i >= 0; --i) {{
-            float prod = 0.0f;
-            if (lane > i && lane < ncdof) prod += H_tri[base0 + i] * sol0;
-            if ((lane + 32) > i && (lane + 32) < ncdof) prod += H_tri[base1 + i] * sol1;
-            const float dot = ps_wave_sum_f32(prod);
-            if (i < 32) {{ if (lane == i) sol0 = (sol0 - dot) * inv_d0; }}
-            else {{ if (lane == i - 32) sol1 = (sol1 - dot) * inv_d1; }}
-        }}
-        search_dot = ps_wave_sum_f32(((lane < ncdof) ? sol0 * sol0 : 0.0f) + (((lane + 32) < ncdof) ? sol1 * sol1 : 0.0f));
-        s0 = -sol0;
-        s1 = -sol1;
-        niter = args.solver_niter[w];
-        if (has0) lds_buf[wave][lane] = s0;
-        if (has1) lds_buf[wave][lane + 32] = s1;
-        ps_wave_barrier();
     }} else {{
         if (args.done[w]) return;
 
@@ -5878,68 +5795,17 @@ extern "C" __launch_bounds__({block_dim}, 4) __global__ void {kernel_name}(Persi
     const float tol = args.opt_tol[w % args.opt_tol_len];
     const float ls_tol = args.opt_ls_tol[w % args.opt_ls_tol_len];
     const float scale = args.inertia_scale[w];
+    bool init_pass = kFuseInit;
 
     while (true) {{
+        float alpha = 0.0f;
+        float imp = 0.0f;
+
+        if (!init_pass) {{
         // -------------------------------------------------------------------
         // Stage 1: mul_m (mv = M @ search)
         // -------------------------------------------------------------------
-        {{
-            const float* __restrict__ M_w = args.M_in + uw * static_cast<size_t>(args.s0_M);
-            if constexpr (kIsCompact) {{
-                if (has0) {{
-                    float acc = 0.0f;
-                    if (my_dof0 >= 0) {{
-                        const int start = args.M_mulm_rowadr[my_dof0];
-                        const int end = args.M_mulm_rowadr[my_dof0 + 1];
-#pragma clang loop unroll_count(4)
-                        for (int k = start; k < end; ++k) {{
-                            const wp::uint64 ent = args.M_mulm_entry[k];
-                            const int cj = dof_cdof_w[static_cast<int>(ent)];
-                            if (cj >= 0) acc += M_w[static_cast<int>(ent >> 32ull)] * lds_buf[wave][cj];
-                        }}
-                    }}
-                    mv0 = acc;
-                }}
-                if (has1) {{
-                    float acc = 0.0f;
-                    if (my_dof1 >= 0) {{
-                        const int start = args.M_mulm_rowadr[my_dof1];
-                        const int end = args.M_mulm_rowadr[my_dof1 + 1];
-#pragma clang loop unroll_count(4)
-                        for (int k = start; k < end; ++k) {{
-                            const wp::uint64 ent = args.M_mulm_entry[k];
-                            const int cj = dof_cdof_w[static_cast<int>(ent)];
-                            if (cj >= 0) acc += M_w[static_cast<int>(ent >> 32ull)] * lds_buf[wave][cj];
-                        }}
-                    }}
-                    mv1 = acc;
-                }}
-            }} else {{
-                if (has0) {{
-                    const int start = args.M_mulm_rowadr[lane];
-                    const int end = args.M_mulm_rowadr[lane + 1];
-                    float acc = 0.0f;
-#pragma clang loop unroll_count(4)
-                    for (int k = start; k < end; ++k) {{
-                        const wp::uint64 ent = args.M_mulm_entry[k];
-                        acc += M_w[static_cast<int>(ent >> 32ull)] * lds_buf[wave][static_cast<int>(ent)];
-                    }}
-                    mv0 = acc;
-                }}
-                if (has1) {{
-                    const int dof = lane + 32;
-                    const int start = args.M_mulm_rowadr[dof];
-                    const int end = args.M_mulm_rowadr[dof + 1];
-                    float acc = 0.0f;
-#pragma clang loop unroll_count(4)
-                    for (int k = start; k < end; ++k) {{
-                        const wp::uint64 ent = args.M_mulm_entry[k];
-                        acc += M_w[static_cast<int>(ent >> 32ull)] * lds_buf[wave][static_cast<int>(ent)];
-                    }}
-                    mv1 = acc;
-                }}
-            }}
-        }}
+        mul_m_from_lds(mv0, mv1);
 
         // -------------------------------------------------------------------
         // Stage 2: Elliptic Linesearch (FUSE_JV=True, INCREMENTAL=False)
@@ -5950,6 +5816,7 @@ extern "C" __launch_bounds__({block_dim}, 4) __global__ void {kernel_name}(Persi
             const wp::int32* __restrict__ colind_w = args.efc_J_colind + uw * static_cast<size_t>(args.s0_colind);
             const float* __restrict__ J_w = args.efc_J + uw * static_cast<size_t>(args.s0_J);
             if (use_rc) {{
+                float* __restrict__ jv_w = kUnionJv ? (args.jv + uw * static_cast<size_t>(args.s0_jv)) : nullptr;
                 for (int efcid = lane; efcid < nefc; efcid += 32) {{
                     const int rnnz = rownnz_w[efcid];
                     const int radr = rowadr_w[efcid];
@@ -5957,13 +5824,18 @@ extern "C" __launch_bounds__({block_dim}, 4) __global__ void {kernel_name}(Persi
                     for (int i = 0; i < rnnz; ++i) {{
                         const int sid = radr + i;
                         if constexpr (kIsCompact) {{
-                            const int col = dof_cdof_w[colind_w[sid]];
+                            const int col = read_dof_cdof(colind_w[sid]);
                             if (col >= 0) jv += J_w[sid] * lds_buf[wave][col];
                         }} else {{
                             jv += J_w[sid] * lds_buf[wave][colind_w[sid]];
                         }}
                     }}
-                    lds_jv[wave][efcid] = jv;
+                    if constexpr (kUnionJv) {{
+                        lds_stage[wave][kJvOff + efcid] = jv;
+                        jv_w[efcid] = jv;
+                    }} else {{
+                        lds_jv[wave][efcid] = jv;
+                    }}
                 }}
                 ps_wave_barrier();
             }} else {{
@@ -5976,7 +5848,7 @@ extern "C" __launch_bounds__({block_dim}, 4) __global__ void {kernel_name}(Persi
                         for (int i = 0; i < rnnz; ++i) {{
                             const int sid = radr + i;
                             if constexpr (kIsCompact) {{
-                                const int col = dof_cdof_w[colind_w[sid]];
+                                const int col = read_dof_cdof(colind_w[sid]);
                                 if (col >= 0) jv += J_w[sid] * lds_buf[wave][col];
                             }} else {{
                                 jv += J_w[sid] * lds_buf[wave][colind_w[sid]];
@@ -5991,12 +5863,18 @@ extern "C" __launch_bounds__({block_dim}, 4) __global__ void {kernel_name}(Persi
             const float* __restrict__ J_w = args.efc_J + uw * static_cast<size_t>(args.s0_J);
             const size_t s1_J = static_cast<size_t>(args.s1_J);
             if (use_rc) {{
+                float* __restrict__ jv_w = kUnionJv ? (args.jv + uw * static_cast<size_t>(args.s0_jv)) : nullptr;
                 for (int efcid = lane; efcid < nefc; efcid += 32) {{
                     const float* __restrict__ J_row = J_w + static_cast<size_t>(efcid) * s1_J;
                     float jv = 0.0f;
 #pragma clang loop unroll_count(4)
                     for (int i = 0; i < kNv; ++i) jv += J_row[i] * lds_buf[wave][i];
-                    lds_jv[wave][efcid] = jv;
+                    if constexpr (kUnionJv) {{
+                        lds_stage[wave][kJvOff + efcid] = jv;
+                        jv_w[efcid] = jv;
+                    }} else {{
+                        lds_jv[wave][efcid] = jv;
+                    }}
                 }}
                 ps_wave_barrier();
             }} else {{
@@ -6054,28 +5932,32 @@ extern "C" __launch_bounds__({block_dim}, 4) __global__ void {kernel_name}(Persi
                 float u_tan[5] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
                 float v_tan[5] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
                 float uu = 0.0f, uv = 0.0f, vv = 0.0f, det = 0.0f;
-                for (int j = 1; j < dim; ++j) {{
-                    const int efcidj = args.contact_efc_addr[static_cast<size_t>(conid) * s0_cea + j];
-                    if (efcidj >= 0) {{
-                        const float jvj = read_jv(efcidj);
-                        const float jaj = read_ja(efcidj);
-                        const float dj = read_D(efcidj);
-                        const float DJj = dj * jaj;
-                        qx += 0.5f * jaj * DJj;
-                        qy += jvj * DJj;
-                        qz += 0.5f * jvj * dj * jvj;
-                        const float fj = fric[j - 1];
-                        const float uj = jaj * fj;
-                        const float vj = jvj * fj;
-                        for (int k = 0; k < j - 1; ++k) {{
-                            const float djk = uj * v_tan[k] - u_tan[k] * vj;
-                            det += djk * djk;
+#pragma unroll
+                for (int j = 1; j < kMaxCondim; ++j) {{
+                    if (j < dim) {{
+                        const int efcidj = args.contact_efc_addr[static_cast<size_t>(conid) * s0_cea + j];
+                        if (efcidj >= 0) {{
+                            const float jvj = read_jv(efcidj);
+                            const float jaj = read_ja(efcidj);
+                            const float dj = read_D(efcidj);
+                            const float DJj = dj * jaj;
+                            qx += 0.5f * jaj * DJj;
+                            qy += jvj * DJj;
+                            qz += 0.5f * jvj * dj * jvj;
+                            const float fj = fric[j - 1];
+                            const float uj = jaj * fj;
+                            const float vj = jvj * fj;
+#pragma unroll
+                            for (int k = 0; k < j - 1; ++k) {{
+                                const float djk = uj * v_tan[k] - u_tan[k] * vj;
+                                det += djk * djk;
+                            }}
+                            u_tan[j - 1] = uj;
+                            v_tan[j - 1] = vj;
+                            uu += uj * uj;
+                            uv += uj * vj;
+                            vv += vj * vj;
                         }}
-                        u_tan[j - 1] = uj;
-                        v_tan[j - 1] = vj;
-                        uu += uj * uj;
-                        uv += uj * vj;
-                        vv += vj * vj;
                     }}
                 }}
                 float v_norm = 0.0f, u_par = 0.0f, u_perp_sq = uu;
@@ -6086,7 +5968,7 @@ extern "C" __launch_bounds__({block_dim}, 4) __global__ void {kernel_name}(Persi
                 }}
                 const float mu2 = mu * mu;
                 const float dm = d0 / (mu2 * (1.0f + mu2));
-                if (slot < kMaxLdsContacts) {{
+                if (slot < kStageEcCap) {{
                     const float uu0 = u_par * u_par + u_perp_sq;
                     const float T0_pre = (uu0 > 0.0f) ? sqrtf(uu0) : 0.0f;
                     float* __restrict__ dst = &lds_stage[wave][slot * 11];
@@ -6105,7 +5987,7 @@ extern "C" __launch_bounds__({block_dim}, 4) __global__ void {kernel_name}(Persi
             }}
         }}
         has_non_ell = (__ballot(has_non_ell) != 0u);
-        const bool ec_in_lds = (n_ec <= kMaxLdsContacts);
+        const bool ec_in_lds = (n_ec <= kStageEcCap);
         if (!ec_in_lds) {{
             // Spill LDS contacts into quad_w only on rare overflow (> kMaxLdsContacts contacts/world).
             for (int efcid = lane; efcid < nefc; efcid += 32) {{
@@ -6125,16 +6007,20 @@ extern "C" __launch_bounds__({block_dim}, 4) __global__ void {kernel_name}(Persi
                             const float mu = fric[0] * impratio_invsqrt;
                             const float u0 = ja0 * mu, v0 = jv0 * mu;
                             float u_tan[5] = {{0}}, v_tan[5] = {{0}}, uu = 0.0f, uv = 0.0f, vv = 0.0f, det = 0.0f;
-                            for (int j = 1; j < dim; ++j) {{
-                                const int efcidj = args.contact_efc_addr[static_cast<size_t>(conid) * s0_cea + j];
-                                if (efcidj >= 0) {{
-                                    const float jvj = read_jv(efcidj), jaj = read_ja(efcidj), dj = read_D(efcidj);
-                                    const float DJj = dj * jaj;
-                                    qx += 0.5f * jaj * DJj; qy += jvj * DJj; qz += 0.5f * jvj * dj * jvj;
-                                    const float fj = fric[j - 1], uj = jaj * fj, vj = jvj * fj;
-                                    for (int k = 0; k < j - 1; ++k) {{ float djk = uj * v_tan[k] - u_tan[k] * vj; det += djk * djk; }}
-                                    u_tan[j - 1] = uj; v_tan[j - 1] = vj;
-                                    uu += uj * uj; uv += uj * vj; vv += vj * vj;
+#pragma unroll
+                            for (int j = 1; j < kMaxCondim; ++j) {{
+                                if (j < dim) {{
+                                    const int efcidj = args.contact_efc_addr[static_cast<size_t>(conid) * s0_cea + j];
+                                    if (efcidj >= 0) {{
+                                        const float jvj = read_jv(efcidj), jaj = read_ja(efcidj), dj = read_D(efcidj);
+                                        const float DJj = dj * jaj;
+                                        qx += 0.5f * jaj * DJj; qy += jvj * DJj; qz += 0.5f * jvj * dj * jvj;
+                                        const float fj = fric[j - 1], uj = jaj * fj, vj = jvj * fj;
+#pragma unroll
+                                        for (int k = 0; k < j - 1; ++k) {{ float djk = uj * v_tan[k] - u_tan[k] * vj; det += djk * djk; }}
+                                        u_tan[j - 1] = uj; v_tan[j - 1] = vj;
+                                        uu += uj * uj; uv += uj * vj; vv += vj * vj;
+                                    }}
                                 }}
                             }}
                             float v_norm = 0.0f, u_par = 0.0f, u_perp_sq = uu;
@@ -6216,8 +6102,8 @@ extern "C" __launch_bounds__({block_dim}, 4) __global__ void {kernel_name}(Persi
         const float q1_abs = sqrtf(2.0f * fmaxf(r0, 0.0f) * fmaxf(r2, 0.0f)) + fabsf(qg1);
         const float gtol_accept = fmaxf(gtol, kAlphaNoiseEps * q1_abs);
 
-        float alpha = 0.0f;
-        float imp = 0.0f;
+        alpha = 0.0f;
+        imp = 0.0f;
         bool ls_converged = (fabsf(p0.y) < kAlphaNoiseEps * q1_abs);
         const float lo_alpha_in = -ps_safe_div(p0.y, p0.z);
         Vec3f lo_in(0.0f, 0.0f, 0.0f);
@@ -6395,7 +6281,7 @@ extern "C" __launch_bounds__({block_dim}, 4) __global__ void {kernel_name}(Persi
         ma1 += alpha * mv1;
         if (use_rc) {{
             for (int efcid = lane; efcid < nefc; efcid += 32) {{
-                lds_ja[wave][efcid] += alpha * lds_jv[wave][efcid];
+                lds_ja[wave][efcid] += alpha * read_jv(efcid);
             }}
             ps_wave_barrier();
         }} else {{
@@ -6412,6 +6298,7 @@ extern "C" __launch_bounds__({block_dim}, 4) __global__ void {kernel_name}(Persi
         if (!ls_converged && lane == 0) {{
             ::atomicOr(&args.overflow[w], args.overflow_ls_bit);
         }}
+        }}  // if (!init_pass)
 
         // -------------------------------------------------------------------
         // Stage 3: update_efc_elliptic + qfrc_constraint + grad + grad_dot
@@ -6432,24 +6319,30 @@ extern "C" __launch_bounds__({block_dim}, 4) __global__ void {kernel_name}(Persi
                 if (conid >= 0 && conid < nacon_clamped) {{
                     const int efcid0 = args.contact_efc_addr[static_cast<size_t>(conid) * s0_cea + 0];
                     if (efcid0 >= 0) {{
-                        const int dim = args.contact_dim[conid];
+                        const int dim = (kMaxCondim == 3) ? 3 : args.contact_dim[conid];
                         const float* __restrict__ fric = args.contact_friction + static_cast<size_t>(conid) * 5;
                         const float ja0 = read_ja(efcid0);
                         const float d0 = read_D(efcid0);
                         const float mu = fric[0] * impratio_invsqrt;
                         float TT = 0.0f, ufricj = 0.0f;
                         bool valid = true;
-                        for (int j = 1; j < dim; ++j) {{
-                            const int efcidj = args.contact_efc_addr[static_cast<size_t>(conid) * s0_cea + j];
-                            if (efcidj < 0) {{ valid = false; break; }}
-                            const float fj = fric[j - 1];
-                            const float uj = read_ja(efcidj) * fj;
-                            TT += uj * uj;
-                            if (efcid == efcidj) ufricj = uj * fj;
+#pragma unroll
+                        for (int j = 1; j < kMaxCondim; ++j) {{
+                            if (j < dim && valid) {{
+                                const int efcidj = args.contact_efc_addr[static_cast<size_t>(conid) * s0_cea + j];
+                                if (efcidj < 0) {{ valid = false; }}
+                                else {{
+                                    const float fj = fric[j - 1];
+                                    const float uj = read_ja(efcidj) * fj;
+                                    TT += uj * uj;
+                                    if (efcid == efcidj) ufricj = uj * fj;
+                                }}
+                            }}
                         }}
                         if (valid) {{
                             const float N = ja0 * mu;
-                            const float T = (TT <= 0.0f) ? 0.0f : sqrtf(TT);
+                            const float inv_T = (TT <= 0.0f) ? 0.0f : rsqrtf(TT);
+                            const float T = (TT <= 0.0f) ? 0.0f : (TT * inv_T);
                             if (N >= mu * T || (T <= 0.0f && N >= 0.0f)) {{
                                 f_val = 0.0f; st = kStSat;
                             }} else if (mu * N + T <= 0.0f || (T <= 0.0f && N < 0.0f)) {{
@@ -6457,7 +6350,7 @@ extern "C" __launch_bounds__({block_dim}, 4) __global__ void {kernel_name}(Persi
                             }} else {{
                                 const float dm = ps_safe_div(d0, mu * mu * (1.0f + mu * mu));
                                 const float fn = -dm * (N - mu * T) * mu;
-                                f_val = (efcid == efcid0) ? fn : (-ps_safe_div(fn, T) * ufricj);
+                                f_val = (efcid == efcid0) ? fn : (-(fn * inv_T) * ufricj);
                                 st = kStCone;
                             }}
                         }}
@@ -6481,6 +6374,8 @@ extern "C" __launch_bounds__({block_dim}, 4) __global__ void {kernel_name}(Persi
         ps_wave_barrier();
 
         float qf0 = 0.0f, qf1 = 0.0f;
+        float g0 = 0.0f, g1 = 0.0f, grad_dot = 0.0f;
+        constexpr bool kFuseDenseQfH = (!kIsSparse && kNv <= 32);
         if constexpr (kIsSparse) {{
             if (has0) lds_buf[wave][lane] = 0.0f;
             if (has1) lds_buf[wave][lane + 32] = 0.0f;
@@ -6496,7 +6391,7 @@ extern "C" __launch_bounds__({block_dim}, 4) __global__ void {kernel_name}(Persi
                 const int radr = rowadr_w[efcid];
                 for (int i = 0; i < rnnz; ++i) {{
                     const int sid = radr + i;
-                    const int col = kIsCompact ? dof_cdof_w[colind_w[sid]] : colind_w[sid];
+                    const int col = kIsCompact ? read_dof_cdof(colind_w[sid]) : colind_w[sid];
                     if (static_cast<unsigned int>(col) < static_cast<unsigned int>(kNv)) {{
                         ::atomicAdd(&lds_buf[wave][col], J_w[sid] * f_val);
                     }}
@@ -6505,7 +6400,7 @@ extern "C" __launch_bounds__({block_dim}, 4) __global__ void {kernel_name}(Persi
             ps_wave_barrier();
             if (has0) qf0 = lds_buf[wave][lane];
             if (has1) qf1 = lds_buf[wave][lane + 32];
-        }} else {{
+        }} else if constexpr (!kFuseDenseQfH) {{
             const float* __restrict__ J_w = args.efc_J + uw * static_cast<size_t>(args.s0_J);
             const size_t s1_J = static_cast<size_t>(args.s1_J);
             for (int efcid = 0; efcid < nefc; ++efcid) {{
@@ -6517,8 +6412,8 @@ extern "C" __launch_bounds__({block_dim}, 4) __global__ void {kernel_name}(Persi
             }}
         }}
 
-        float g0 = 0.0f, g1 = 0.0f, loc_gdot = 0.0f;
-        {{
+        if constexpr (!kFuseDenseQfH) {{
+            float loc_gdot = 0.0f;
             const float* __restrict__ qs_w = args.qfrc_smooth + uw * static_cast<size_t>(args.s0_qfrc_smooth);
             float* __restrict__ qfrc_w = args.qfrc_constraint + uw * static_cast<size_t>(args.s0_qfrc_constraint);
             float* __restrict__ grad_w = args.grad + uw * static_cast<size_t>(args.s0_grad);
@@ -6534,8 +6429,8 @@ extern "C" __launch_bounds__({block_dim}, 4) __global__ void {kernel_name}(Persi
                 grad_w[lane + 32] = g1;
                 loc_gdot += g1 * g1;
             }}
+            grad_dot = ps_wave_sum_f32(loc_gdot);
         }}
-        const float grad_dot = ps_wave_sum_f32(loc_gdot);
 
         // -------------------------------------------------------------------
         // Stage 4: Rebuild upper-triangle H = M + J^T D_eff J directly in lds_stage[wave]
@@ -6544,42 +6439,34 @@ extern "C" __launch_bounds__({block_dim}, 4) __global__ void {kernel_name}(Persi
         if constexpr (kIsSparse) {{
             const float* __restrict__ M_w = args.M_in + uw * static_cast<size_t>(args.s0_M);
             const wp::int32* __restrict__ fric_w = args.dof_frictionadr + uw * static_cast<size_t>(args.s0_dof_frictionadr);
-            const int s0_me = args.s0_M_elemid;
+            const int tri_len = kIsCompact ? ((ncdof * (ncdof + 1)) >> 1) : kTriEntries;
+            for (int e = lane; e < tri_len; e += 32) H_tri[e] = 0.0f;
+            ps_wave_barrier();
+
+            auto scatter_m_row = [&](int c_idx, int dof) {{
+                const int base_c = (c_idx * (c_idx + 1)) >> 1;
+                const int start = args.M_mulm_rowadr[dof];
+                const int end = args.M_mulm_rowadr[dof + 1];
+                for (int k = start; k < end; ++k) {{
+                    const wp::uint64 ent = args.M_mulm_entry[k];
+                    const int cj = kIsCompact ? read_dof_cdof(static_cast<int>(ent)) : static_cast<int>(ent);
+                    if (cj >= 0 && cj <= c_idx) {{
+                        H_tri[base_c + cj] = M_w[static_cast<int>(ent >> 32ull)];
+                    }}
+                }}
+                if (nf > 0) {{
+                    const int fefc = fric_w[dof];
+                    if (fefc >= 0 && state_w[fefc] == kStQuad) {{
+                        H_tri[base_c + c_idx] += read_D(fefc);
+                    }}
+                }}
+            }};
             if constexpr (kIsCompact) {{
-                const int act_tri = (ncdof * (ncdof + 1)) >> 1;
-                for (int entry = lane; entry < act_tri; entry += 32) {{
-                    const int col = ps_tri_col(entry);
-                    const int row = entry - ((col * (col + 1)) >> 1);
-                    const int dof_r = lds_cdof[wave][row];
-                    const int dof_c = lds_cdof[wave][col];
-                    float h = 0.0f;
-                    if (dof_r >= 0 && dof_c >= 0) {{
-                        const int elemid = args.M_elemid[dof_c * s0_me + dof_r];
-                        if (elemid >= 0) h = M_w[elemid];
-                        if (row == col && nf > 0) {{
-                            const int fefc = fric_w[dof_r];
-                            if (fefc >= 0 && state_w[fefc] == kStQuad) h += read_D(fefc);
-                        }}
-                    }}
-                    H_tri[entry] = h;
-                }}
+                if (lane < ncdof && my_dof0 >= 0) scatter_m_row(lane, my_dof0);
+                if ((lane + 32) < ncdof && my_dof1 >= 0) scatter_m_row(lane + 32, my_dof1);
             }} else {{
-                for (int entry = lane; entry < kTriEntries; entry += 32) {{
-                    const int col = ps_tri_col(entry);
-                    const int row = entry - ((col * (col + 1)) >> 1);
-                    float h = 0.0f;
-                    if (row >= kNv) {{
-                        h = (row == col) ? 1.0f : 0.0f;
-                    }} else if (col < kNv) {{
-                        const int elemid = args.M_elemid[col * s0_me + row];
-                        if (elemid >= 0) h = M_w[elemid];
-                        if (row == col && nf > 0) {{
-                            const int fefc = fric_w[row];
-                            if (fefc >= 0 && state_w[fefc] == kStQuad) h += read_D(fefc);
-                        }}
-                    }}
-                    H_tri[entry] = h;
-                }}
+                if (has0) scatter_m_row(lane, lane);
+                if (has1) scatter_m_row(lane + 32, lane + 32);
             }}
             ps_wave_barrier();
 
@@ -6614,8 +6501,9 @@ extern "C" __launch_bounds__({block_dim}, 4) __global__ void {kernel_name}(Persi
                         float sc[6] = {{mu, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
                         int radr[6] = {{head_adr, head_adr, head_adr, head_adr, head_adr, head_adr}};
                         float tt = 0.0f;
-                        for (int d = 1; d < condim; ++d) {{
-                            if (d < block_rows) {{
+#pragma unroll
+                        for (int d = 1; d < kMaxCondim; ++d) {{
+                            if (d < condim && d < block_rows) {{
                                 const float fsc = fric[d - 1];
                                 const float uj = read_ja(head_row + d) * fsc;
                                 uhat[d] = uj;
@@ -6624,58 +6512,162 @@ extern "C" __launch_bounds__({block_dim}, 4) __global__ void {kernel_name}(Persi
                                 tt += uj * uj;
                             }}
                         }}
-                        const float t = fmaxf(sqrtf(tt), kMjMinval);
-                        const float inv_t = ps_safe_div(1.0f, t);
-                        for (int d = 1; d < condim; ++d) uhat[d] *= inv_t;
+                        const float inv_t = (tt > (kMjMinval * kMjMinval)) ? rsqrtf(tt) : (1.0f / kMjMinval);
+#pragma unroll
+                        for (int d = 1; d < kMaxCondim; ++d) {{
+                            if (d < condim) uhat[d] *= inv_t;
+                        }}
                         const float mu_n_over_t = mu * n_val * inv_t;
                         const float tangent_diag = mu2 - mu_n_over_t;
 
-                        for (int entry = lane; entry < n_entries; entry += 32) {{
-                            const int bc = ps_tri_col(entry);
-                            const int br = entry - ((bc * (bc + 1)) >> 1);
-                            const float z01 = sc[0] * J_w[radr[0] + br];
-                            const float z02 = sc[0] * J_w[radr[0] + bc];
-                            float p1 = 0.0f, p2 = 0.0f, tdot = 0.0f;
-                            for (int d = 1; d < condim; ++d) {{
-                                const float z1 = sc[d] * J_w[radr[d] + br];
-                                const float z2 = sc[d] * J_w[radr[d] + bc];
-                                p1 += uhat[d] * z1;
-                                p2 += uhat[d] * z2;
-                                tdot += z1 * z2;
+                        if (support <= 32) {{
+                            const int d_lane = (lane < support)
+                                ? (kIsCompact ? read_dof_cdof(colind_w[head_adr + lane]) : colind_w[head_adr + lane])
+                                : -1;
+                            const float z0_l = (lane < support) ? (sc[0] * J_w[radr[0] + lane]) : 0.0f;
+                            float zd_l[5] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
+                            float p_l = 0.0f;
+#pragma unroll
+                            for (int d = 1; d < kMaxCondim; ++d) {{
+                                if (d < condim) {{
+                                    const float zv = (lane < support) ? (sc[d] * J_w[radr[d] + lane]) : 0.0f;
+                                    zd_l[d - 1] = zv;
+                                    p_l += uhat[d] * zv;
+                                }}
                             }}
-                            const float hval = dm * (
-                                z01 * z02 - mu * (z01 * p2 + z02 * p1)
-                                + mu_n_over_t * p1 * p2 + tangent_diag * tdot);
-                            if (hval != 0.0f) {{
-                                const int dr = kIsCompact ? dof_cdof_w[colind_w[head_adr + br]] : colind_w[head_adr + br];
-                                const int dc = kIsCompact ? dof_cdof_w[colind_w[head_adr + bc]] : colind_w[head_adr + bc];
-                                if (!kIsCompact || (dr >= 0 && dc >= 0 && dr < ncdof && dc < ncdof)) {{
-                                    const int r = (dr < dc) ? dr : dc;
-                                    const int c = (dr < dc) ? dc : dr;
-                                    ::atomicAdd(&H_tri[((c * (c + 1)) >> 1) + r], hval);
+                            for (int base = 0; base < n_entries; base += 32) {{
+                                const int entry = base + lane;
+                                const int clamped = (entry < n_entries) ? entry : 0;
+                                const int bc = wp::hip_inc_tri_c(clamped);
+                                const int br = clamped - ((bc * (bc + 1)) >> 1);
+                                const float z01 = __shfl(z0_l, br, 32);
+                                const float z02 = __shfl(z0_l, bc, 32);
+                                const float p1 = __shfl(p_l, br, 32);
+                                const float p2 = __shfl(p_l, bc, 32);
+                                float tdot = 0.0f;
+#pragma unroll
+                                for (int d = 1; d < kMaxCondim; ++d) {{
+                                    if (d < condim) {{
+                                        tdot += __shfl(zd_l[d - 1], br, 32) * __shfl(zd_l[d - 1], bc, 32);
+                                    }}
+                                }}
+                                const int dr = __shfl(d_lane, br, 32);
+                                const int dc = __shfl(d_lane, bc, 32);
+                                const float hval = dm * (
+                                    z01 * z02 - mu * (z01 * p2 + z02 * p1)
+                                    + mu_n_over_t * p1 * p2 + tangent_diag * tdot);
+                                if (entry < n_entries && hval != 0.0f) {{
+                                    if (!kIsCompact || (dr >= 0 && dc >= 0 && dr < ncdof && dc < ncdof)) {{
+                                        const int r = (dr < dc) ? dr : dc;
+                                        const int c = (dr < dc) ? dc : dr;
+                                        H_tri[((c * (c + 1)) >> 1) + r] += hval;
+                                    }}
+                                }}
+                            }}
+                        }} else {{
+                            for (int entry = lane; entry < n_entries; entry += 32) {{
+                                const int bc = ps_tri_col(entry);
+                                const int br = entry - ((bc * (bc + 1)) >> 1);
+                                const float z01 = sc[0] * J_w[radr[0] + br];
+                                const float z02 = sc[0] * J_w[radr[0] + bc];
+                                float p1 = 0.0f, p2 = 0.0f, tdot = 0.0f;
+#pragma unroll
+                                for (int d = 1; d < kMaxCondim; ++d) {{
+                                    if (d < condim) {{
+                                        const float z1 = sc[d] * J_w[radr[d] + br];
+                                        const float z2 = sc[d] * J_w[radr[d] + bc];
+                                        p1 += uhat[d] * z1;
+                                        p2 += uhat[d] * z2;
+                                        tdot += z1 * z2;
+                                    }}
+                                }}
+                                const float hval = dm * (
+                                    z01 * z02 - mu * (z01 * p2 + z02 * p1)
+                                    + mu_n_over_t * p1 * p2 + tangent_diag * tdot);
+                                if (hval != 0.0f) {{
+                                    const int dr = kIsCompact ? read_dof_cdof(colind_w[head_adr + br]) : colind_w[head_adr + br];
+                                    const int dc = kIsCompact ? read_dof_cdof(colind_w[head_adr + bc]) : colind_w[head_adr + bc];
+                                    if (!kIsCompact || (dr >= 0 && dc >= 0 && dr < ncdof && dc < ncdof)) {{
+                                        const int r = (dr < dc) ? dr : dc;
+                                        const int c = (dr < dc) ? dc : dr;
+                                        H_tri[((c * (c + 1)) >> 1) + r] += hval;
+                                    }}
                                 }}
                             }}
                         }}
                     }}
                 }} else {{
-                    for (int entry = lane; entry < n_entries; entry += 32) {{
-                        const int bc = ps_tri_col(entry);
-                        const int br = entry - ((bc * (bc + 1)) >> 1);
-                        float hval = 0.0f;
-                        for (int m = 0; m < block_rows; ++m) {{
-                            const int mrow = head_row + m;
-                            if (state_w[mrow] == kStQuad) {{
-                                const int madr = rowadr_w[mrow];
-                                hval += J_w[madr + br] * read_D(mrow) * J_w[madr + bc];
+                    int qr0 = 0, qr1 = 0, qr2 = 0, qr3 = 0, qr4 = 0, qr5 = 0;
+                    float qd0 = 0.0f, qd1 = 0.0f, qd2 = 0.0f, qd3 = 0.0f, qd4 = 0.0f, qd5 = 0.0f;
+                    int n_q = 0;
+                    bool overflow_q = false;
+                    for (int m = 0; m < block_rows; ++m) {{
+                        const int mrow = head_row + m;
+                        if (state_w[mrow] == kStQuad) {{
+                            const float dm_v = read_D(mrow);
+                            if (dm_v != 0.0f) {{
+                                if (n_q == 0) {{ qr0 = rowadr_w[mrow]; qd0 = dm_v; ++n_q; }}
+                                else if (n_q == 1) {{ qr1 = rowadr_w[mrow]; qd1 = dm_v; ++n_q; }}
+                                else if (n_q == 2) {{ qr2 = rowadr_w[mrow]; qd2 = dm_v; ++n_q; }}
+                                else if (n_q == 3) {{ qr3 = rowadr_w[mrow]; qd3 = dm_v; ++n_q; }}
+                                else if (n_q == 4) {{ qr4 = rowadr_w[mrow]; qd4 = dm_v; ++n_q; }}
+                                else if (n_q == 5) {{ qr5 = rowadr_w[mrow]; qd5 = dm_v; ++n_q; }}
+                                else {{ overflow_q = true; }}
                             }}
                         }}
-                        if (hval != 0.0f) {{
-                            const int dr = kIsCompact ? dof_cdof_w[colind_w[head_adr + br]] : colind_w[head_adr + br];
-                            const int dc = kIsCompact ? dof_cdof_w[colind_w[head_adr + bc]] : colind_w[head_adr + bc];
-                            if (!kIsCompact || (dr >= 0 && dc >= 0 && dr < ncdof && dc < ncdof)) {{
-                                const int r = (dr < dc) ? dr : dc;
-                                const int c = (dr < dc) ? dc : dr;
-                                ::atomicAdd(&H_tri[((c * (c + 1)) >> 1) + r], hval);
+                    }}
+                    if (n_q == 0) continue;
+                    if (support <= 32 && !overflow_q) {{
+                        const int d_lane = (lane < support)
+                            ? (kIsCompact ? read_dof_cdof(colind_w[head_adr + lane]) : colind_w[head_adr + lane])
+                            : -1;
+                        const float qj0 = (lane < support) ? J_w[qr0 + lane] : 0.0f;
+                        const float qj1 = (n_q > 1 && lane < support) ? J_w[qr1 + lane] : 0.0f;
+                        const float qj2 = (n_q > 2 && lane < support) ? J_w[qr2 + lane] : 0.0f;
+                        const float qj3 = (n_q > 3 && lane < support) ? J_w[qr3 + lane] : 0.0f;
+                        const float qj4 = (n_q > 4 && lane < support) ? J_w[qr4 + lane] : 0.0f;
+                        const float qj5 = (n_q > 5 && lane < support) ? J_w[qr5 + lane] : 0.0f;
+                        for (int base = 0; base < n_entries; base += 32) {{
+                            const int entry = base + lane;
+                            const int clamped = (entry < n_entries) ? entry : 0;
+                            const int bc = wp::hip_inc_tri_c(clamped);
+                            const int br = clamped - ((bc * (bc + 1)) >> 1);
+                            float hval = qd0 * __shfl(qj0, br, 32) * __shfl(qj0, bc, 32);
+                            if (n_q > 1) hval += qd1 * __shfl(qj1, br, 32) * __shfl(qj1, bc, 32);
+                            if (n_q > 2) hval += qd2 * __shfl(qj2, br, 32) * __shfl(qj2, bc, 32);
+                            if (n_q > 3) hval += qd3 * __shfl(qj3, br, 32) * __shfl(qj3, bc, 32);
+                            if (n_q > 4) hval += qd4 * __shfl(qj4, br, 32) * __shfl(qj4, bc, 32);
+                            if (n_q > 5) hval += qd5 * __shfl(qj5, br, 32) * __shfl(qj5, bc, 32);
+                            const int dr = __shfl(d_lane, br, 32);
+                            const int dc = __shfl(d_lane, bc, 32);
+                            if (entry < n_entries && hval != 0.0f) {{
+                                if (!kIsCompact || (dr >= 0 && dc >= 0 && dr < ncdof && dc < ncdof)) {{
+                                    const int r = (dr < dc) ? dr : dc;
+                                    const int c = (dr < dc) ? dc : dr;
+                                    H_tri[((c * (c + 1)) >> 1) + r] += hval;
+                                }}
+                            }}
+                        }}
+                    }} else {{
+                        for (int entry = lane; entry < n_entries; entry += 32) {{
+                            const int bc = ps_tri_col(entry);
+                            const int br = entry - ((bc * (bc + 1)) >> 1);
+                            float hval = 0.0f;
+                            for (int m = 0; m < block_rows; ++m) {{
+                                const int mrow = head_row + m;
+                                if (state_w[mrow] == kStQuad) {{
+                                    const int madr = rowadr_w[mrow];
+                                    hval += J_w[madr + br] * read_D(mrow) * J_w[madr + bc];
+                                }}
+                            }}
+                            if (hval != 0.0f) {{
+                                const int dr = kIsCompact ? read_dof_cdof(colind_w[head_adr + br]) : colind_w[head_adr + br];
+                                const int dc = kIsCompact ? read_dof_cdof(colind_w[head_adr + bc]) : colind_w[head_adr + bc];
+                                if (!kIsCompact || (dr >= 0 && dc >= 0 && dr < ncdof && dc < ncdof)) {{
+                                    const int r = (dr < dc) ? dr : dc;
+                                    const int c = (dr < dc) ? dc : dr;
+                                    H_tri[((c * (c + 1)) >> 1) + r] += hval;
+                                }}
                             }}
                         }}
                     }}
@@ -6692,9 +6684,6 @@ extern "C" __launch_bounds__({block_dim}, 4) __global__ void {kernel_name}(Persi
                 const int c = args.M_hinit_i[ec];
                 H_tri[((c * (c + 1)) >> 1) + r] = M_w[ec];
             }}
-            for (int dof = kNv + lane; dof < kTileSize; dof += 32) {{
-                H_tri[((dof * (dof + 1)) >> 1) + dof] = 1.0f;
-            }}
             ps_wave_barrier();
 
             // Dense elliptic J^T D_eff J directly into H_tri!
@@ -6703,39 +6692,66 @@ extern "C" __launch_bounds__({block_dim}, 4) __global__ void {kernel_name}(Persi
 
             if constexpr (kNv <= 32) {{
                 int q_b = 0;
-                float q_d[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
-                float q_j[4] = {{0.0f, 0.0f, 0.0f, 0.0f}};
+                unsigned int q_nz_mask = 0u;
+                float q_d[8] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
+                float q_j[8] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
                 auto flush_quad_batch = [&]() {{
                     if (q_b == 0) return;
-                    for (int base = 0; base < kTriNv; base += 32) {{
-                        const int entry = base + lane;
-                        const int clamped = (entry < kTriNv) ? entry : 0;
-                        const int col = wp::hip_inc_tri_c(clamped);
-                        const int row = clamped - ((col * (col + 1)) >> 1);
-                        float delta = q_d[0] * __shfl(q_j[0], row, 32) * __shfl(q_j[0], col, 32);
-                        if (q_b > 1) delta += q_d[1] * __shfl(q_j[1], row, 32) * __shfl(q_j[1], col, 32);
-                        if (q_b > 2) delta += q_d[2] * __shfl(q_j[2], row, 32) * __shfl(q_j[2], col, 32);
-                        if (q_b > 3) delta += q_d[3] * __shfl(q_j[3], row, 32) * __shfl(q_j[3], col, 32);
-                        if (entry < kTriNv && delta != 0.0f) H_tri[entry] += delta;
+                    const int n_nz = __popc(q_nz_mask);
+                    if (n_nz > 0) {{
+                        int* __restrict__ lds_dofs = reinterpret_cast<int*>(lds_buf[wave]);
+                        if ((q_nz_mask >> lane) & 1u) lds_dofs[__popc(q_nz_mask & lower_mask)] = lane;
+                        ps_wave_barrier();
+                        const int d_lane = (lane < n_nz) ? lds_dofs[lane] : 0;
+                        const int n_tri_nz = (n_nz * (n_nz + 1)) >> 1;
+                        for (int base = 0; base < n_tri_nz; base += 32) {{
+                            const int entry = base + lane;
+                            const int clamped = (entry < n_tri_nz) ? entry : 0;
+                            const int bc = wp::hip_inc_tri_c(clamped);
+                            const int br = clamped - ((bc * (bc + 1)) >> 1);
+                            const int row = __shfl(d_lane, br, 32);
+                            const int col = __shfl(d_lane, bc, 32);
+                            float delta = q_d[0] * __shfl(q_j[0], row, 32) * __shfl(q_j[0], col, 32);
+                            if (q_b > 1) delta += q_d[1] * __shfl(q_j[1], row, 32) * __shfl(q_j[1], col, 32);
+                            if (q_b > 2) delta += q_d[2] * __shfl(q_j[2], row, 32) * __shfl(q_j[2], col, 32);
+                            if (q_b > 3) delta += q_d[3] * __shfl(q_j[3], row, 32) * __shfl(q_j[3], col, 32);
+                            if (q_b > 4) delta += q_d[4] * __shfl(q_j[4], row, 32) * __shfl(q_j[4], col, 32);
+                            if (q_b > 5) delta += q_d[5] * __shfl(q_j[5], row, 32) * __shfl(q_j[5], col, 32);
+                            if (q_b > 6) delta += q_d[6] * __shfl(q_j[6], row, 32) * __shfl(q_j[6], col, 32);
+                            if (q_b > 7) delta += q_d[7] * __shfl(q_j[7], row, 32) * __shfl(q_j[7], col, 32);
+                            if (entry < n_tri_nz && delta != 0.0f) {{
+                                H_tri[((col * (col + 1)) >> 1) + row] += delta;
+                            }}
+                        }}
                     }}
                     q_b = 0;
+                    q_nz_mask = 0u;
                 }};
 
                 for (int efcid = 0; efcid < nefc; ++efcid) {{
                     const int st = state_w[efcid];
                     if (st == kStQuad) {{
+                        const float j_l = has0 ? J_w[static_cast<size_t>(efcid) * s1_J + lane] : 0.0f;
+                        const float f_val = force_w[efcid];
+                        if (has0) qf0 += j_l * f_val;
                         const float d = read_D(efcid);
                         if (d != 0.0f) {{
-                            q_d[q_b] = d;
-                            q_j[q_b] = has0 ? J_w[static_cast<size_t>(efcid) * s1_J + lane] : 0.0f;
-                            ++q_b;
-                            if (q_b == 4) flush_quad_batch();
+                            const unsigned int rmask = __ballot(j_l != 0.0f);
+                            const int rcnt = __popc(rmask);
+                            if (rcnt == 1) {{
+                                if (j_l != 0.0f) H_tri[((lane * (lane + 1)) >> 1) + lane] += d * j_l * j_l;
+                            }} else if (rcnt > 1) {{
+                                q_d[q_b] = d;
+                                q_j[q_b] = j_l;
+                                q_nz_mask |= rmask;
+                                ++q_b;
+                                if (q_b == 8) flush_quad_batch();
+                            }}
                         }}
                     }} else if (st == kStCone) {{
                         const int conid = eid_w[efcid];
                         const int efcid0 = args.contact_efc_addr[static_cast<size_t>(conid) * s0_cea + 0];
                         if (efcid != efcid0) continue;
-                        flush_quad_batch();
                         const int dim = args.contact_dim[conid];
                         const float* __restrict__ fric = args.contact_friction + static_cast<size_t>(conid) * 5;
                         const float d0 = read_D(efcid0);
@@ -6748,52 +6764,94 @@ extern "C" __launch_bounds__({block_dim}, 4) __global__ void {kernel_name}(Persi
                         float uhat[6] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
                         int rows[6] = {{efcid0, efcid0, efcid0, efcid0, efcid0, efcid0}};
                         float tt = 0.0f;
-                        for (int d = 1; d < dim; ++d) {{
-                            const int r_d = args.contact_efc_addr[static_cast<size_t>(conid) * s0_cea + d];
-                            rows[d] = r_d;
-                            if (r_d >= 0 && r_d < nefc) {{
-                                const float uj = read_ja(r_d) * fric[d - 1];
-                                uhat[d] = uj;
-                                tt += uj * uj;
+#pragma unroll
+                        for (int d = 1; d < kMaxCondim; ++d) {{
+                            if (d < dim) {{
+                                const int r_d = args.contact_efc_addr[static_cast<size_t>(conid) * s0_cea + d];
+                                rows[d] = r_d;
+                                if (r_d >= 0 && r_d < nefc) {{
+                                    const float uj = read_ja(r_d) * fric[d - 1];
+                                    uhat[d] = uj;
+                                    tt += uj * uj;
+                                }}
                             }}
                         }}
-                        const float t = fmaxf(sqrtf(tt), kMjMinval);
-                        const float inv_t = ps_safe_div(1.0f, t);
-                        for (int d = 1; d < dim; ++d) uhat[d] *= inv_t;
+                        const float inv_t = (tt > (kMjMinval * kMjMinval)) ? rsqrtf(tt) : (1.0f / kMjMinval);
+#pragma unroll
+                        for (int d = 1; d < kMaxCondim; ++d) {{
+                            if (d < dim) uhat[d] *= inv_t;
+                        }}
                         const float mu_n_over_t = mu * n_val * inv_t;
                         const float tangent_diag = mu2 - mu_n_over_t;
 
-                        const float z0 = has0 ? (mu * J_w[static_cast<size_t>(efcid0) * s1_J + lane]) : 0.0f;
+                        const float j0_l = has0 ? J_w[static_cast<size_t>(efcid0) * s1_J + lane] : 0.0f;
+                        if (has0) qf0 += j0_l * force_w[efcid0];
+                        const float z0 = mu * j0_l;
+                        bool any_nz = (z0 != 0.0f);
                         float zd[5] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
                         float proj = 0.0f;
-                        for (int d = 1; d < dim; ++d) {{
-                            if (rows[d] >= 0 && rows[d] < nefc) {{
-                                const float v = has0 ? (fric[d - 1] * J_w[static_cast<size_t>(rows[d]) * s1_J + lane]) : 0.0f;
+#pragma unroll
+                        for (int d = 1; d < kMaxCondim; ++d) {{
+                            if (d < dim && rows[d] >= 0 && rows[d] < nefc) {{
+                                const float jd_l = has0 ? J_w[static_cast<size_t>(rows[d]) * s1_J + lane] : 0.0f;
+                                if (has0) qf0 += jd_l * force_w[rows[d]];
+                                const float v = fric[d - 1] * jd_l;
                                 zd[d - 1] = v;
                                 proj += uhat[d] * v;
+                                if (v != 0.0f) any_nz = true;
                             }}
                         }}
-                        for (int base = 0; base < kTriNv; base += 32) {{
-                            const int entry = base + lane;
-                            const int clamped = (entry < kTriNv) ? entry : 0;
-                            const int col = wp::hip_inc_tri_c(clamped);
-                            const int row = clamped - ((col * (col + 1)) >> 1);
-                            const float z0_r = __shfl(z0, row, 32);
-                            const float z0_c = __shfl(z0, col, 32);
-                            const float p_r = __shfl(proj, row, 32);
-                            const float p_c = __shfl(proj, col, 32);
-                            float tdot = 0.0f;
-                            for (int d = 1; d < dim; ++d) {{
-                                tdot += __shfl(zd[d - 1], row, 32) * __shfl(zd[d - 1], col, 32);
+                        const unsigned int nz_mask = __ballot(any_nz);
+                        const int n_nz = __popc(nz_mask);
+                        if (n_nz > 0) {{
+                            int* __restrict__ lds_dofs = reinterpret_cast<int*>(lds_buf[wave]);
+                            if (any_nz) lds_dofs[__popc(nz_mask & lower_mask)] = lane;
+                            ps_wave_barrier();
+                            const int d_lane = (lane < n_nz) ? lds_dofs[lane] : 0;
+                            const int n_tri_nz = (n_nz * (n_nz + 1)) >> 1;
+                            for (int base = 0; base < n_tri_nz; base += 32) {{
+                                const int entry = base + lane;
+                                const int clamped = (entry < n_tri_nz) ? entry : 0;
+                                const int bc = wp::hip_inc_tri_c(clamped);
+                                const int br = clamped - ((bc * (bc + 1)) >> 1);
+                                const int row = __shfl(d_lane, br, 32);
+                                const int col = __shfl(d_lane, bc, 32);
+                                const float z0_r = __shfl(z0, row, 32);
+                                const float z0_c = __shfl(z0, col, 32);
+                                const float p_r = __shfl(proj, row, 32);
+                                const float p_c = __shfl(proj, col, 32);
+                                float tdot = 0.0f;
+#pragma unroll
+                                for (int d = 1; d < kMaxCondim; ++d) {{
+                                    if (d < dim) {{
+                                        tdot += __shfl(zd[d - 1], row, 32) * __shfl(zd[d - 1], col, 32);
+                                    }}
+                                }}
+                                const float hval = dm * (
+                                    z0_r * z0_c - mu * (z0_r * p_c + z0_c * p_r)
+                                    + mu_n_over_t * p_r * p_c + tangent_diag * tdot);
+                                if (entry < n_tri_nz && hval != 0.0f) {{
+                                    H_tri[((col * (col + 1)) >> 1) + row] += hval;
+                                }}
                             }}
-                            const float hval = dm * (
-                                z0_r * z0_c - mu * (z0_r * p_c + z0_c * p_r)
-                                + mu_n_over_t * p_r * p_c + tangent_diag * tdot);
-                            if (entry < kTriNv && hval != 0.0f) H_tri[entry] += hval;
                         }}
+                    }} else if (st != kStSat) {{
+                        const float f_val = force_w[efcid];
+                        if (f_val != 0.0f && has0) qf0 += J_w[static_cast<size_t>(efcid) * s1_J + lane] * f_val;
                     }}
                 }}
                 flush_quad_batch();
+                {{
+                    const float* __restrict__ qs_w = args.qfrc_smooth + uw * static_cast<size_t>(args.s0_qfrc_smooth);
+                    float* __restrict__ qfrc_w = args.qfrc_constraint + uw * static_cast<size_t>(args.s0_qfrc_constraint);
+                    float* __restrict__ grad_w = args.grad + uw * static_cast<size_t>(args.s0_grad);
+                    if (has0) {{
+                        qfrc_w[lane] = qf0;
+                        g0 = (ma0 - qs_w[lane]) - qf0;
+                        grad_w[lane] = g0;
+                    }}
+                    grad_dot = ps_wave_sum_f32(has0 ? (g0 * g0) : 0.0f);
+                }}
             }} else {{
                 for (int efcid = 0; efcid < nefc; ++efcid) {{
                     const int st = state_w[efcid];
@@ -6835,8 +6893,7 @@ extern "C" __launch_bounds__({block_dim}, 4) __global__ void {kernel_name}(Persi
                                 tt += uj * uj;
                             }}
                         }}
-                        const float t = fmaxf(sqrtf(tt), kMjMinval);
-                        const float inv_t = ps_safe_div(1.0f, t);
+                        const float inv_t = (tt > (kMjMinval * kMjMinval)) ? rsqrtf(tt) : (1.0f / kMjMinval);
                         for (int d = 1; d < dim; ++d) uhat[d] *= inv_t;
                         const float mu_n_over_t = mu * n_val * inv_t;
                         const float tangent_diag = mu2 - mu_n_over_t;
@@ -6872,89 +6929,242 @@ extern "C" __launch_bounds__({block_dim}, 4) __global__ void {kernel_name}(Persi
         float sol0 = g0;
         float sol1 = g1;
         float ndec = 0.0f;
-        if constexpr (kTileSize > 48 || kIsCompact) {{
-            const int n_act = kIsCompact ? ncdof : kTileSize;
-            sol0 = (lane < n_act) ? g0 : 0.0f;
-            sol1 = ((lane + 32) < n_act) ? g1 : 0.0f;
+        if constexpr (kNv > 48 || kIsCompact) {{
+            const int n_act = kIsCompact ? ncdof : kNv;
             const int base0 = (lane * (lane + 1)) >> 1;
-            const int base1 = ((lane + 32) * (lane + 33)) >> 1;
-            float inv_d0 = 1.0f;
-            float inv_d1 = 1.0f;
-            for (int k = 0; k < n_act; ++k) {{
-                const int base_k = (k * (k + 1)) >> 1;
-                float v0 = (lane >= k && lane < n_act) ? H_tri[base0 + k] : 0.0f;
-                float v1 = ((lane + 32) >= k && (lane + 32) < n_act) ? H_tri[base1 + k] : 0.0f;
-                for (int p = 0; p < k; ++p) {{
-                    const float l_kp = H_tri[base_k + p];
-                    if (lane >= k && lane < n_act) v0 -= H_tri[base0 + p] * l_kp;
-                    if ((lane + 32) >= k && (lane + 32) < n_act) v1 -= H_tri[base1 + p] * l_kp;
-                }}
-                const float diag_val = (k < 32) ? __shfl(v0, k, 32) : __shfl(v1, k - 32, 32);
-                const float diag = sqrtf(fmaxf(diag_val, 0.0f));
-                const float inv_d = (diag != 0.0f) ? (1.0f / diag) : 0.0f;
-                const float solve_inv_d = (diag != 0.0f) ? inv_d : 1.0f;
-                if (k < 32) {{
+            if (n_act <= 32) {{
+                sol0 = (lane < n_act) ? g0 : 0.0f;
+                sol1 = 0.0f;
+                float inv_d0 = 1.0f;
+                auto factor_col_32 = [&](int k, float vk) -> float {{
+                    const float diag_val = ps_readlane_f32(vk, k);
+                    const float diag = sqrtf(fmaxf(diag_val, 0.0f));
+                    const float inv_d = (diag != 0.0f) ? (1.0f / diag) : 0.0f;
+                    const float solve_inv_d = (diag != 0.0f) ? inv_d : 1.0f;
                     if (lane == k) {{
                         inv_d0 = solve_inv_d;
                         H_tri[base0 + k] = diag;
                         sol0 *= solve_inv_d;
                     }}
-                }} else {{
-                    if (lane == k - 32) {{
-                        inv_d1 = solve_inv_d;
-                        H_tri[base1 + k] = diag;
-                        sol1 *= solve_inv_d;
+                    const float piv = ps_readlane_f32(sol0, k);
+                    float lik = 0.0f;
+                    if (lane > k && lane < n_act) {{
+                        lik = vk * inv_d;
+                        H_tri[base0 + k] = lik;
+                        sol0 -= lik * piv;
                     }}
+                    return lik;
+                }};
+                int k0 = 0;
+                for (; k0 + 4 <= n_act; k0 += 4) {{
+                    const int base_k0 = (k0 * (k0 + 1)) >> 1;
+                    const int base_k1 = base_k0 + k0 + 1;
+                    const int base_k2 = base_k1 + k0 + 2;
+                    const int base_k3 = base_k2 + k0 + 3;
+                    float v0_0 = (lane >= k0 && lane < n_act) ? H_tri[base0 + k0] : 0.0f;
+                    float v0_1 = (lane >= k0 + 1 && lane < n_act) ? H_tri[base0 + k0 + 1] : 0.0f;
+                    float v0_2 = (lane >= k0 + 2 && lane < n_act) ? H_tri[base0 + k0 + 2] : 0.0f;
+                    float v0_3 = (lane >= k0 + 3 && lane < n_act) ? H_tri[base0 + k0 + 3] : 0.0f;
+                    for (int p = 0; p < k0; ++p) {{
+                        const float lk0 = H_tri[base_k0 + p];
+                        const float lk1 = H_tri[base_k1 + p];
+                        const float lk2 = H_tri[base_k2 + p];
+                        const float lk3 = H_tri[base_k3 + p];
+                        if (lk0 == 0.0f && lk1 == 0.0f && lk2 == 0.0f && lk3 == 0.0f) continue;
+                        if (lane >= k0 && lane < n_act) {{
+                            const float h0 = H_tri[base0 + p];
+                            v0_0 -= h0 * lk0;
+                            v0_1 -= h0 * lk1;
+                            v0_2 -= h0 * lk2;
+                            v0_3 -= h0 * lk3;
+                        }}
+                    }}
+                    const float l0 = factor_col_32(k0, v0_0);
+                    v0_1 -= l0 * ps_readlane_f32(l0, k0 + 1);
+                    v0_2 -= l0 * ps_readlane_f32(l0, k0 + 2);
+                    v0_3 -= l0 * ps_readlane_f32(l0, k0 + 3);
+                    const float l1 = factor_col_32(k0 + 1, v0_1);
+                    v0_2 -= l1 * ps_readlane_f32(l1, k0 + 2);
+                    v0_3 -= l1 * ps_readlane_f32(l1, k0 + 3);
+                    const float l2 = factor_col_32(k0 + 2, v0_2);
+                    v0_3 -= l2 * ps_readlane_f32(l2, k0 + 3);
+                    factor_col_32(k0 + 3, v0_3);
+                    ps_wave_barrier();
                 }}
-                const float piv = (k < 32) ? __shfl(sol0, k, 32) : __shfl(sol1, k - 32, 32);
-                if (lane > k && lane < n_act) {{
-                    const float lik = v0 * inv_d;
-                    H_tri[base0 + k] = lik;
-                    sol0 -= lik * piv;
+                for (int k = k0; k < n_act; ++k) {{
+                    const int base_k = (k * (k + 1)) >> 1;
+                    float v0 = (lane >= k && lane < n_act) ? H_tri[base0 + k] : 0.0f;
+                    for (int p = 0; p < k; ++p) {{
+                        const float l_kp = H_tri[base_k + p];
+                        if (l_kp == 0.0f) continue;
+                        if (lane >= k && lane < n_act) v0 -= H_tri[base0 + p] * l_kp;
+                    }}
+                    factor_col_32(k, v0);
+                    ps_wave_barrier();
                 }}
-                if ((lane + 32) > k && (lane + 32) < n_act) {{
-                    const float lik = v1 * inv_d;
-                    H_tri[base1 + k] = lik;
-                    sol1 -= lik * piv;
+                for (int i = n_act - 1; i >= 0; --i) {{
+                    if (lane == i) sol0 *= inv_d0;
+                    const float xi = ps_readlane_f32(sol0, i);
+                    if (xi == 0.0f) continue;
+                    const int base_i = (i * (i + 1)) >> 1;
+                    if (lane < i) sol0 -= H_tri[base_i + lane] * xi;
                 }}
-                ps_wave_barrier();
+                const float ss0 = (lane < n_act) ? (sol0 * sol0) : 0.0f;
+                const float gs0 = (lane < n_act) ? (g0 * sol0) : 0.0f;
+                search_dot = ps_wave_sum_f32(ss0);
+                ndec = ps_wave_sum_f32(gs0);
+            }} else {{
+                sol0 = g0;
+                sol1 = ((lane + 32) < n_act) ? g1 : 0.0f;
+                const int base1 = ((lane + 32) * (lane + 33)) >> 1;
+                float inv_d0 = 1.0f;
+                float inv_d1 = 1.0f;
+                auto shfl_64 = [&](float a0, float a1, int idx) -> float {{
+                    return (idx < 32) ? ps_readlane_f32(a0, idx) : ps_readlane_f32(a1, idx - 32);
+                }};
+                auto factor_col_64 = [&](int k, float vk0, float vk1, float& lik0, float& lik1) {{
+                    const float diag_val = shfl_64(vk0, vk1, k);
+                    const float diag = sqrtf(fmaxf(diag_val, 0.0f));
+                    const float inv_d = (diag != 0.0f) ? (1.0f / diag) : 0.0f;
+                    const float solve_inv_d = (diag != 0.0f) ? inv_d : 1.0f;
+                    if (k < 32) {{
+                        if (lane == k) {{
+                            inv_d0 = solve_inv_d;
+                            H_tri[base0 + k] = diag;
+                            sol0 *= solve_inv_d;
+                        }}
+                    }} else {{
+                        if (lane == k - 32) {{
+                            inv_d1 = solve_inv_d;
+                            H_tri[base1 + k] = diag;
+                            sol1 *= solve_inv_d;
+                        }}
+                    }}
+                    const float piv = shfl_64(sol0, sol1, k);
+                    lik0 = 0.0f;
+                    if (lane > k) {{
+                        lik0 = vk0 * inv_d;
+                        H_tri[base0 + k] = lik0;
+                        sol0 -= lik0 * piv;
+                    }}
+                    lik1 = 0.0f;
+                    if ((lane + 32) > k && (lane + 32) < n_act) {{
+                        lik1 = vk1 * inv_d;
+                        H_tri[base1 + k] = lik1;
+                        sol1 -= lik1 * piv;
+                    }}
+                }};
+                int k0 = 0;
+                for (; k0 + 4 <= n_act; k0 += 4) {{
+                    const int base_k0 = (k0 * (k0 + 1)) >> 1;
+                    const int base_k1 = base_k0 + k0 + 1;
+                    const int base_k2 = base_k1 + k0 + 2;
+                    const int base_k3 = base_k2 + k0 + 3;
+                    float v0_0 = (lane >= k0) ? H_tri[base0 + k0] : 0.0f;
+                    float v0_1 = (lane >= k0 + 1) ? H_tri[base0 + k0 + 1] : 0.0f;
+                    float v0_2 = (lane >= k0 + 2) ? H_tri[base0 + k0 + 2] : 0.0f;
+                    float v0_3 = (lane >= k0 + 3) ? H_tri[base0 + k0 + 3] : 0.0f;
+                    float v1_0 = ((lane + 32) >= k0 && (lane + 32) < n_act) ? H_tri[base1 + k0] : 0.0f;
+                    float v1_1 = ((lane + 32) >= k0 + 1 && (lane + 32) < n_act) ? H_tri[base1 + k0 + 1] : 0.0f;
+                    float v1_2 = ((lane + 32) >= k0 + 2 && (lane + 32) < n_act) ? H_tri[base1 + k0 + 2] : 0.0f;
+                    float v1_3 = ((lane + 32) >= k0 + 3 && (lane + 32) < n_act) ? H_tri[base1 + k0 + 3] : 0.0f;
+                    const bool active0 = (k0 < 32) && (lane >= k0);
+                    const bool active1 = ((lane + 32) >= k0 && (lane + 32) < n_act);
+                    for (int p = 0; p < k0; ++p) {{
+                        const float lk0 = H_tri[base_k0 + p];
+                        const float lk1 = H_tri[base_k1 + p];
+                        const float lk2 = H_tri[base_k2 + p];
+                        const float lk3 = H_tri[base_k3 + p];
+                        if (lk0 == 0.0f && lk1 == 0.0f && lk2 == 0.0f && lk3 == 0.0f) continue;
+                        if (active0) {{
+                            const float h0 = H_tri[base0 + p];
+                            v0_0 -= h0 * lk0;
+                            v0_1 -= h0 * lk1;
+                            v0_2 -= h0 * lk2;
+                            v0_3 -= h0 * lk3;
+                        }}
+                        if (active1) {{
+                            const float h1 = H_tri[base1 + p];
+                            v1_0 -= h1 * lk0;
+                            v1_1 -= h1 * lk1;
+                            v1_2 -= h1 * lk2;
+                            v1_3 -= h1 * lk3;
+                        }}
+                    }}
+                    float l0_0, l0_1, l1_0, l1_1, l2_0, l2_1, l3_0, l3_1;
+                    factor_col_64(k0, v0_0, v1_0, l0_0, l0_1);
+                    const float l0_k1 = shfl_64(l0_0, l0_1, k0 + 1);
+                    const float l0_k2 = shfl_64(l0_0, l0_1, k0 + 2);
+                    const float l0_k3 = shfl_64(l0_0, l0_1, k0 + 3);
+                    v0_1 -= l0_0 * l0_k1; v0_2 -= l0_0 * l0_k2; v0_3 -= l0_0 * l0_k3;
+                    v1_1 -= l0_1 * l0_k1; v1_2 -= l0_1 * l0_k2; v1_3 -= l0_1 * l0_k3;
+                    factor_col_64(k0 + 1, v0_1, v1_1, l1_0, l1_1);
+                    const float l1_k2 = shfl_64(l1_0, l1_1, k0 + 2);
+                    const float l1_k3 = shfl_64(l1_0, l1_1, k0 + 3);
+                    v0_2 -= l1_0 * l1_k2; v0_3 -= l1_0 * l1_k3;
+                    v1_2 -= l1_1 * l1_k2; v1_3 -= l1_1 * l1_k3;
+                    factor_col_64(k0 + 2, v0_2, v1_2, l2_0, l2_1);
+                    const float l2_k3 = shfl_64(l2_0, l2_1, k0 + 3);
+                    v0_3 -= l2_0 * l2_k3;
+                    v1_3 -= l2_1 * l2_k3;
+                    factor_col_64(k0 + 3, v0_3, v1_3, l3_0, l3_1);
+                    ps_wave_barrier();
+                }}
+                for (int k = k0; k < n_act; ++k) {{
+                    const int base_k = (k * (k + 1)) >> 1;
+                    float v0 = (lane >= k) ? H_tri[base0 + k] : 0.0f;
+                    float v1 = ((lane + 32) >= k && (lane + 32) < n_act) ? H_tri[base1 + k] : 0.0f;
+                    for (int p = 0; p < k; ++p) {{
+                        const float l_kp = H_tri[base_k + p];
+                        if (l_kp == 0.0f) continue;
+                        if (lane >= k) v0 -= H_tri[base0 + p] * l_kp;
+                        if ((lane + 32) >= k && (lane + 32) < n_act) v1 -= H_tri[base1 + p] * l_kp;
+                    }}
+                    float lk0, lk1;
+                    factor_col_64(k, v0, v1, lk0, lk1);
+                    ps_wave_barrier();
+                }}
+                for (int i = n_act - 1; i >= 32; --i) {{
+                    if (lane == i - 32) sol1 *= inv_d1;
+                    const float xi = ps_readlane_f32(sol1, i - 32);
+                    if (xi == 0.0f) continue;
+                    const int base_i = (i * (i + 1)) >> 1;
+                    sol0 -= H_tri[base_i + lane] * xi;
+                    if ((lane + 32) < i) sol1 -= H_tri[base_i + lane + 32] * xi;
+                }}
+                for (int i = 31; i >= 0; --i) {{
+                    if (lane == i) sol0 *= inv_d0;
+                    const float xi = ps_readlane_f32(sol0, i);
+                    if (xi == 0.0f) continue;
+                    const int base_i = (i * (i + 1)) >> 1;
+                    if (lane < i) sol0 -= H_tri[base_i + lane] * xi;
+                }}
+                const float ss0 = sol0 * sol0;
+                const float gs0 = g0 * sol0;
+                const float ss1 = ((lane + 32) < n_act) ? (sol1 * sol1) : 0.0f;
+                const float gs1 = ((lane + 32) < n_act) ? (g1 * sol1) : 0.0f;
+                search_dot = ps_wave_sum_f32(ss0 + ss1);
+                ndec = ps_wave_sum_f32(gs0 + gs1);
             }}
-            for (int i = n_act - 1; i >= 0; --i) {{
-                float prod = 0.0f;
-                if (lane > i && lane < n_act) prod += H_tri[base0 + i] * sol0;
-                if ((lane + 32) > i && (lane + 32) < n_act) prod += H_tri[base1 + i] * sol1;
-                const float dot = ps_wave_sum_f32(prod);
-                if (i < 32) {{
-                    if (lane == i) sol0 = (sol0 - dot) * inv_d0;
-                }} else {{
-                    if (lane == i - 32) sol1 = (sol1 - dot) * inv_d1;
-                }}
-            }}
-            const float ss0 = (lane < n_act) ? (sol0 * sol0) : 0.0f;
-            const float gs0 = (lane < n_act) ? (g0 * sol0) : 0.0f;
-            const float ss1 = ((lane + 32) < n_act) ? (sol1 * sol1) : 0.0f;
-            const float gs1 = ((lane + 32) < n_act) ? (g1 * sol1) : 0.0f;
-            search_dot = ps_wave_sum_f32(ss0 + ss1);
-            ndec = ps_wave_sum_f32(gs0 + gs1);
         }} else {{
             auto load_tri = [&](int row, int col) -> float {{
                 const int r_i = kUpper ? col : row;
                 const int c_i = kUpper ? row : col;
-                if (static_cast<unsigned int>(r_i) >= static_cast<unsigned int>(kTileSize)
-                    || static_cast<unsigned int>(c_i) >= static_cast<unsigned int>(kTileSize)) {{
-                    return 0.0f;
+                if (static_cast<unsigned int>(r_i) >= static_cast<unsigned int>(kNv)
+                    || static_cast<unsigned int>(c_i) >= static_cast<unsigned int>(kNv)) {{
+                    return (r_i == c_i) ? 1.0f : 0.0f;
                 }}
                 const int lo = (r_i < c_i) ? r_i : c_i;
                 const int hi = (r_i < c_i) ? c_i : r_i;
                 return H_tri[((hi * (hi + 1)) >> 1) + lo];
             }};
             auto noop_store = [](const float*, const float*, const float*) {{}};
-            wp::hip_wave32_cholesky_solve_reg_core<kTileSize, kUpper>(sol0, sol1, load_tri, noop_store);
+            wp::hip_wave32_cholesky_solve_reg_core<kNv, kUpper>(sol0, sol1, load_tri, noop_store);
 
-            const float ss0 = (lane < kTileSize) ? (sol0 * sol0) : 0.0f;
-            const float gs0 = (lane < kTileSize) ? (g0 * sol0) : 0.0f;
-            const float ss1 = (kTileSize > 32 && (lane + 32) < kTileSize) ? (sol1 * sol1) : 0.0f;
-            const float gs1 = (kTileSize > 32 && (lane + 32) < kTileSize) ? (g1 * sol1) : 0.0f;
+            const float ss0 = has0 ? (sol0 * sol0) : 0.0f;
+            const float gs0 = has0 ? (g0 * sol0) : 0.0f;
+            const float ss1 = has1 ? (sol1 * sol1) : 0.0f;
+            const float gs1 = has1 ? (g1 * sol1) : 0.0f;
             search_dot = ps_wave_sum_f32(ss0 + ss1);
             ndec = ps_wave_sum_f32(gs0 + gs1);
         }}
@@ -6965,47 +7175,51 @@ extern "C" __launch_bounds__({block_dim}, 4) __global__ void {kernel_name}(Persi
         // -------------------------------------------------------------------
         // Stage 6: solve_done
         // -------------------------------------------------------------------
-        niter += 1;
-        const float imp_scaled = scale * imp;
-        const float grad_scaled = scale * sqrtf(grad_dot);
-        const float model_imp = (scale * 0.5f) * ndec;
-        const bool conv = (alpha == 0.0f)
-            || (imp_scaled > 0.0f && imp_scaled < tol)
-            || (grad_scaled < tol)
-            || (model_imp < tol);
+        if (init_pass) {{
+            init_pass = false;
+        }} else {{
+            niter += 1;
+            const float imp_scaled = scale * imp;
+            const float grad_scaled = scale * sqrtf(grad_dot);
+            const float model_imp = (scale * 0.5f) * ndec;
+            const bool conv = (alpha == 0.0f)
+                || (imp_scaled > 0.0f && imp_scaled < tol)
+                || (grad_scaled < tol)
+                || (model_imp < tol);
 
-        if (conv || niter >= args.opt_iterations) {{
-            float* __restrict__ Ma_w = args.Ma + uw * static_cast<size_t>(args.s0_Ma);
-            float* __restrict__ mv_w = args.mv + uw * static_cast<size_t>(args.s0_mv);
-            float* __restrict__ search_w = args.search + uw * static_cast<size_t>(args.s0_search);
-            if (has0) {{ Ma_w[lane] = ma0; mv_w[lane] = mv0; search_w[lane] = s0; }}
-            if (has1) {{ Ma_w[lane + 32] = ma1; mv_w[lane + 32] = mv1; search_w[lane + 32] = s1; }}
-            if (use_rc) {{
-                float* __restrict__ Jaref_w = args.Jaref + uw * static_cast<size_t>(args.s0_Jaref);
-                float* __restrict__ jv_w = args.jv + uw * static_cast<size_t>(args.s0_jv);
-                for (int efcid = lane; efcid < nefc; efcid += 32) {{
-                    Jaref_w[efcid] = lds_ja[wave][efcid];
-                    jv_w[efcid] = lds_jv[wave][efcid];
+            if (conv || niter >= args.opt_iterations) {{
+                float* __restrict__ Ma_w = args.Ma + uw * static_cast<size_t>(args.s0_Ma);
+                float* __restrict__ mv_w = args.mv + uw * static_cast<size_t>(args.s0_mv);
+                float* __restrict__ search_w = args.search + uw * static_cast<size_t>(args.s0_search);
+                if (has0) {{ Ma_w[lane] = ma0; mv_w[lane] = mv0; search_w[lane] = s0; }}
+                if (has1) {{ Ma_w[lane + 32] = ma1; mv_w[lane + 32] = mv1; search_w[lane + 32] = s1; }}
+                if (use_rc) {{
+                    float* __restrict__ Jaref_w = args.Jaref + uw * static_cast<size_t>(args.s0_Jaref);
+                    float* __restrict__ jv_w = args.jv + uw * static_cast<size_t>(args.s0_jv);
+                    for (int efcid = lane; efcid < nefc; efcid += 32) {{
+                        Jaref_w[efcid] = lds_ja[wave][efcid];
+                        if constexpr (!kUnionJv) jv_w[efcid] = lds_jv[wave][efcid];
+                    }}
                 }}
+                if (lane == 0) {{
+                    args.improvement[w] = imp;
+                    args.alpha[w] = alpha;
+                    args.search_unchanged[w] = 0;
+                    args.grad_dot[w] = grad_dot;
+                    args.search_dot[w] = search_dot;
+                    args.newton_decrement[w] = ndec;
+                    args.grad_scale[w] = 1.0f;
+                    args.solver_niter[w] = niter;
+                    if (!conv && niter >= args.opt_iterations) {{
+                        ::atomicOr(&args.overflow[w], args.overflow_iter_bit);
+                    }}
+                    args.done[w] = 1;
+                    if constexpr (!kFuseInit) {{
+                        ::atomicAdd(args.nsolving, -1);
+                    }}
+                }}
+                break;
             }}
-            if (lane == 0) {{
-                args.improvement[w] = imp;
-                args.alpha[w] = alpha;
-                args.search_unchanged[w] = 0;
-                args.grad_dot[w] = grad_dot;
-                args.search_dot[w] = search_dot;
-                args.newton_decrement[w] = ndec;
-                args.grad_scale[w] = 1.0f;
-                args.solver_niter[w] = niter;
-                if (!conv && niter >= args.opt_iterations) {{
-                    ::atomicOr(&args.overflow[w], args.overflow_iter_bit);
-                }}
-                args.done[w] = 1;
-                if constexpr (!kFuseInit) {{
-                    ::atomicAdd(args.nsolving, -1);
-                }}
-            }}
-            break;
         }}
 
         if (has0) lds_buf[wave][lane] = s0;
@@ -8409,4 +8623,1724 @@ def get_or_compile_dense_elliptic_solve_init(
     fn_int = int(fn.value) if hasattr(fn, "value") else int(fn)
     mod_int = int(mod.value) if hasattr(mod, "value") else int(mod)
     _DENSE_ELLIPTIC_INIT_CACHE[key] = (mod_int, fn_int)
+    return fn_int
+
+
+# ---------------------------------------------------------------------------
+# 6. High-DOF Multi-Wave Persistent Sparse Pyramidal Solver (48 < nv <= 96)
+# ---------------------------------------------------------------------------
+
+
+def match_mul_jac_vec_sparse_noncompact(adj) -> dict[str, Any] | None:
+    """Structurally match `_mul_jac_vec_kernel(is_sparse=True, compact=False, subtract_aref=True/False)`."""
+    if adj.kernel_dim != 3 or adj.uses_grad_call or adj.deterministic.enabled or adj.tree is None or not adj.tree.body:
+        return None
+    raw_body = _strip_docstring(adj.tree.body[0].body)
+    body = _FoldStatic(adj).visit(ast.Module(body=_clone_ast(raw_body), type_ignores=[])).body
+    if len(body) < 4:
+        return None
+    arg_map = {arg.label: (i, arg.type) for i, arg in enumerate(adj.args)}
+    if not (
+        isinstance(body[0], ast.Assign)
+        and len(body[0].targets) == 1
+        and isinstance(body[0].targets[0], ast.Tuple)
+        and len(body[0].targets[0].elts) == 3
+        and all(isinstance(e, ast.Name) for e in body[0].targets[0].elts)
+        and _is_wp_call(adj, body[0].value, "tid")
+    ):
+        return None
+    w_name = body[0].targets[0].elts[0].id
+    if not (
+        isinstance(body[1], ast.If)
+        and not body[1].orelse
+        and len(body[1].body) == 1
+        and isinstance(body[1].body[0], ast.Return)
+    ):
+        return None
+    skip_idx = _match_1d_sub(body[1].test, w_name, arg_map, wp_bool)
+    if skip_idx is None:
+        return None
+    nefc_idx = njmax_idx = None
+    if (
+        isinstance(body[2], ast.Assign)
+        and isinstance(body[2].value, ast.Call)
+        and _is_wp_call(adj, body[2].value, "min")
+        and len(body[2].value.args) == 2
+    ):
+        a0, a1 = body[2].value.args
+        c0 = _match_1d_sub(a0, w_name, arg_map, int32)
+        c1 = _match_1d_sub(a1, w_name, arg_map, int32)
+        if c0 is not None and isinstance(a1, ast.Name) and a1.id in arg_map and arg_map[a1.id][1] == int32:
+            nefc_idx, njmax_idx = c0, arg_map[a1.id][0]
+        elif c1 is not None and isinstance(a0, ast.Name) and a0.id in arg_map and arg_map[a0.id][1] == int32:
+            nefc_idx, njmax_idx = c1, arg_map[a0.id][0]
+    if nefc_idx is None or njmax_idx is None:
+        return None
+    if not isinstance(body[3], ast.For) or not isinstance(body[3].target, ast.Name):
+        return None
+    efc_v = body[3].target.id
+    rownnz_idx = rowadr_idx = colind_idx = j_idx = vec_idx = out_idx = None
+    aref_idx = -1
+    for stmt in body[3].body:
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.value, ast.Call)
+            and len(stmt.value.args) == 7
+        ):
+            ca = stmt.value.args
+            if (
+                all(isinstance(ca[k], ast.Name) and ca[k].id in arg_map for k in (0, 1, 2, 3, 6))
+                and isinstance(ca[4], ast.Name)
+                and ca[4].id == w_name
+                and isinstance(ca[5], ast.Name)
+                and ca[5].id == efc_v
+            ):
+                r0, t0 = arg_map[ca[0].id]
+                r1, t1 = arg_map[ca[1].id]
+                r2, t2 = arg_map[ca[2].id]
+                r3, t3 = arg_map[ca[3].id]
+                r6, t6 = arg_map[ca[6].id]
+                if (
+                    matches_array_class(t0, array) and t0.ndim == 2 and t0.dtype == int32
+                    and matches_array_class(t1, array) and t1.ndim == 2 and t1.dtype == int32
+                    and matches_array_class(t2, array) and t2.ndim == 3 and t2.dtype == int32
+                    and matches_array_class(t3, array) and t3.ndim == 3 and t3.dtype == float32
+                    and matches_array_class(t6, array) and t6.ndim == 2 and t6.dtype == float32
+                ):
+                    rownnz_idx, rowadr_idx, colind_idx, j_idx, vec_idx = r0, r1, r2, r3, r6
+        elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.op, ast.Sub):
+            ar = _match_2d_sub(stmt.value, w_name, efc_v, arg_map, float32)
+            if ar is None:
+                return None
+            aref_idx = ar
+        elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            o = _match_2d_sub(stmt.targets[0], w_name, efc_v, arg_map, float32)
+            if o is not None:
+                out_idx = o
+    if any(x is None for x in (rownnz_idx, rowadr_idx, colind_idx, j_idx, vec_idx, out_idx)):
+        return None
+    return {
+        "role": "mul_jac_vec_sparse_noncompact",
+        "nefc_idx": int(nefc_idx),
+        "rownnz_idx": int(rownnz_idx),
+        "rowadr_idx": int(rowadr_idx),
+        "colind_idx": int(colind_idx),
+        "j_idx": int(j_idx),
+        "njmax_idx": int(njmax_idx),
+        "vec_idx": int(vec_idx),
+        "skip_idx": int(skip_idx),
+        "out_idx": int(out_idx),
+        "aref_idx": int(aref_idx),
+        "num_args": len(adj.args),
+    }
+
+
+_MW_SPARSE_PYR_CACHE: dict[tuple[Any, ...], tuple[int, int]] = {}
+
+
+def _emit_persistent_sparse_pyramidal_mw_cu(
+    nv_const: int,
+    ls_iterations: int,
+    st_sat: int,
+    st_quad: int,
+    st_lneg: int,
+    st_lpos: int,
+    rc_cap: int = 192,
+    always_rc: bool = False,
+    fuse_init: bool = False,
+) -> tuple[str, str]:
+    always_rc_s = "true" if always_rc else "false"
+    fuse_init_s = "true" if fuse_init else "false"
+    min_blocks = 20 if nv_const <= 24 else (16 if nv_const <= 48 else 4)
+    fi_suf = "_fi1" if fuse_init else ""
+    tri_nv = (nv_const * (nv_const + 1)) >> 1
+    kernel_name = (
+        f"wp_hip_persistent_bchol96_sp_pyr_nv{nv_const}_ls{ls_iterations}"
+        f"_rc{rc_cap}_ar{int(always_rc)}{fi_suf}"
+    )
+    src = f"""#define WP_NO_BFLOAT16
+#define WP_TILE_BLOCK_DIM 32
+#define WP_NO_CRT
+#include "builtin.h"
+
+struct PersistentSolveArgs {{
+    const wp::int32* M_mulm_rowadr;
+    const wp::uint64* M_mulm_entry;
+    const float* M_in;
+    const float* opt_tol;
+    const float* opt_ls_tol;
+    const wp::int32* ne_in;
+    const wp::int32* nf_in;
+    const wp::int32* nefc_in;
+    const float* qfrc_smooth;
+    const wp::int32* efc_J_rownnz;
+    const wp::int32* efc_J_rowadr;
+    const wp::int32* efc_J_colind;
+    const float* efc_J;
+    const float* efc_D;
+    const float* efc_frictionloss;
+    const float* inertia_scale;
+    unsigned char* search_unchanged;
+    float* Jaref;
+    float* search;
+    float* search_dot;
+    float* mv;
+    float* jv;
+    unsigned char* done;
+    float* qacc;
+    float* Ma;
+    wp::int32* overflow;
+    float* improvement;
+    float* alpha;
+    unsigned char* ls_exhausted;
+    float* qfrc_constraint;
+    float* efc_force;
+    wp::int32* efc_state;
+    wp::int32* quad_changed_ids;
+    wp::int32* quad_changed_count;
+    wp::int32* state_changed_count;
+    float* grad;
+    float* grad_dot;
+    float* newton_decrement;
+    float* grad_scale;
+    float* H;
+    wp::int32* solver_niter;
+    wp::int32* nsolving;
+    float* Hfactor;           // reuses M_colind slot
+    const wp::int32* M_hinit_i;
+    const float* efc_aref;
+
+    wp::int32 nworld;
+    wp::int32 nv;
+    wp::int32 njmax;
+    wp::int32 opt_iterations;
+    wp::int32 opt_tol_len;
+    wp::int32 opt_ls_tol_len;
+    wp::int32 overflow_ls_bit;
+    wp::int32 overflow_iter_bit;
+    wp::int32 h_shape1;       // matrix_size (e.g. 96)
+    wp::int32 h_shape2;
+    wp::int32 j_flat_len;
+    wp::int32 qids_cols;
+    wp::int32 s0_M;
+    wp::int32 s0_qfrc_smooth;
+    wp::int32 s0_rownnz;
+    wp::int32 s0_rowadr;
+    wp::int32 s0_colind;
+    wp::int32 s0_J;
+    wp::int32 s0_D;
+    wp::int32 s0_floss;
+    wp::int32 s0_Jaref;
+    wp::int32 s0_search;
+    wp::int32 s0_mv;
+    wp::int32 s0_jv;
+    wp::int32 s0_qacc;
+    wp::int32 s0_Ma;
+    wp::int32 s0_qfrc_constraint;
+    wp::int32 s0_efc_force;
+    wp::int32 s0_efc_state;
+    wp::int32 s0_qids;
+    wp::int32 s0_grad;
+    wp::int32 s0_H;
+    wp::int32 s1_H;
+    wp::int32 s1_Hfactor;     // reuses s1_J slot
+    wp::int32 s0_Hfactor;     // reuses nC slot
+    wp::int32 s0_aref;
+}};
+
+namespace {{
+
+constexpr int kNv = {nv_const};
+constexpr int kTriNv = {tri_nv};
+constexpr int kLsIters = {ls_iterations};
+constexpr int kRcCap = {rc_cap};
+constexpr int kRcSlots = {(rc_cap + 31) // 32};
+constexpr bool kAlwaysRc = {always_rc_s};
+constexpr bool kFuseInit = {fuse_init_s};
+constexpr int kStSat = {st_sat};
+constexpr int kStQuad = {st_quad};
+constexpr int kStLneg = {st_lneg};
+constexpr int kStLpos = {st_lpos};
+constexpr float kMjMinval = 1.0e-15f;
+constexpr float kMjMaxval = 1.0e10f;
+constexpr float kAlphaNoiseEps = 8.0f * 1.1920929e-07f;
+
+__device__ __forceinline__ float mw_safe_div(float x, float y) {{
+    return x / ((y != 0.0f) ? y : kMjMinval);
+}}
+
+__device__ __forceinline__ void mw_wave_barrier() {{
+    asm volatile("" ::: "memory");
+    __builtin_amdgcn_wave_barrier();
+}}
+
+__device__ __forceinline__ float mw_wave_sum_f32(float v) {{
+    v += __shfl_xor(v, 16, 32);
+    v += __shfl_xor(v, 8, 32);
+    v += __shfl_xor(v, 4, 32);
+    v += __shfl_xor(v, 2, 32);
+    v += __shfl_xor(v, 1, 32);
+    return v;
+}}
+
+struct Vec3f {{
+    float x, y, z;
+    __device__ __forceinline__ Vec3f() : x(0.0f), y(0.0f), z(0.0f) {{}}
+    __device__ __forceinline__ Vec3f(float a, float b, float c) : x(a), y(b), z(c) {{}}
+    __device__ __forceinline__ Vec3f operator+(const Vec3f& o) const {{ return Vec3f(x + o.x, y + o.y, z + o.z); }}
+    __device__ __forceinline__ Vec3f& operator+=(const Vec3f& o) {{ x += o.x; y += o.y; z += o.z; return *this; }}
+}};
+
+__device__ __forceinline__ bool mw_in_bracket(const Vec3f& x, const Vec3f& y) {{
+    return (x.y < y.y && y.y < 0.0f) || (x.y > y.y && y.y > 0.0f);
+}}
+
+__device__ __forceinline__ Vec3f mw_eval_pt(float q1, float q2, float alpha) {{
+    float aq2 = alpha * q2;
+    return Vec3f(alpha * aq2 + alpha * q1, 2.0f * aq2 + q1, 2.0f * q2);
+}}
+
+__device__ __forceinline__ Vec3f mw_eval_direct_shifted(float jaref, float jv, float d, float alpha, float offset) {{
+    float jvD = jv * d;
+    float h = jv * jvD;
+    float ah = alpha * h;
+    return Vec3f(alpha * (jvD * jaref + 0.5f * ah) + offset, jvD * jaref + ah, h);
+}}
+
+__device__ __forceinline__ float mw_floss_cost_diff(float start, float dx, float f, float rf, float d) {{
+    float x = start + dx;
+    if (-rf < start && start < rf && -rf < x && x < rf) {{
+        return 0.5f * d * dx * (x + start);
+    }}
+    if (start <= -rf && x <= -rf) return -f * dx;
+    if (start >= rf && x >= rf) return f * dx;
+    if (-rf < start && start < rf) {{
+        float gap = (x >= rf) ? (rf - start) : (rf + start);
+        return ((x >= rf) ? (f * dx) : (-f * dx)) - 0.5f * d * gap * gap;
+    }}
+    if (-rf < x && x < rf) {{
+        float abs_x = fabsf(x);
+        if (x * start >= 0.0f) {{
+            float gap = rf - abs_x;
+            return ((start >= rf) ? (f * dx) : (-f * dx)) + 0.5f * d * gap * gap;
+        }}
+        return -(f * (fabsf(start) - rf) + 0.5f * d * (rf - abs_x) * (rf + abs_x));
+    }}
+    return ((x >= rf) ? f : -f) * (x + start);
+}}
+
+__device__ __forceinline__ Vec3f mw_floss_shifted_one(
+    float start, float dx, float f, float rf, float d, float jvD, float h, float f_jv)
+{{
+    float x = start + dx;
+    float cost = mw_floss_cost_diff(start, dx, f, rf, d);
+    if (-rf < x && x < rf) return Vec3f(cost, jvD * x, h);
+    if (x <= -rf) return Vec3f(cost, -f_jv, 0.0f);
+    return Vec3f(cost, f_jv, 0.0f);
+}}
+
+__device__ __forceinline__ Vec3f mw_eval_efc_alpha0(
+    int efcid, int ne, int nf, float d, float fl, float ja, float jv)
+{{
+    if (efcid >= ne + nf) {{
+        if (ja < 0.0f) {{
+            float jvD = jv * d;
+            return Vec3f(0.5f * d * ja * ja, jvD * ja, jv * jvD);
+        }}
+        return Vec3f(0.0f, 0.0f, 0.0f);
+    }}
+    if (efcid >= ne) {{
+        float rf = mw_safe_div(fl, d);
+        if (-rf < ja && ja < rf) {{
+            float jvD = jv * d;
+            return Vec3f(0.5f * d * ja * ja, jvD * ja, jv * jvD);
+        }} else if (ja <= -rf) {{
+            return Vec3f(fl * (-0.5f * rf - ja), -fl * jv, 0.0f);
+        }} else {{
+            return Vec3f(fl * (-0.5f * rf + ja), fl * jv, 0.0f);
+        }}
+    }}
+    float jvD = jv * d;
+    return Vec3f(0.5f * d * ja * ja, jvD * ja, jv * jvD);
+}}
+
+__device__ __forceinline__ Vec3f mw_eval_efc_1alpha(
+    int efcid, float alpha, int ne, int nf, float d, float fl, float ja, float jv)
+{{
+    if (efcid >= ne + nf) {{
+        float x = ja + alpha * jv;
+        float quad0 = 0.5f * d * ja * ja;
+        float cost0 = (ja < 0.0f) ? quad0 : 0.0f;
+        float offset = quad0 - cost0;
+        if (x < 0.0f) return mw_eval_direct_shifted(ja, jv, d, alpha, offset);
+        return Vec3f(-cost0, 0.0f, 0.0f);
+    }}
+    if (efcid >= ne) {{
+        float rf = mw_safe_div(fl, d);
+        float jvD = jv * d;
+        return mw_floss_shifted_one(ja, alpha * jv, fl, rf, d, jvD, jv * jvD, fl * jv);
+    }}
+    return mw_eval_direct_shifted(ja, jv, d, alpha, 0.0f);
+}}
+
+__device__ __forceinline__ void mw_eval_efc_3alphas(
+    int efcid, float a_lo, float a_hi, float a_mid, int ne, int nf,
+    float d, float fl, float ja, float jv,
+    Vec3f& out_lo, Vec3f& out_hi, Vec3f& out_mid)
+{{
+    if (efcid >= ne + nf) {{
+        float quad0 = 0.5f * d * ja * ja;
+        float cost0 = (ja < 0.0f) ? quad0 : 0.0f;
+        float offset = quad0 - cost0;
+        float jvD = jv * d;
+        float g0 = jvD * ja;
+        float h = jv * jvD;
+        if (ja + a_lo * jv < 0.0f) {{
+            float ah = a_lo * h;
+            out_lo += Vec3f(a_lo * (g0 + 0.5f * ah) + offset, g0 + ah, h);
+        }} else {{
+            out_lo.x -= cost0;
+        }}
+        if (ja + a_hi * jv < 0.0f) {{
+            float ah = a_hi * h;
+            out_hi += Vec3f(a_hi * (g0 + 0.5f * ah) + offset, g0 + ah, h);
+        }} else {{
+            out_hi.x -= cost0;
+        }}
+        if (ja + a_mid * jv < 0.0f) {{
+            float ah = a_mid * h;
+            out_mid += Vec3f(a_mid * (g0 + 0.5f * ah) + offset, g0 + ah, h);
+        }} else {{
+            out_mid.x -= cost0;
+        }}
+        return;
+    }}
+    if (efcid >= ne) {{
+        float rf = mw_safe_div(fl, d);
+        float jvD = jv * d;
+        float h = jv * jvD;
+        float f_jv = fl * jv;
+        out_lo += mw_floss_shifted_one(ja, a_lo * jv, fl, rf, d, jvD, h, f_jv);
+        out_hi += mw_floss_shifted_one(ja, a_hi * jv, fl, rf, d, jvD, h, f_jv);
+        out_mid += mw_floss_shifted_one(ja, a_mid * jv, fl, rf, d, jvD, h, f_jv);
+        return;
+    }}
+    out_lo += mw_eval_direct_shifted(ja, jv, d, a_lo, 0.0f);
+    out_hi += mw_eval_direct_shifted(ja, jv, d, a_hi, 0.0f);
+    out_mid += mw_eval_direct_shifted(ja, jv, d, a_mid, 0.0f);
+}}
+
+__device__ __forceinline__ int mw_off_idx(int tr, int tc) {{
+    return ((tr * (9 - tr)) >> 1) + (tc - 1);
+}}
+
+__device__ __forceinline__ wp::uint32 mw_wave_or_u32(wp::uint32 v) {{
+    v |= __shfl_xor(v, 16, 32);
+    v |= __shfl_xor(v, 8, 32);
+    v |= __shfl_xor(v, 4, 32);
+    v |= __shfl_xor(v, 2, 32);
+    v |= __shfl_xor(v, 1, 32);
+    return v;
+}}
+
+__device__ __forceinline__ wp::vec_t<2, float> mw_bchol_mode0(
+    float* H_w, float* U_w, float* grad_w, float* search_w, wp::uint32* sb_ptr,
+    int mat_n, int h_shape2, int s1_H, int s1_U)
+{{
+    wp::array_t<float> arr_H;
+    arr_H.data = H_w; arr_H.grad = nullptr;
+    arr_H.shape[0] = mat_n; arr_H.shape[1] = h_shape2;
+    arr_H.strides[0] = s1_H * 4; arr_H.strides[1] = 4; arr_H.ndim = 2;
+
+    wp::array_t<float> arr_U;
+    arr_U.data = U_w; arr_U.grad = nullptr;
+    arr_U.shape[0] = mat_n; arr_U.shape[1] = h_shape2;
+    arr_U.strides[0] = s1_U * 4; arr_U.strides[1] = 4; arr_U.ndim = 2;
+
+    wp::array_t<float> arr_b;
+    arr_b.data = grad_w; arr_b.grad = nullptr;
+    arr_b.shape[0] = mat_n; arr_b.shape[1] = 1;
+    arr_b.strides[0] = 4; arr_b.strides[1] = 4; arr_b.ndim = 2;
+
+    wp::array_t<float> arr_x;
+    arr_x.data = search_w; arr_x.grad = nullptr;
+    arr_x.shape[0] = mat_n; arr_x.shape[1] = 1;
+    arr_x.strides[0] = 4; arr_x.strides[1] = 4; arr_x.ndim = 2;
+
+    wp::array_t<wp::uint32> arr_sb;
+    arr_sb.data = sb_ptr; arr_sb.grad = nullptr;
+    arr_sb.shape[0] = 1; arr_sb.shape[1] = 5;
+    arr_sb.strides[0] = 20; arr_sb.strides[1] = 4; arr_sb.ndim = 2;
+
+    wp::vec_t<2, float> sums(0.0f, 0.0f);
+    wp::hip_blocked_cholesky_augmented_factorize_solve_96_sideband<true, kNv, 0, true>(
+        arr_H, arr_b, mat_n, arr_U, arr_x, arr_sb, 0, &sums);
+    return sums;
+}}
+
+__device__ __forceinline__ wp::vec_t<2, float> mw_bchol_mode1(
+    float* H_w, float* U_w, float* grad_w, float* search_w, wp::uint32* sb_ptr,
+    int mat_n, int h_shape2, int s1_H, int s1_U)
+{{
+    wp::array_t<float> arr_H;
+    arr_H.data = H_w; arr_H.grad = nullptr;
+    arr_H.shape[0] = mat_n; arr_H.shape[1] = h_shape2;
+    arr_H.strides[0] = s1_H * 4; arr_H.strides[1] = 4; arr_H.ndim = 2;
+
+    wp::array_t<float> arr_U;
+    arr_U.data = U_w; arr_U.grad = nullptr;
+    arr_U.shape[0] = mat_n; arr_U.shape[1] = h_shape2;
+    arr_U.strides[0] = s1_U * 4; arr_U.strides[1] = 4; arr_U.ndim = 2;
+
+    wp::array_t<float> arr_b;
+    arr_b.data = grad_w; arr_b.grad = nullptr;
+    arr_b.shape[0] = mat_n; arr_b.shape[1] = 1;
+    arr_b.strides[0] = 4; arr_b.strides[1] = 4; arr_b.ndim = 2;
+
+    wp::array_t<float> arr_x;
+    arr_x.data = search_w; arr_x.grad = nullptr;
+    arr_x.shape[0] = mat_n; arr_x.shape[1] = 1;
+    arr_x.strides[0] = 4; arr_x.strides[1] = 4; arr_x.ndim = 2;
+
+    wp::array_t<wp::uint32> arr_sb;
+    arr_sb.data = sb_ptr; arr_sb.grad = nullptr;
+    arr_sb.shape[0] = 1; arr_sb.shape[1] = 5;
+    arr_sb.strides[0] = 20; arr_sb.strides[1] = 4; arr_sb.ndim = 2;
+
+    wp::vec_t<2, float> sums(0.0f, 0.0f);
+    wp::hip_blocked_cholesky_augmented_factorize_solve_96_sideband<true, kNv, 1, true>(
+        arr_H, arr_b, mat_n, arr_U, arr_x, arr_sb, 0, &sums);
+    return sums;
+}}
+
+__device__ __forceinline__ wp::vec_t<2, float> mw_bchol_mode2(
+    float* U_w, float* grad_w, float* search_w,
+    int mat_n, int h_shape2, int s1_U, wp::uint32 known_nz_mask)
+{{
+    wp::array_t<float> arr_U;
+    arr_U.data = U_w; arr_U.grad = nullptr;
+    arr_U.shape[0] = mat_n; arr_U.shape[1] = h_shape2;
+    arr_U.strides[0] = s1_U * 4; arr_U.strides[1] = 4; arr_U.ndim = 2;
+
+    wp::array_t<float> arr_b;
+    arr_b.data = grad_w; arr_b.grad = nullptr;
+    arr_b.shape[0] = mat_n; arr_b.shape[1] = 1;
+    arr_b.strides[0] = 4; arr_b.strides[1] = 4; arr_b.ndim = 2;
+
+    wp::array_t<float> arr_x;
+    arr_x.data = search_w; arr_x.grad = nullptr;
+    arr_x.shape[0] = mat_n; arr_x.shape[1] = 1;
+    arr_x.strides[0] = 4; arr_x.strides[1] = 4; arr_x.ndim = 2;
+
+    wp::vec_t<2, float> sums(0.0f, 0.0f);
+    wp::hip_blocked_cholesky_solve_96<true, kNv>(
+        arr_U, arr_b, mat_n, arr_x, &sums, known_nz_mask);
+    return sums;
+}}
+
+__device__ __forceinline__ float mw_compute_force(const float* fl_w, int efcid, int st, float d_v, float ja_v) {{
+    if (st == kStQuad) return -d_v * ja_v;
+    if (st == kStSat) return 0.0f;
+    const float fl = fl_w[efcid];
+    return (st == kStLneg) ? fl : -fl;
+}}
+
+__device__ __forceinline__ void mw_accum_outer_upper(
+    float* __restrict__ H_w, size_t s1_H, int lane, int rnnz, int c_lane, float j_lane, float d,
+    wp::uint32& h_tile_nz)
+{{
+    if (rnnz <= 15) {{
+        const int half = (rnnz + 1) >> 1;
+        const int slot_half = lane >> 4;
+        const int pos = lane & 15;
+        for (int t = 0; (t << 1) < half; ++t) {{
+            const int k = (t << 1) + slot_half;
+            int ia = 0;
+            int ib = 0;
+            bool valid = false;
+            if (k < half && pos <= rnnz) {{
+                const int len_first = rnnz - k;
+                if (pos < len_first) {{
+                    ia = k;
+                    ib = k + pos;
+                    valid = true;
+                }} else {{
+                    const int b = rnnz - 1 - k;
+                    if (b > k) {{
+                        ia = b;
+                        ib = b + (pos - len_first);
+                        valid = (ib < rnnz);
+                    }}
+                }}
+            }}
+            const int ca = __shfl(c_lane, ia, 32);
+            const int cb = __shfl(c_lane, ib, 32);
+            const float ja = __shfl(j_lane, ia, 32);
+            const float jb = __shfl(j_lane, ib, 32);
+            if (valid) {{
+                const float prod = (d * ja) * jb;
+                if (prod != 0.0f) {{
+                    const int r = (ca <= cb) ? ca : cb;
+                    const int c = (ca <= cb) ? cb : ca;
+                    H_w[static_cast<size_t>(r) * s1_H + c] += prod;
+                    const int tr = r >> 4;
+                    const int tc = c >> 4;
+                    if (tr < tc) h_tile_nz |= (1u << mw_off_idx(tr, tc));
+                }}
+            }}
+        }}
+    }} else {{
+        for (int a = 0; a < rnnz; ++a) {{
+            const int ca = __shfl(c_lane, a, 32);
+            const float dja = d * __shfl(j_lane, a, 32);
+            if (lane >= a && lane < rnnz && dja != 0.0f) {{
+                const float prod = dja * j_lane;
+                if (prod != 0.0f) {{
+                    const int r = (ca <= c_lane) ? ca : c_lane;
+                    const int c = (ca <= c_lane) ? c_lane : ca;
+                    H_w[static_cast<size_t>(r) * s1_H + c] += prod;
+                    const int tr = r >> 4;
+                    const int tc = c >> 4;
+                    if (tr < tc) h_tile_nz |= (1u << mw_off_idx(tr, tc));
+                }}
+            }}
+        }}
+    }}
+}}
+
+}}  // namespace
+
+extern "C" __launch_bounds__(32, 8) __global__ void {kernel_name}(PersistentSolveArgs args) {{
+    __shared__ wp::uint32 lds_sb[5];
+
+    const int w = static_cast<int>(blockIdx.x);
+    if (w >= args.nworld) return;
+    wp::tile_shared_storage_t::init();
+    float* lds_vec = reinterpret_cast<float*>(wp::tile_shared_storage_t::alloc(0));
+    float* lds_jv = lds_vec + kNv;
+    float* lds_force = lds_jv + kRcCap;
+    unsigned short* lds_qids = reinterpret_cast<unsigned short*>(lds_force + kRcCap);
+    float r_ja[kRcSlots];
+    wp::uint32 r_st = 0u;
+    auto get_r_st = [&](int s) -> int {{ return static_cast<int>((r_st >> (s << 1)) & 3u); }};
+    auto set_r_st = [&](int s, int v) {{ r_st = (r_st & ~(3u << (s << 1))) | (static_cast<wp::uint32>(v & 3) << (s << 1)); }};
+    const int lane = static_cast<int>(threadIdx.x);
+    if (lane < 5) lds_sb[lane] = 0u;
+    wp::uint32 h_nz_mask = 0u;
+    bool h_nz_valid = false;
+    const unsigned int lower_mask = (1u << lane) - 1u;
+
+    const int r0 = lane;
+    const int r1 = lane + 32;
+    const int r2 = lane + 64;
+    const bool has1 = (r1 < kNv);
+    const bool has2 = (r2 < kNv);
+
+    const size_t uw = static_cast<size_t>(w);
+    const int ne = args.ne_in[w];
+    const int nf = args.nf_in[w];
+    const int nefc_raw = args.nefc_in[w];
+    const int nefc = (nefc_raw < args.njmax) ? nefc_raw : args.njmax;
+    const bool use_rc = kAlwaysRc || (nefc <= kRcCap);
+
+    float ma0 = 0.0f, ma1 = 0.0f, ma2 = 0.0f;
+    float mv0 = 0.0f, mv1 = 0.0f, mv2 = 0.0f;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+
+    int niter = 0;
+    float search_dot = 0.0f;
+    float grad_dot = 0.0f;
+    float ndec = 0.0f;
+    float grad_scale = 1.0f;
+    bool search_unchanged = false;
+    bool jv_dirty = false;
+
+    auto mul_m_from_lds_vec = [&](float& out0, float& out1, float& out2) {{
+        const float* __restrict__ M_w = args.M_in + uw * static_cast<size_t>(args.s0_M);
+        {{
+            const int st = args.M_mulm_rowadr[r0];
+            const int en = args.M_mulm_rowadr[r0 + 1];
+            float acc = 0.0f;
+            for (int k = st; k < en; ++k) {{
+                const wp::uint64 ent = args.M_mulm_entry[k];
+                acc = fmaf(M_w[static_cast<int>(ent >> 32ull)], lds_vec[static_cast<int>(ent)], acc);
+            }}
+            out0 = acc;
+        }}
+        if (has1) {{
+            const int st = args.M_mulm_rowadr[r1];
+            const int en = args.M_mulm_rowadr[r1 + 1];
+            float acc = 0.0f;
+            for (int k = st; k < en; ++k) {{
+                const wp::uint64 ent = args.M_mulm_entry[k];
+                acc = fmaf(M_w[static_cast<int>(ent >> 32ull)], lds_vec[static_cast<int>(ent)], acc);
+            }}
+            out1 = acc;
+        }}
+        if (has2) {{
+            const int st = args.M_mulm_rowadr[r2];
+            const int en = args.M_mulm_rowadr[r2 + 1];
+            float acc = 0.0f;
+            for (int k = st; k < en; ++k) {{
+                const wp::uint64 ent = args.M_mulm_entry[k];
+                acc = fmaf(M_w[static_cast<int>(ent >> 32ull)], lds_vec[static_cast<int>(ent)], acc);
+            }}
+            out2 = acc;
+        }}
+    }};
+
+    if constexpr (kFuseInit) {{
+        const bool is_done = (args.done[w] != 0);
+        if (lane == 0) {{
+            args.search_unchanged[w] = 0;
+            if (w == 0) *args.nsolving = 0;
+        }}
+        if (is_done && nefc == 0) return;
+
+        {{
+            const float* __restrict__ qacc_w = args.qacc + uw * static_cast<size_t>(args.s0_qacc);
+            lds_vec[r0] = qacc_w[r0];
+            if (has1) lds_vec[r1] = qacc_w[r1];
+            if (has2) lds_vec[r2] = qacc_w[r2];
+            lds_jv[r0] = 0.0f;
+            if (has1) lds_jv[r1] = 0.0f;
+            if (has2) lds_jv[r2] = 0.0f;
+        }}
+        mw_wave_barrier();
+
+        float* __restrict__ H_w = args.H + uw * static_cast<size_t>(args.s0_H);
+        const size_t s1_H = static_cast<size_t>(args.s1_H);
+        const int mat_n = args.h_shape1;
+        if (!is_done) {{
+            const int ntiles = mat_n >> 4;
+            if (((reinterpret_cast<unsigned long long>(H_w) & 15ull) == 0ull) && ((s1_H & 3u) == 0u)) {{
+                const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                const int c4 = (lane & 3) << 2;
+                const int r_base = lane >> 2;
+                for (int tr = 0; tr < ntiles; ++tr) {{
+                    const int br = tr << 4;
+                    for (int tc = tr; tc < ntiles; ++tc) {{
+                        float* __restrict__ tile_p = H_w + static_cast<size_t>(br) * s1_H + (tc << 4);
+                        *reinterpret_cast<float4*>(tile_p + static_cast<size_t>(r_base) * s1_H + c4) = z4;
+                        *reinterpret_cast<float4*>(tile_p + static_cast<size_t>(r_base + 8) * s1_H + c4) = z4;
+                    }}
+                }}
+                for (int r = kNv + lane; r < mat_n; r += 32) {{
+                    H_w[static_cast<size_t>(r) * s1_H + r] = 1.0f;
+                }}
+            }} else {{
+                for (int r = 0; r < mat_n; ++r) {{
+                    float* __restrict__ H_row = H_w + static_cast<size_t>(r) * s1_H;
+                    for (int c = r + lane; c < mat_n; c += 32) {{
+                        H_row[c] = (r >= kNv && c == r) ? 1.0f : 0.0f;
+                    }}
+                }}
+            }}
+        }}
+        h_nz_valid = true;
+        wp::uint32 init_tile_nz = 0u;
+
+        {{
+            const wp::int32* __restrict__ rownnz_w = args.efc_J_rownnz + uw * static_cast<size_t>(args.s0_rownnz);
+            const wp::int32* __restrict__ rowadr_w = args.efc_J_rowadr + uw * static_cast<size_t>(args.s0_rowadr);
+            const wp::int32* __restrict__ colind_w = args.efc_J_colind + uw * static_cast<size_t>(args.s0_colind);
+            const float* __restrict__ J_w = args.efc_J + uw * static_cast<size_t>(args.s0_J);
+            const float* __restrict__ D_w = args.efc_D + uw * static_cast<size_t>(args.s0_D);
+            const float* __restrict__ fl_w = args.efc_frictionloss + uw * static_cast<size_t>(args.s0_floss);
+            const float* __restrict__ aref_w = args.efc_aref + uw * static_cast<size_t>(args.s0_aref);
+            float* __restrict__ Jaref_w = args.Jaref + uw * static_cast<size_t>(args.s0_Jaref);
+            float* __restrict__ force_w = args.efc_force + uw * static_cast<size_t>(args.s0_efc_force);
+            wp::int32* __restrict__ state_w = args.efc_state + uw * static_cast<size_t>(args.s0_efc_state);
+
+            for (int efcid = 0; efcid < nefc; ) {{
+                const int rnnz0 = rownnz_w[efcid];
+                const int rnnz1 = (efcid + 1 < nefc) ? rownnz_w[efcid + 1] : 99;
+                if (rnnz0 <= 16 && rnnz1 <= 16) {{
+                    const int half = lane >> 4;
+                    const int sub = lane & 15;
+                    const int my_efc = efcid + half;
+                    const int my_rnnz = half ? rnnz1 : rnnz0;
+                    const int radr = rowadr_w[my_efc];
+                    int c_sub = 0;
+                    float j_sub = 0.0f;
+                    float dp = 0.0f;
+                    if (sub < my_rnnz) {{
+                        const int sid = radr + sub;
+                        c_sub = colind_w[sid];
+                        j_sub = J_w[sid];
+                        dp = j_sub * lds_vec[c_sub];
+                    }}
+                    dp += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, dp), 0xb1, 0xf, 0xf, true));
+                    dp += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, dp), 0x4e, 0xf, 0xf, true));
+                    dp += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, dp), 0x164, 0xf, 0xf, true));
+                    dp += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, dp), 0x168, 0xf, 0xf, true));
+                    const float ja = dp - aref_w[my_efc];
+                    if (is_done) {{
+                        if (sub == 0) Jaref_w[my_efc] = ja;
+                    }} else {{
+                        const float d = D_w[my_efc];
+                        float f_val = 0.0f;
+                        int st = kStSat;
+                        if (my_efc < ne) {{
+                            f_val = -d * ja; st = kStQuad;
+                        }} else if (nf > 0 && my_efc < ne + nf) {{
+                            const float fl = fl_w[my_efc];
+                            const float rf = mw_safe_div(fl, d);
+                            if (ja <= -rf) {{ f_val = fl; st = kStLneg; }}
+                            else if (ja >= rf) {{ f_val = -fl; st = kStLpos; }}
+                            else {{ f_val = -d * ja; st = kStQuad; }}
+                        }} else {{
+                            if (ja < 0.0f) {{ f_val = -d * ja; st = kStQuad; }}
+                        }}
+                        const float ja0_b = __shfl(ja, 0, 32);
+                        const float ja1_b = __shfl(ja, 16, 32);
+                        const int st0_b = __builtin_amdgcn_readlane(st, 0);
+                        const int st1_b = __builtin_amdgcn_readlane(st, 16);
+                        if (use_rc) {{
+                            if ((efcid & 31) == lane) {{
+                                const int slot_s = efcid >> 5;
+                                r_ja[slot_s] = ja0_b;
+                                set_r_st(slot_s, st0_b);
+                            }}
+                            if (((efcid + 1) & 31) == lane) {{
+                                const int slot_s = (efcid + 1) >> 5;
+                                r_ja[slot_s] = ja1_b;
+                                set_r_st(slot_s, st1_b);
+                            }}
+                        }} else if (sub == 0) {{
+                            Jaref_w[my_efc] = ja;
+                            force_w[my_efc] = f_val;
+                            state_w[my_efc] = st;
+                        }}
+                        if (f_val != 0.0f && sub < my_rnnz) {{
+                            ::atomicAdd(&lds_jv[c_sub], j_sub * f_val);
+                        }}
+                        const float d0_b = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, d), 0));
+                        const float d1_b = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, d), 16));
+                        if (st0_b == kStQuad && d0_b != 0.0f) {{
+                            mw_accum_outer_upper(H_w, s1_H, lane, rnnz0, c_sub, j_sub, d0_b, init_tile_nz);
+                        }}
+                        if (st1_b == kStQuad && d1_b != 0.0f) {{
+                            const int c1_lane = __shfl(c_sub, (lane & 15) + 16, 32);
+                            const float j1_lane = __shfl(j_sub, (lane & 15) + 16, 32);
+                            mw_accum_outer_upper(H_w, s1_H, lane, rnnz1, c1_lane, j1_lane, d1_b, init_tile_nz);
+                        }}
+                    }}
+                    efcid += 2;
+                    continue;
+                }}
+                const int rnnz = rnnz0;
+                const int radr = rowadr_w[efcid];
+                if (rnnz <= 32) {{
+                    int c_lane = 0;
+                    float j_lane = 0.0f;
+                    float dot_part = 0.0f;
+                    if (lane < rnnz) {{
+                        const int sid = radr + lane;
+                        c_lane = colind_w[sid];
+                        j_lane = J_w[sid];
+                        dot_part = j_lane * lds_vec[c_lane];
+                    }}
+                    const float ja = mw_wave_sum_f32(dot_part) - aref_w[efcid];
+                    if (is_done) {{
+                        if (lane == 0) Jaref_w[efcid] = ja;
+                    }} else {{
+                        const float d = D_w[efcid];
+                        float f_val = 0.0f;
+                        int st = kStSat;
+                        if (efcid < ne) {{
+                            f_val = -d * ja; st = kStQuad;
+                        }} else if (nf > 0 && efcid < ne + nf) {{
+                            const float fl = fl_w[efcid];
+                            const float rf = mw_safe_div(fl, d);
+                            if (ja <= -rf) {{ f_val = fl; st = kStLneg; }}
+                            else if (ja >= rf) {{ f_val = -fl; st = kStLpos; }}
+                            else {{ f_val = -d * ja; st = kStQuad; }}
+                        }} else {{
+                            if (ja < 0.0f) {{ f_val = -d * ja; st = kStQuad; }}
+                        }}
+                        if (use_rc) {{
+                            if ((efcid & 31) == lane) {{
+                                const int slot_s = efcid >> 5;
+                                r_ja[slot_s] = ja;
+                                set_r_st(slot_s, st);
+                            }}
+                        }} else if (lane == 0) {{
+                            Jaref_w[efcid] = ja;
+                            force_w[efcid] = f_val;
+                            state_w[efcid] = st;
+                        }}
+                        if (f_val != 0.0f && lane < rnnz) {{
+                            lds_jv[c_lane] += j_lane * f_val;
+                        }}
+                        if (st == kStQuad && d != 0.0f) {{
+                            mw_accum_outer_upper(H_w, s1_H, lane, rnnz, c_lane, j_lane, d, init_tile_nz);
+                        }}
+                    }}
+                }} else {{
+                    float dot_part = 0.0f;
+                    for (int k = lane; k < rnnz; k += 32) {{
+                        const int sid = radr + k;
+                        dot_part += J_w[sid] * lds_vec[colind_w[sid]];
+                    }}
+                    const float ja = mw_wave_sum_f32(dot_part) - aref_w[efcid];
+                    if (is_done) {{
+                        if (lane == 0) Jaref_w[efcid] = ja;
+                    }} else {{
+                        const float d = D_w[efcid];
+                        float f_val = 0.0f;
+                        int st = kStSat;
+                        if (efcid < ne) {{
+                            f_val = -d * ja; st = kStQuad;
+                        }} else if (nf > 0 && efcid < ne + nf) {{
+                            const float fl = fl_w[efcid];
+                            const float rf = mw_safe_div(fl, d);
+                            if (ja <= -rf) {{ f_val = fl; st = kStLneg; }}
+                            else if (ja >= rf) {{ f_val = -fl; st = kStLpos; }}
+                            else {{ f_val = -d * ja; st = kStQuad; }}
+                        }} else {{
+                            if (ja < 0.0f) {{ f_val = -d * ja; st = kStQuad; }}
+                        }}
+                        if (use_rc) {{
+                            if ((efcid & 31) == lane) {{
+                                const int slot_s = efcid >> 5;
+                                r_ja[slot_s] = ja;
+                                set_r_st(slot_s, st);
+                            }}
+                        }} else if (lane == 0) {{
+                            Jaref_w[efcid] = ja;
+                            force_w[efcid] = f_val;
+                            state_w[efcid] = st;
+                        }}
+                        if (f_val != 0.0f) {{
+                            for (int k = lane; k < rnnz; k += 32) {{
+                                const int sid = radr + k;
+                                ::atomicAdd(&lds_jv[colind_w[sid]], J_w[sid] * f_val);
+                            }}
+                        }}
+                        if (st == kStQuad && d != 0.0f) {{
+                            h_nz_valid = false;
+                            for (int a = 0; a < rnnz; ++a) {{
+                                const int sa = radr + a;
+                                const int ca = colind_w[sa];
+                                const float dja = d * J_w[sa];
+                                if (dja == 0.0f) continue;
+                                for (int b = a + lane; b < rnnz; b += 32) {{
+                                    const int sb = radr + b;
+                                    const int cb = colind_w[sb];
+                                    const int r = (ca <= cb) ? ca : cb;
+                                    const int c = (ca <= cb) ? cb : ca;
+                                    ::atomicAdd(&H_w[static_cast<size_t>(r) * s1_H + c], dja * J_w[sb]);
+                                }}
+                            }}
+                        }}
+                    }}
+                }}
+                efcid += 1;
+            }}
+        }}
+        if (is_done) return;
+        mw_wave_barrier();
+
+        {{
+            const float* __restrict__ M_w = args.M_in + uw * static_cast<size_t>(args.s0_M);
+            {{
+                const int st = args.M_mulm_rowadr[r0];
+                const int en = args.M_mulm_rowadr[r0 + 1];
+                float acc = 0.0f;
+                for (int k = st; k < en; ++k) {{
+                    const wp::uint64 ent = args.M_mulm_entry[k];
+                    const int col = static_cast<int>(ent);
+                    const float mv = M_w[static_cast<int>(ent >> 32ull)];
+                    acc = fmaf(mv, lds_vec[col], acc);
+                    if (col >= r0) {{
+                        H_w[static_cast<size_t>(r0) * s1_H + col] += mv;
+                        const int tr = r0 >> 4;
+                        const int tc = col >> 4;
+                        if (tr < tc && mv != 0.0f) init_tile_nz |= (1u << mw_off_idx(tr, tc));
+                    }}
+                }}
+                ma0 = acc;
+            }}
+            if (has1) {{
+                const int st = args.M_mulm_rowadr[r1];
+                const int en = args.M_mulm_rowadr[r1 + 1];
+                float acc = 0.0f;
+                for (int k = st; k < en; ++k) {{
+                    const wp::uint64 ent = args.M_mulm_entry[k];
+                    const int col = static_cast<int>(ent);
+                    const float mv = M_w[static_cast<int>(ent >> 32ull)];
+                    acc = fmaf(mv, lds_vec[col], acc);
+                    if (col >= r1) {{
+                        H_w[static_cast<size_t>(r1) * s1_H + col] += mv;
+                        const int tr = r1 >> 4;
+                        const int tc = col >> 4;
+                        if (tr < tc && mv != 0.0f) init_tile_nz |= (1u << mw_off_idx(tr, tc));
+                    }}
+                }}
+                ma1 = acc;
+            }}
+            if (has2) {{
+                const int st = args.M_mulm_rowadr[r2];
+                const int en = args.M_mulm_rowadr[r2 + 1];
+                float acc = 0.0f;
+                for (int k = st; k < en; ++k) {{
+                    const wp::uint64 ent = args.M_mulm_entry[k];
+                    const int col = static_cast<int>(ent);
+                    const float mv = M_w[static_cast<int>(ent >> 32ull)];
+                    acc = fmaf(mv, lds_vec[col], acc);
+                    if (col >= r2) {{
+                        H_w[static_cast<size_t>(r2) * s1_H + col] += mv;
+                        const int tr = r2 >> 4;
+                        const int tc = col >> 4;
+                        if (tr < tc && mv != 0.0f) init_tile_nz |= (1u << mw_off_idx(tr, tc));
+                    }}
+                }}
+                ma2 = acc;
+            }}
+        }}
+        {{
+            const float* __restrict__ qs_w = args.qfrc_smooth + uw * static_cast<size_t>(args.s0_qfrc_smooth);
+            float* __restrict__ qf_w = args.qfrc_constraint + uw * static_cast<size_t>(args.s0_qfrc_constraint);
+            float* __restrict__ grad_w = args.grad + uw * static_cast<size_t>(args.s0_grad);
+            const float qf0 = lds_jv[r0];
+            const float qf1 = has1 ? lds_jv[r1] : 0.0f;
+            const float qf2 = has2 ? lds_jv[r2] : 0.0f;
+            const float g0 = (ma0 - qs_w[r0]) - qf0;
+            const float g1 = has1 ? ((ma1 - qs_w[r1]) - qf1) : 0.0f;
+            const float g2 = has2 ? ((ma2 - qs_w[r2]) - qf2) : 0.0f;
+            qf_w[r0] = qf0; grad_w[r0] = g0;
+            if (has1) {{ qf_w[r1] = qf1; grad_w[r1] = g1; }}
+            if (has2) {{ qf_w[r2] = qf2; grad_w[r2] = g2; }}
+            if (r2 >= kNv && r2 < mat_n) grad_w[r2] = 0.0f;
+            grad_dot = mw_wave_sum_f32(g0 * g0 + g1 * g1 + g2 * g2);
+        }}
+        h_nz_mask = mw_wave_or_u32(init_tile_nz);
+        if (lane == 0) {{
+            lds_sb[1] = h_nz_valid ? (h_nz_mask | (1u << 15)) : 0u;
+            lds_sb[4] = lds_sb[1];
+        }}
+        mw_wave_barrier();
+
+        grad_scale = 1.0f;
+        search_unchanged = false;
+        niter = args.solver_niter[w];
+    }} else {{
+        if (args.done[w]) {{
+            if (lane == 0) {{
+                args.quad_changed_count[w] = 0;
+                args.state_changed_count[w] = 0;
+                args.search_unchanged[w] = 1;
+            }}
+            return;
+        }}
+        niter = args.solver_niter[w];
+        search_dot = args.search_dot[w];
+        grad_dot = args.grad_dot[w];
+        ndec = args.newton_decrement[w];
+        grad_scale = args.grad_scale[w];
+        search_unchanged = (args.search_unchanged[w] != 0);
+        {{
+            const float* __restrict__ search_w = args.search + uw * static_cast<size_t>(args.s0_search);
+            const float* __restrict__ Ma_w = args.Ma + uw * static_cast<size_t>(args.s0_Ma);
+            const float* __restrict__ mv_w = args.mv + uw * static_cast<size_t>(args.s0_mv);
+            s0 = search_w[r0]; ma0 = Ma_w[r0]; mv0 = search_unchanged ? mv_w[r0] : 0.0f;
+            lds_vec[r0] = s0;
+            if (has1) {{ s1 = search_w[r1]; ma1 = Ma_w[r1]; mv1 = search_unchanged ? mv_w[r1] : 0.0f; lds_vec[r1] = s1; }}
+            if (has2) {{ s2 = search_w[r2]; ma2 = Ma_w[r2]; mv2 = search_unchanged ? mv_w[r2] : 0.0f; lds_vec[r2] = s2; }}
+        }}
+        if (use_rc) {{
+            const float* __restrict__ Jaref_w = args.Jaref + uw * static_cast<size_t>(args.s0_Jaref);
+            const float* __restrict__ jv_w = args.jv + uw * static_cast<size_t>(args.s0_jv);
+            const wp::int32* __restrict__ state_w = args.efc_state + uw * static_cast<size_t>(args.s0_efc_state);
+            #pragma unroll
+            for (int s = 0; s < kRcSlots; ++s) {{
+                const int efcid = (s << 5) + lane;
+                if (efcid < nefc) {{
+                    r_ja[s] = Jaref_w[efcid];
+                    set_r_st(s, state_w[efcid]);
+                    if (search_unchanged) lds_jv[efcid] = jv_w[efcid];
+                }}
+            }}
+        }}
+        mw_wave_barrier();
+    }}
+
+    const float tol = args.opt_tol[w % args.opt_tol_len];
+    const float ls_tol = args.opt_ls_tol[w % args.opt_ls_tol_len];
+    const float scale = args.inertia_scale[w];
+    bool need_mul_m = !search_unchanged;
+    bool init_pass = kFuseInit;
+
+    while (true) {{
+        float alpha = 0.0f;
+        float imp = 0.0f;
+        bool ls_exhausted = false;
+        int qcnt = 0;
+        int changed_sum = 0;
+        const float* __restrict__ fl_w = args.efc_frictionloss + uw * static_cast<size_t>(args.s0_floss);
+        const float* __restrict__ D_w = args.efc_D + uw * static_cast<size_t>(args.s0_D);
+        float* __restrict__ Jaref_w = args.Jaref + uw * static_cast<size_t>(args.s0_Jaref);
+        float* __restrict__ jv_w = args.jv + uw * static_cast<size_t>(args.s0_jv);
+
+        if (!init_pass) {{
+        // Stage 1 + 2a: mv = M @ search and jv = J @ search
+        if (need_mul_m) {{
+            mul_m_from_lds_vec(mv0, mv1, mv2);
+            const wp::int32* __restrict__ rownnz_w = args.efc_J_rownnz + uw * static_cast<size_t>(args.s0_rownnz);
+            const wp::int32* __restrict__ rowadr_w = args.efc_J_rowadr + uw * static_cast<size_t>(args.s0_rowadr);
+            const wp::int32* __restrict__ colind_w = args.efc_J_colind + uw * static_cast<size_t>(args.s0_colind);
+            const float* __restrict__ J_w = args.efc_J + uw * static_cast<size_t>(args.s0_J);
+            float* __restrict__ jv_w = args.jv + uw * static_cast<size_t>(args.s0_jv);
+            for (int efcid = 0; efcid < nefc; ) {{
+                const int rnnz0 = rownnz_w[efcid];
+                const int rnnz1 = (efcid + 1 < nefc) ? rownnz_w[efcid + 1] : 99;
+                if (rnnz0 <= 16 && rnnz1 <= 16) {{
+                    const int half = lane >> 4;
+                    const int sub = lane & 15;
+                    const int my_efc = efcid + half;
+                    const int rnnz = half ? rnnz1 : rnnz0;
+                    const int radr = rowadr_w[my_efc];
+                    float dp = 0.0f;
+                    if (sub < rnnz) {{
+                        const int sid = radr + sub;
+                        dp = J_w[sid] * lds_vec[colind_w[sid]];
+                    }}
+                    dp += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, dp), 0xb1, 0xf, 0xf, true));
+                    dp += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, dp), 0x4e, 0xf, 0xf, true));
+                    dp += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, dp), 0x164, 0xf, 0xf, true));
+                    dp += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, dp), 0x168, 0xf, 0xf, true));
+                    if (sub == 0) {{
+                        if (use_rc) lds_jv[my_efc] = dp;
+                        else if constexpr (!kAlwaysRc) jv_w[my_efc] = dp;
+                    }}
+                    efcid += 2;
+                }} else {{
+                    const int radr = rowadr_w[efcid];
+                    float dot_part = 0.0f;
+                    for (int k = lane; k < rnnz0; k += 32) {{
+                        const int sid = radr + k;
+                        dot_part = fmaf(J_w[sid], lds_vec[colind_w[sid]], dot_part);
+                    }}
+                    const float jv = mw_wave_sum_f32(dot_part);
+                    if (lane == 0) {{
+                        if (use_rc) lds_jv[efcid] = jv;
+                        else if constexpr (!kAlwaysRc) jv_w[efcid] = jv;
+                    }}
+                    efcid += 1;
+                }}
+            }}
+            jv_dirty = true;
+            mw_wave_barrier();
+        }}
+
+        // Stage 2b: Pyramidal iterative linesearch
+        const float snorm = sqrtf(search_dot);
+        const float gtol = tol * ls_tol * snorm / scale;
+
+        float lg0, lg1;
+        {{
+            const float* __restrict__ qs_w = args.qfrc_smooth + uw * static_cast<size_t>(args.s0_qfrc_smooth);
+            lg0 = s0 * (ma0 - qs_w[r0]) + (has1 ? s1 * (ma1 - qs_w[r1]) : 0.0f) + (has2 ? s2 * (ma2 - qs_w[r2]) : 0.0f);
+            lg1 = 0.5f * (s0 * mv0 + (has1 ? s1 * mv1 : 0.0f) + (has2 ? s2 * mv2 : 0.0f));
+        }}
+
+        Vec3f local_p0(0.0f, 0.0f, 0.0f);
+        if (use_rc) {{
+            #pragma unroll
+            for (int s = 0; s < kRcSlots; ++s) {{
+                const int efcid = (s << 5) + lane;
+                if (efcid >= nefc) break;
+                const float d_v = D_w[efcid];
+                const float ja_v = r_ja[s];
+                const float jv_v = lds_jv[efcid];
+                if (efcid < ne) {{
+                    const float jvD = jv_v * d_v;
+                    lg0 = fmaf(jvD, ja_v, lg0);
+                    lg1 = fmaf(0.5f * jv_v, jvD, lg1);
+                }} else {{
+                    const float fl = (nf > 0 && efcid < ne + nf) ? fl_w[efcid] : 0.0f;
+                    local_p0 += mw_eval_efc_alpha0(efcid, ne, nf, d_v, fl, ja_v, jv_v);
+                }}
+            }}
+        }} else {{
+            for (int efcid = lane; efcid < nefc; efcid += 32) {{
+                const float d_v = D_w[efcid];
+                const float ja_v = Jaref_w[efcid];
+                const float jv_v = jv_w[efcid];
+                if (efcid < ne) {{
+                    const float jvD = jv_v * d_v;
+                    lg0 = fmaf(jvD, ja_v, lg0);
+                    lg1 = fmaf(0.5f * jv_v, jvD, lg1);
+                }} else {{
+                    const float fl = (nf > 0 && efcid < ne + nf) ? fl_w[efcid] : 0.0f;
+                    local_p0 += mw_eval_efc_alpha0(efcid, ne, nf, d_v, fl, ja_v, jv_v);
+                }}
+            }}
+        }}
+
+        const float qg1 = mw_wave_sum_f32(lg0);
+        const float qg2 = mw_wave_sum_f32(lg1);
+        const float r0_s = mw_wave_sum_f32(local_p0.x);
+        const float r1_s = mw_wave_sum_f32(local_p0.y);
+        const float r2_s = mw_wave_sum_f32(local_p0.z);
+
+        const Vec3f p0(r0_s, qg1 + r1_s, 2.0f * qg2 + r2_s);
+        const Vec3f p0_delta(0.0f, p0.y, p0.z);
+
+        const float q1_abs = sqrtf(2.0f * fmaxf(r0_s, 0.0f) * fmaxf(r2_s, 0.0f)) + fabsf(qg1);
+        const float gtol_accept = fmaxf(gtol, kAlphaNoiseEps * q1_abs);
+        const float noise_floor = kAlphaNoiseEps * fmaxf(1.0f, mw_safe_div(q1_abs, p0.z));
+
+        alpha = 0.0f;
+        imp = 0.0f;
+        bool ls_converged = (fabsf(p0.y) < kAlphaNoiseEps * q1_abs);
+        const float lo_alpha_in = -mw_safe_div(p0.y, p0.z);
+        Vec3f lo_in(0.0f, 0.0f, 0.0f);
+
+        if (!ls_converged) {{
+            Vec3f local_lo(0.0f, 0.0f, 0.0f);
+            if (use_rc) {{
+                #pragma unroll
+                for (int s = 0; s < kRcSlots; ++s) {{
+                    const int efcid = (s << 5) + lane;
+                    if (efcid >= nefc) break;
+                    if (efcid < ne) continue;
+                    const float d_v = D_w[efcid];
+                    const float ja_v = r_ja[s];
+                    const float jv_v = lds_jv[efcid];
+                    const float fl = (nf > 0 && efcid < ne + nf) ? fl_w[efcid] : 0.0f;
+                    local_lo += mw_eval_efc_1alpha(efcid, lo_alpha_in, ne, nf, d_v, fl, ja_v, jv_v);
+                }}
+            }} else {{
+                for (int efcid = ne + lane; efcid < nefc; efcid += 32) {{
+                    const float d_v = D_w[efcid];
+                    const float ja_v = Jaref_w[efcid];
+                    const float jv_v = jv_w[efcid];
+                    const float fl = (nf > 0 && efcid < ne + nf) ? fl_w[efcid] : 0.0f;
+                    local_lo += mw_eval_efc_1alpha(efcid, lo_alpha_in, ne, nf, d_v, fl, ja_v, jv_v);
+                }}
+            }}
+            Vec3f sum_lo(mw_wave_sum_f32(local_lo.x), mw_wave_sum_f32(local_lo.y), mw_wave_sum_f32(local_lo.z));
+            lo_in = mw_eval_pt(qg1, qg2, lo_alpha_in) + sum_lo;
+            if (fabsf(lo_in.y) < gtol_accept && lo_in.x < 0.0f) {{
+                ls_converged = true;
+                alpha = lo_alpha_in;
+                imp = -lo_in.x;
+            }}
+        }}
+
+        if (!ls_converged) {{
+            const bool lo_less = (lo_in.y < p0.y);
+            Vec3f lo = lo_less ? lo_in : p0_delta;
+            float lo_alpha = lo_less ? lo_alpha_in : 0.0f;
+            Vec3f hi = lo_less ? p0_delta : lo_in;
+            float hi_alpha = lo_less ? 0.0f : lo_alpha_in;
+
+            for (int ls_it = 0; ls_it < kLsIters; ++ls_it) {{
+                const float lo_next_alpha = lo_alpha - mw_safe_div(lo.y, lo.z);
+                const float hi_next_alpha = hi_alpha - mw_safe_div(hi.y, hi.z);
+                const float mid_alpha = 0.5f * (lo_alpha + hi_alpha);
+
+                Vec3f loc_lo(0.0f, 0.0f, 0.0f);
+                Vec3f loc_hi(0.0f, 0.0f, 0.0f);
+                Vec3f loc_mid(0.0f, 0.0f, 0.0f);
+
+                if (use_rc) {{
+                    #pragma unroll
+                    for (int s = 0; s < kRcSlots; ++s) {{
+                        const int efcid = (s << 5) + lane;
+                        if (efcid >= nefc) break;
+                        if (efcid < ne) continue;
+                        const float d_v = D_w[efcid];
+                        const float ja_v = r_ja[s];
+                        const float jv_v = lds_jv[efcid];
+                        const float fl = (nf > 0 && efcid < ne + nf) ? fl_w[efcid] : 0.0f;
+                        mw_eval_efc_3alphas(
+                            efcid, lo_next_alpha, hi_next_alpha, mid_alpha, ne, nf,
+                            d_v, fl, ja_v, jv_v, loc_lo, loc_hi, loc_mid);
+                    }}
+                }} else {{
+                    for (int efcid = ne + lane; efcid < nefc; efcid += 32) {{
+                        const float d_v = D_w[efcid];
+                        const float ja_v = Jaref_w[efcid];
+                        const float jv_v = jv_w[efcid];
+                        const float fl = (nf > 0 && efcid < ne + nf) ? fl_w[efcid] : 0.0f;
+                        mw_eval_efc_3alphas(
+                            efcid, lo_next_alpha, hi_next_alpha, mid_alpha, ne, nf,
+                            d_v, fl, ja_v, jv_v, loc_lo, loc_hi, loc_mid);
+                    }}
+                }}
+
+                Vec3f lo_next = mw_eval_pt(qg1, qg2, lo_next_alpha)
+                    + Vec3f(mw_wave_sum_f32(loc_lo.x), mw_wave_sum_f32(loc_lo.y), mw_wave_sum_f32(loc_lo.z));
+                Vec3f hi_next = mw_eval_pt(qg1, qg2, hi_next_alpha)
+                    + Vec3f(mw_wave_sum_f32(loc_hi.x), mw_wave_sum_f32(loc_hi.y), mw_wave_sum_f32(loc_hi.z));
+                Vec3f mid = mw_eval_pt(qg1, qg2, mid_alpha)
+                    + Vec3f(mw_wave_sum_f32(loc_mid.x), mw_wave_sum_f32(loc_mid.y), mw_wave_sum_f32(loc_mid.z));
+
+                const bool conv_lo = (fabsf(lo_next.y) < gtol_accept && lo_next.x < 0.0f);
+                const bool conv_hi = (fabsf(hi_next.y) < gtol_accept && hi_next.x < 0.0f);
+                const bool conv_mid = (fabsf(mid.y) < gtol_accept && mid.x < 0.0f);
+                const bool converged = conv_lo || conv_hi || conv_mid;
+                bool swap_lo = false;
+                bool swap_hi = false;
+
+                if (converged) {{
+                    Vec3f conv_pt(kMjMaxval, 0.0f, 0.0f);
+                    float conv_alpha = 0.0f;
+                    if (conv_lo && lo_next.x < conv_pt.x) {{ conv_pt = lo_next; conv_alpha = lo_next_alpha; }}
+                    if (conv_hi && hi_next.x < conv_pt.x) {{ conv_pt = hi_next; conv_alpha = hi_next_alpha; }}
+                    if (conv_mid && mid.x < conv_pt.x) {{ conv_pt = mid; conv_alpha = mid_alpha; }}
+                    lo = conv_pt; lo_alpha = conv_alpha;
+                    hi = conv_pt; hi_alpha = conv_alpha;
+                }} else {{
+                    const bool s_lo_1 = mw_in_bracket(lo, lo_next);
+                    if (s_lo_1) {{ lo = lo_next; lo_alpha = lo_next_alpha; }}
+                    const bool s_lo_2 = mw_in_bracket(lo, mid);
+                    if (s_lo_2) {{ lo = mid; lo_alpha = mid_alpha; }}
+                    const bool s_lo_3 = mw_in_bracket(lo, hi_next);
+                    if (s_lo_3) {{ lo = hi_next; lo_alpha = hi_next_alpha; }}
+                    swap_lo = s_lo_1 || s_lo_2 || s_lo_3;
+
+                    const bool s_hi_1 = mw_in_bracket(hi, hi_next) || (hi.y < 0.0f && hi_next.y > 0.0f);
+                    if (s_hi_1) {{ hi = hi_next; hi_alpha = hi_next_alpha; }}
+                    const bool s_hi_2 = mw_in_bracket(hi, mid);
+                    if (s_hi_2) {{ hi = mid; hi_alpha = mid_alpha; }}
+                    const bool s_hi_3 = mw_in_bracket(hi, lo_next);
+                    if (s_hi_3) {{ hi = lo_next; hi_alpha = lo_next_alpha; }}
+                    swap_hi = s_hi_1 || s_hi_2 || s_hi_3;
+                }}
+
+                const bool ls_done = converged || (!swap_lo && !swap_hi);
+                const bool improved = (lo.x < 0.0f) || (hi.x < 0.0f);
+                const bool lo_better = (lo.x < hi.x);
+                const float best_alpha = lo_better ? lo_alpha : hi_alpha;
+                const float best_delta = lo_better ? lo.x : hi.x;
+                if (improved) {{
+                    alpha = best_alpha;
+                    imp = -best_delta;
+                }}
+                if (ls_done) {{
+                    ls_converged = true;
+                    break;
+                }}
+            }}
+        }}
+
+        {{
+            float* __restrict__ qacc_w = args.qacc + uw * static_cast<size_t>(args.s0_qacc);
+            qacc_w[r0] += alpha * s0;
+            if (has1) qacc_w[r1] += alpha * s1;
+            if (has2) qacc_w[r2] += alpha * s2;
+        }}
+        ma0 = fmaf(alpha, mv0, ma0);
+        ma1 = fmaf(alpha, mv1, ma1);
+        ma2 = fmaf(alpha, mv2, ma2);
+
+        ls_exhausted = (fabsf(alpha) < noise_floor);
+        if (!ls_converged && lane == 0) {{
+            ::atomicOr(&args.overflow[w], args.overflow_ls_bit);
+        }}
+
+        // Stage 3: update_efc_pyramidal + wave-ballot compaction
+        qcnt = 0;
+        changed_sum = ls_exhausted ? 1 : 0;
+        {{
+            wp::int32* __restrict__ qids_w = args.quad_changed_ids + uw * static_cast<size_t>(args.s0_qids);
+            float* __restrict__ force_w = args.efc_force + uw * static_cast<size_t>(args.s0_efc_force);
+            wp::int32* __restrict__ state_w = args.efc_state + uw * static_cast<size_t>(args.s0_efc_state);
+            for (int base = 0, s = 0; base < nefc; base += 32, ++s) {{
+                const int efcid = base + lane;
+                bool st_chg = false;
+                bool quad_flip = false;
+                int st = kStSat;
+                if (efcid < nefc) {{
+                    float ja_v, d_v;
+                    int old_st;
+                    if (use_rc) {{
+                        ja_v = fmaf(alpha, lds_jv[efcid], r_ja[s]);
+                        r_ja[s] = ja_v;
+                        d_v = D_w[efcid];
+                        old_st = get_r_st(s);
+                    }} else {{
+                        ja_v = fmaf(alpha, jv_w[efcid], Jaref_w[efcid]);
+                        Jaref_w[efcid] = ja_v;
+                        d_v = D_w[efcid];
+                        old_st = state_w[efcid];
+                    }}
+                    if (efcid < ne) {{
+                        st = kStQuad;
+                    }} else if (nf > 0 && efcid < ne + nf) {{
+                        const float fl = fl_w[efcid];
+                        const float rf = mw_safe_div(fl, d_v);
+                        if (ja_v <= -rf) st = kStLneg;
+                        else if (ja_v >= rf) st = kStLpos;
+                        else st = kStQuad;
+                    }} else {{
+                        if (ja_v < 0.0f) st = kStQuad;
+                    }}
+                    const float f_val = mw_compute_force(fl_w, efcid, st, d_v, ja_v);
+                    if (use_rc) {{
+                        set_r_st(s, st);
+                        lds_force[efcid] = f_val;
+                    }} else {{
+                        force_w[efcid] = f_val;
+                        state_w[efcid] = st;
+                    }}
+                    st_chg = (st != old_st);
+                    quad_flip = st_chg && ((st == kStQuad) != (old_st == kStQuad));
+                }}
+                const unsigned int s_mask = __ballot(st_chg);
+                const unsigned int q_mask = __ballot(quad_flip);
+                changed_sum += __popc(s_mask);
+                if (quad_flip) {{
+                    const int slot = qcnt + __popc(q_mask & lower_mask);
+                    if (use_rc) lds_qids[slot] = static_cast<unsigned short>(efcid | ((st == kStQuad) ? 0x8000 : 0));
+                    else if (slot < args.qids_cols) qids_w[slot] = efcid;
+                }}
+                qcnt += __popc(q_mask);
+            }}
+        }}
+        mw_wave_barrier();
+
+        search_unchanged = (changed_sum == 0);
+        if (search_unchanged) {{
+            const float new_sigma = grad_scale - alpha;
+            const float ratio = (grad_scale != 0.0f) ? (new_sigma / grad_scale) : 0.0f;
+            const float ratio_sq = ratio * ratio;
+            grad_dot *= ratio_sq;
+            ndec *= ratio_sq;
+            grad_scale = new_sigma;
+            need_mul_m = false;
+        }} else {{
+            grad_scale = 1.0f;
+            lds_vec[r0] = 0.0f;
+            if (has1) lds_vec[r1] = 0.0f;
+            if (has2) lds_vec[r2] = 0.0f;
+            mw_wave_barrier();
+
+            {{
+                const wp::int32* __restrict__ rownnz_w = args.efc_J_rownnz + uw * static_cast<size_t>(args.s0_rownnz);
+                const wp::int32* __restrict__ rowadr_w = args.efc_J_rowadr + uw * static_cast<size_t>(args.s0_rowadr);
+                const wp::int32* __restrict__ colind_w = args.efc_J_colind + uw * static_cast<size_t>(args.s0_colind);
+                const float* __restrict__ J_w = args.efc_J + uw * static_cast<size_t>(args.s0_J);
+                const float* __restrict__ force_w = args.efc_force + uw * static_cast<size_t>(args.s0_efc_force);
+                const wp::int32* __restrict__ state_w = args.efc_state + uw * static_cast<size_t>(args.s0_efc_state);
+
+                for (int efcid = 0; efcid < nefc; ) {{
+                    const float f0 = use_rc ? lds_force[efcid] : force_w[efcid];
+                    if (f0 == 0.0f) {{ ++efcid; continue; }}
+                    const int rnnz0 = rownnz_w[efcid];
+                    if (efcid + 1 < nefc && rnnz0 <= 16) {{
+                        const float f1 = use_rc ? lds_force[efcid + 1] : force_w[efcid + 1];
+                        const int rnnz1 = (f1 != 0.0f) ? rownnz_w[efcid + 1] : 99;
+                        if (f1 != 0.0f && rnnz1 <= 16) {{
+                            const int half = lane >> 4;
+                            const int sub = lane & 15;
+                            const int my_efc = efcid + half;
+                            const int my_rnnz = half ? rnnz1 : rnnz0;
+                            const float f_val = half ? f1 : f0;
+                            if (sub < my_rnnz) {{
+                                const int sid = rowadr_w[my_efc] + sub;
+                                ::atomicAdd(&lds_vec[colind_w[sid]], J_w[sid] * f_val);
+                            }}
+                            efcid += 2;
+                            continue;
+                        }}
+                    }}
+                    const int radr = rowadr_w[efcid];
+                    if (rnnz0 <= 32) {{
+                        if (lane < rnnz0) {{
+                            const int sid = radr + lane;
+                            lds_vec[colind_w[sid]] += J_w[sid] * f0;
+                        }}
+                    }} else {{
+                        for (int k = lane; k < rnnz0; k += 32) {{
+                            const int sid = radr + k;
+                            ::atomicAdd(&lds_vec[colind_w[sid]], J_w[sid] * f0);
+                        }}
+                    }}
+                    efcid += 1;
+                }}
+                mw_wave_barrier();
+
+                // Stage 4: h_incremental into upper triangle of H_w (only qcnt rows!) + dirty-row sideband
+                if (qcnt > 0) {{
+                    float* __restrict__ H_w = args.H + uw * static_cast<size_t>(args.s0_H);
+                    const size_t s1_H = static_cast<size_t>(args.s1_H);
+                    const wp::int32* __restrict__ qids_w = args.quad_changed_ids + uw * static_cast<size_t>(args.s0_qids);
+                    wp::uint32 d0 = 0u, d1 = 0u, d2 = 0u;
+                    wp::uint32 inc_tile_nz = 0u;
+                    for (int qidx = 0; qidx < qcnt; ++qidx) {{
+                        int efcid;
+                        bool is_quad;
+                        if (use_rc) {{
+                            const unsigned short qv = lds_qids[qidx];
+                            efcid = static_cast<int>(qv & 0x7fffu);
+                            is_quad = ((qv & 0x8000u) != 0u);
+                        }} else {{
+                            efcid = qids_w[qidx];
+                            is_quad = (state_w[efcid] == kStQuad);
+                        }}
+                        const float d = (is_quad ? 1.0f : -1.0f) * D_w[efcid];
+                        if (d == 0.0f) continue;
+                        const int rnnz = rownnz_w[efcid];
+                        const int radr = rowadr_w[efcid];
+                        if (rnnz <= 32) {{
+                            int c_lane = 0;
+                            float j_lane = 0.0f;
+                            if (lane < rnnz) {{
+                                const int sid = radr + lane;
+                                c_lane = colind_w[sid];
+                                j_lane = J_w[sid];
+                                if (c_lane < 32) d0 |= (1u << c_lane);
+                                else if (c_lane < 64) d1 |= (1u << (c_lane - 32));
+                                else if (c_lane < 96) d2 |= (1u << (c_lane - 64));
+                            }}
+                            mw_accum_outer_upper(H_w, s1_H, lane, rnnz, c_lane, j_lane, d, inc_tile_nz);
+                        }} else {{
+                            h_nz_valid = false;
+                            d0 = 0xffffffffu; d1 = 0xffffffffu; d2 = 0xffffffffu;
+                            for (int a = 0; a < rnnz; ++a) {{
+                                const int sa = radr + a;
+                                const int ca = colind_w[sa];
+                                const float dja = d * J_w[sa];
+                                if (dja == 0.0f) continue;
+                                for (int b = a + lane; b < rnnz; b += 32) {{
+                                    const int sb = radr + b;
+                                    const int cb = colind_w[sb];
+                                    const int r = (ca <= cb) ? ca : cb;
+                                    const int c = (ca <= cb) ? cb : ca;
+                                    ::atomicAdd(&H_w[static_cast<size_t>(r) * s1_H + c], dja * J_w[sb]);
+                                }}
+                            }}
+                        }}
+                    }}
+                    d0 = mw_wave_or_u32(d0);
+                    d1 = mw_wave_or_u32(d1);
+                    d2 = mw_wave_or_u32(d2);
+                    h_nz_mask |= mw_wave_or_u32(inc_tile_nz);
+                    if (lane == 0) {{
+                        const wp::uint32 hnz_w = h_nz_valid ? (h_nz_mask | (1u << 15)) : 0u;
+                        lds_sb[4] = hnz_w;
+                        if (lds_sb[0] & (1u << 29)) {{
+                            lds_sb[0] |= (1u << 30);
+                            lds_sb[1] = d0;
+                            lds_sb[2] = d1;
+                            lds_sb[3] = d2;
+                        }} else {{
+                            lds_sb[1] = hnz_w;
+                            lds_sb[2] = 0u;
+                            lds_sb[3] = 0u;
+                        }}
+                    }}
+                }}
+            }}
+
+            {{
+                const float* __restrict__ qs_w = args.qfrc_smooth + uw * static_cast<size_t>(args.s0_qfrc_smooth);
+                float* __restrict__ qf_w = args.qfrc_constraint + uw * static_cast<size_t>(args.s0_qfrc_constraint);
+                float* __restrict__ grad_w = args.grad + uw * static_cast<size_t>(args.s0_grad);
+                const float qf0 = lds_vec[r0];
+                const float qf1 = has1 ? lds_vec[r1] : 0.0f;
+                const float qf2 = has2 ? lds_vec[r2] : 0.0f;
+                const float g0 = (ma0 - qs_w[r0]) - qf0;
+                const float g1 = has1 ? ((ma1 - qs_w[r1]) - qf1) : 0.0f;
+                const float g2 = has2 ? ((ma2 - qs_w[r2]) - qf2) : 0.0f;
+                qf_w[r0] = qf0; grad_w[r0] = g0;
+                if (has1) {{ qf_w[r1] = qf1; grad_w[r1] = g1; }}
+                if (has2) {{ qf_w[r2] = qf2; grad_w[r2] = g2; }}
+                if (r2 >= kNv && r2 < args.h_shape1) grad_w[r2] = 0.0f;
+                grad_dot = mw_wave_sum_f32(g0 * g0 + g1 * g1 + g2 * g2);
+            }}
+            mw_wave_barrier();
+        }}
+        }} else {{
+            search_unchanged = false;
+            qcnt = 1;
+        }}
+
+        if (!search_unchanged) {{
+            {{
+                float* __restrict__ H_w = args.H + uw * static_cast<size_t>(args.s0_H);
+                float* __restrict__ U_w = args.Hfactor + uw * static_cast<size_t>(args.s0_Hfactor);
+                float* __restrict__ grad_w = args.grad + uw * static_cast<size_t>(args.s0_grad);
+                float* __restrict__ search_w = args.search + uw * static_cast<size_t>(args.s0_search);
+                wp::vec_t<2, float> sums;
+                if (qcnt > 0) {{
+                    sums = mw_bchol_mode1(
+                        H_w, U_w, grad_w, search_w, lds_sb, args.h_shape1, args.h_shape2, args.s1_H, args.s1_Hfactor);
+                }} else {{
+                    const wp::uint32 knz = (lds_sb[0] & (1u << 29)) ? (lds_sb[0] & 0x7fffu) : 0x7fffu;
+                    sums = mw_bchol_mode2(
+                        U_w, grad_w, search_w, args.h_shape1, args.h_shape2, args.s1_Hfactor, knz);
+                }}
+                search_dot = sums[0];
+                ndec = sums[1];
+                s0 = search_w[r0];
+                s1 = has1 ? search_w[r1] : 0.0f;
+                s2 = has2 ? search_w[r2] : 0.0f;
+            }}
+            need_mul_m = true;
+        }}
+
+        // Stage 6: solve_done
+        if (init_pass) {{
+            init_pass = false;
+        }} else {{
+        niter += 1;
+        const float imp_scaled = scale * imp;
+        const float grad_scaled = scale * sqrtf(grad_dot);
+        const float model_imp = (scale * 0.5f) * ndec;
+        const bool conv = (alpha == 0.0f)
+            || (imp_scaled > 0.0f && imp_scaled < tol)
+            || (grad_scaled < tol)
+            || (model_imp < tol);
+
+        if (conv || niter >= args.opt_iterations) {{
+            float* __restrict__ Ma_w = args.Ma + uw * static_cast<size_t>(args.s0_Ma);
+            float* __restrict__ mv_w = args.mv + uw * static_cast<size_t>(args.s0_mv);
+            Ma_w[r0] = ma0; mv_w[r0] = mv0;
+            if (has1) {{ Ma_w[r1] = ma1; mv_w[r1] = mv1; }}
+            if (has2) {{ Ma_w[r2] = ma2; mv_w[r2] = mv2; }}
+            if (use_rc) {{
+                float* __restrict__ force_w = args.efc_force + uw * static_cast<size_t>(args.s0_efc_force);
+                wp::int32* __restrict__ state_w = args.efc_state + uw * static_cast<size_t>(args.s0_efc_state);
+                #pragma unroll
+                for (int s = 0; s < kRcSlots; ++s) {{
+                    const int efcid = (s << 5) + lane;
+                    if (efcid >= nefc) break;
+                    const float ja_v = r_ja[s];
+                    const int st = get_r_st(s);
+                    Jaref_w[efcid] = ja_v;
+                    if constexpr (!kFuseInit) {{
+                        if (jv_dirty && search_unchanged) jv_w[efcid] = lds_jv[efcid];
+                    }}
+                    force_w[efcid] = mw_compute_force(fl_w, efcid, st, D_w[efcid], ja_v);
+                    state_w[efcid] = st;
+                }}
+            }}
+            if (lane == 0) {{
+                args.improvement[w] = imp;
+                args.alpha[w] = alpha;
+                args.ls_exhausted[w] = ls_exhausted ? 1 : 0;
+                args.search_unchanged[w] = search_unchanged ? 1 : 0;
+                args.quad_changed_count[w] = qcnt;
+                args.state_changed_count[w] = changed_sum;
+                args.grad_dot[w] = grad_dot;
+                args.search_dot[w] = search_dot;
+                args.newton_decrement[w] = ndec;
+                args.grad_scale[w] = grad_scale;
+                args.solver_niter[w] = niter;
+                if (!conv && niter >= args.opt_iterations) {{
+                    ::atomicOr(&args.overflow[w], args.overflow_iter_bit);
+                }}
+                args.done[w] = 1;
+                if constexpr (!kFuseInit) {{
+                    ::atomicAdd(args.nsolving, -1);
+                }}
+            }}
+            break;
+        }}
+        }}
+
+        if (need_mul_m) {{
+            lds_vec[r0] = s0;
+            if (has1) lds_vec[r1] = s1;
+            if (has2) lds_vec[r2] = s2;
+            mw_wave_barrier();
+        }}
+    }}
+}}
+"""
+    return kernel_name, src
+
+def get_or_compile_persistent_sparse_pyramidal_mw(
+    device,
+    runtime,
+    *,
+    nv_const: int,
+    ls_iterations: int,
+    st_sat: int,
+    st_quad: int,
+    st_lneg: int,
+    st_lpos: int,
+    rc_cap: int = 192,
+    always_rc: bool = False,
+    fuse_init: bool = False,
+) -> int | None:
+    """Compile (or load from disk/memory cache) the multi-wave sparse pyramidal persistent solver."""
+    if max(int(st_sat), int(st_quad), int(st_lneg), int(st_lpos)) > 3:
+        return None
+    arch_str = device.arch_str.partition(":")[0]
+    key = (
+        int(device.ordinal),
+        arch_str,
+        int(nv_const),
+        int(ls_iterations),
+        int(st_sat),
+        int(st_quad),
+        int(st_lneg),
+        int(st_lpos),
+        int(rc_cap),
+        bool(always_rc),
+        bool(fuse_init),
+    )
+    cached = _MW_SPARSE_PYR_CACHE.get(key)
+    if cached is not None:
+        return cached[1]
+
+    kernel_name, src = _emit_persistent_sparse_pyramidal_mw_cu(
+        nv_const=nv_const,
+        ls_iterations=ls_iterations,
+        st_sat=st_sat,
+        st_quad=st_quad,
+        st_lneg=st_lneg,
+        st_lpos=st_lpos,
+        rc_cap=rc_cap,
+        always_rc=always_rc,
+        fuse_init=fuse_init,
+    )
+
+    import warp as wp  # noqa: PLC0415
+
+    src_hash = hashlib.sha256(src.encode("utf-8")).hexdigest()[:16]
+    cache_root = os.path.join(wp.config.kernel_cache_dir, "hip_persistent_solver", f"{arch_str}_{src_hash}")
+    os.makedirs(cache_root, exist_ok=True)
+    cu_path = os.path.join(cache_root, f"{kernel_name}.cu")
+    hsaco_path = os.path.join(cache_root, f"{kernel_name}.hsaco")
+
+    if not os.path.exists(hsaco_path):
+        tmp_cu = cu_path + f".tmp.{os.getpid()}"
+        with open(tmp_cu, "w", encoding="utf-8") as f:
+            f.write(src)
+        os.replace(tmp_cu, cu_path)
+        tmp_hsaco = hsaco_path + f".tmp.{os.getpid()}"
+        from warp._src import build as _wp_build  # noqa: PLC0415
+
+        _wp_build.build_cuda(
+            cu_path,
+            arch_str,
+            tmp_hsaco,
+            pch_dir=None,
+            config="release",
+            optimization_level=3,
+            verify_fp=False,
+            fast_math=True,
+            fuse_fp=True,
+            use_precompiled_headers=False,
+        )
+        os.replace(tmp_hsaco, hsaco_path)
+
+    mod = runtime.core.wp_cuda_load_module(device.context, hsaco_path.encode("utf-8"))
+    if not mod:
+        return None
+    fn = runtime.core.wp_cuda_get_kernel(device.context, mod, kernel_name.encode("utf-8"))
+    if not fn:
+        return None
+    fn_int = int(fn.value) if hasattr(fn, "value") else int(fn)
+    mod_int = int(mod.value) if hasattr(mod, "value") else int(mod)
+    _MW_SPARSE_PYR_CACHE[key] = (mod_int, fn_int)
     return fn_int
