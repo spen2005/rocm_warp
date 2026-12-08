@@ -7117,8 +7117,22 @@ class Mesh:
         if self.device.is_cpu:
             self.runtime.core.wp_mesh_refit_host(self.id)
         else:
+            _before_nodes = None
+            if self.device.is_capturing and getattr(self.device, "is_hip", False):
+                from warp._src import hip_graph_planner as _hgp  # noqa: PLC0415
+
+                _before_nodes = _hgp.get_capturing_graph_node_set(self.device)
             if not self.runtime.core.wp_mesh_refit_device(self.id):
                 raise RuntimeError(f"Failed to refit mesh: {self.runtime.get_error_string()}")
+            if _before_nodes is not None:
+                _spans = []
+                _pts = getattr(self, "points", None)
+                if _pts is not None and _pts.ptr:
+                    _spans.append((int(_pts.ptr), int(_pts.capacity)))
+                _idx = getattr(self, "indices", None)
+                if _idx is not None and _idx.ptr:
+                    _spans.append((int(_idx.ptr), int(_idx.capacity)))
+                _hgp.record_native_read_spans_for_new_nodes(self.device, _before_nodes, _spans)
             self.runtime.verify_cuda_device(self.device)
 
     def _retain_assigned_arrays(self, current, new):

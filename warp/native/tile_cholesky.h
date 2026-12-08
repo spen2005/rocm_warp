@@ -801,6 +801,7 @@ inline __device__ void hip_wave32_cholesky_solve_reg_core(
             const float pivot = readlane(val0, j);
             if (lane > j && lane < N)
                 val0 -= factors[j] * pivot;
+            __builtin_amdgcn_sched_barrier(0);
         }
         store_l(factors, nullptr, nullptr);
         if (lane == N - 1)
@@ -934,10 +935,24 @@ inline __device__ void hip_wave32_cholesky_solve_reg_core(
             val0 -= u01[c] * xc;
         }
 
+        if (lane == 31)
+            val0 *= my_solve_inv_diag0;
 #pragma unroll
-        for (int i = 31; i >= 0; --i) {
-            const float prod = (lane > i) ? (factors[i] * val0) : 0.0f;
-            const float dot = wave32_sum(prod);
+        for (int i = 30; i >= 0; --i) {
+            float dot;
+            if (i == 30) {
+                dot = readlane(factors[30] * val0, 31);
+            } else if (i >= 15) {
+                float v = (lane > i) ? (factors[i] * val0) : 0.0f;
+                v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xb1, 0xf, 0xf, true));
+                v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x4e, 0xf, 0xf, true));
+                v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x164, 0xf, 0xf, true));
+                v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x168, 0xf, 0xf, true));
+                dot = readlane(v, 16);
+            } else {
+                const float prod = (lane > i) ? (factors[i] * val0) : 0.0f;
+                dot = wave32_sum(prod);
+            }
             if (lane == i)
                 val0 = (val0 - dot) * my_solve_inv_diag0;
         }

@@ -21,7 +21,10 @@ using only compiler-emitted kernel role metadata and capture-time array provenan
 from __future__ import annotations
 
 import ctypes
+import hashlib
+import json
 import os
+import re
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from typing import Any
@@ -76,6 +79,22 @@ _RW_TAG_CDOF = -139
 _RW_TAG_CAM_L2G = -140
 _RW_TAG_LIGHT_L2G = -141
 _RW_TAG_CHOL_SOLVE_BLOCK = -142
+_RW_TAG_VEC3_INPLACE_NORMALIZE = -143
+_RW_TAG_NEXT_VEL = -144
+_RW_TAG_NEXT_POS = -145
+_RW_TAG_NEXT_TIME = -146
+_RW_TAG_DAMPING_DERIV = -147
+_RW_TAG_EULER_DAMP_QFRC = -148
+_RW_TAG_QFRC_BIAS = -149
+_RW_TAG_CRB_SUBTREE = -150
+_RW_TAG_CRB_M = -151
+_RW_TAG_QFRC_SMOOTH = -152
+_RW_TAG_APPLY_FT_SCATTER = -153
+_RW_TAG_EQ_JOINT_SPARSE = -154
+_RW_TAG_FRIC_DOF_SPARSE = -155
+_RW_TAG_LIM_SH_SPARSE = -156
+_RW_TAG_CONTACT_JAC_SPARSE = -157
+_RW_TAG_SOLVE_INIT_DOF_DENSE = -158
 
 
 class _HipMemsetParams(ctypes.Structure):
@@ -463,6 +482,36 @@ _DEAD_GUARD_REGISTRY: dict[int, dict[str, Any]] = {}
 _ROW_LDS_ATOMIC_REGISTRY: dict[int, dict[str, Any]] = {}
 _ROW_LDS_TAG_FUNCS: dict[str, list[int]] = defaultdict(list)
 _FUSED_2LDS_CACHE: dict[tuple, tuple[int, int]] = {}
+_VEC3_INPLACE_NORM_REGISTRY: dict[int, bool] = {}
+_FUSED_LDS_NORM_CACHE: dict[tuple, tuple[int, int]] = {}
+
+# Global euler / _advance registries for Pass 27 fusion
+_NEXT_VEL_REGISTRY: dict[int, bool] = {}
+_NEXT_POS_REGISTRY: dict[int, tuple[int, int]] = {}
+_NEXT_TIME_REGISTRY: dict[int, tuple[int, int, int, int]] = {}
+_DAMPING_DERIV_REGISTRY: dict[int, bool] = {}
+_EULER_DAMP_QFRC_REGISTRY: dict[int, bool] = {}
+_FUSED_ADVANCE_CACHE: dict[tuple, tuple[int, int]] = {}
+_FUSED_EULER_CACHE: dict[tuple, tuple[int, int]] = {}
+
+# Global Pass 8b / Pass 26 / Pass 28 registries
+_QFRC_BIAS_REGISTRY: dict[int, bool] = {}
+_CRB_SUBTREE_REGISTRY: dict[int, bool] = {}
+_CRB_M_REGISTRY: dict[int, bool] = {}
+_FUSED_CRB_CACHE: dict[tuple, tuple[int, int]] = {}
+_QFRC_SMOOTH_REGISTRY: dict[int, bool] = {}
+_APPLY_FT_SCATTER_REGISTRY: dict[int, bool] = {}
+_FUSED_QFRC_SMOOTH_XFRC_CACHE: dict[tuple, tuple[int, int]] = {}
+
+_SOLVE_INIT_DOF_DENSE_REGISTRY: dict[int, int] = {}
+_PACKED_SOLVE_INIT_CACHE: dict[tuple, tuple[int, int]] = {}
+# Global Pass 18b & Pass 19b sparse make_constraint registries
+_EQ_JOINT_SPARSE_REGISTRY: dict[int, dict[str, Any]] = {}
+_FRIC_DOF_SPARSE_REGISTRY: dict[int, dict[str, Any]] = {}
+_LIM_SH_SPARSE_REGISTRY: dict[int, dict[str, Any]] = {}
+_FUSED_SPARSE_NC_EFC_CACHE: dict[tuple, tuple[int, int]] = {}
+_CONTACT_JAC_SPARSE_REGISTRY: dict[int, dict[str, Any]] = {}
+_FUSED_SPARSE_CJAC_CUPDATE_CACHE: dict[tuple, tuple[int, int]] = {}
 
 # Global CSR row-copy & CSR SpMV registries for Pass 17 producer-consumer fusion
 _CSR_COPY_REGISTRY: dict[int, dict[str, Any]] = {}
@@ -585,6 +634,22 @@ def register_kernel_rw(
         _RW_TAG_CAM_L2G,
         _RW_TAG_LIGHT_L2G,
         _RW_TAG_CHOL_SOLVE_BLOCK,
+        _RW_TAG_VEC3_INPLACE_NORMALIZE,
+        _RW_TAG_NEXT_VEL,
+        _RW_TAG_NEXT_POS,
+        _RW_TAG_NEXT_TIME,
+        _RW_TAG_DAMPING_DERIV,
+        _RW_TAG_EULER_DAMP_QFRC,
+        _RW_TAG_QFRC_BIAS,
+        _RW_TAG_CRB_SUBTREE,
+        _RW_TAG_CRB_M,
+        _RW_TAG_QFRC_SMOOTH,
+        _RW_TAG_APPLY_FT_SCATTER,
+        _RW_TAG_EQ_JOINT_SPARSE,
+        _RW_TAG_FRIC_DOF_SPARSE,
+        _RW_TAG_LIM_SH_SPARSE,
+        _RW_TAG_CONTACT_JAC_SPARSE,
+        _RW_TAG_SOLVE_INIT_DOF_DENSE,
     )
     while i < n:
         v = raw_writes[i]
@@ -797,6 +862,56 @@ def register_kernel_rw(
                             "out_idx": out_idx,
                             "preds": preds,
                         }
+                elif v == _RW_TAG_VEC3_INPLACE_NORMALIZE and plen == 0:
+                    _VEC3_INPLACE_NORM_REGISTRY[addr] = True
+                elif v == _RW_TAG_NEXT_VEL and plen == 0:
+                    _NEXT_VEL_REGISTRY[addr] = True
+                elif v == _RW_TAG_NEXT_POS and plen == 2:
+                    _NEXT_POS_REGISTRY[addr] = (int(p[0]), int(p[1]))
+                elif v == _RW_TAG_NEXT_TIME and plen == 4:
+                    _NEXT_TIME_REGISTRY[addr] = (int(p[0]), int(p[1]), int(p[2]), int(p[3]))
+                elif v == _RW_TAG_DAMPING_DERIV and plen == 0:
+                    _DAMPING_DERIV_REGISTRY[addr] = True
+                elif v == _RW_TAG_EULER_DAMP_QFRC and plen == 0:
+                    _EULER_DAMP_QFRC_REGISTRY[addr] = True
+                elif v == _RW_TAG_QFRC_BIAS and plen == 0:
+                    _QFRC_BIAS_REGISTRY[addr] = True
+                elif v == _RW_TAG_CRB_SUBTREE and plen == 0:
+                    _CRB_SUBTREE_REGISTRY[addr] = True
+                elif v == _RW_TAG_CRB_M and plen == 0:
+                    _CRB_M_REGISTRY[addr] = True
+                elif v == _RW_TAG_QFRC_SMOOTH and plen == 0:
+                    _QFRC_SMOOTH_REGISTRY[addr] = True
+                elif v == _RW_TAG_APPLY_FT_SCATTER and plen == 0:
+                    _APPLY_FT_SCATTER_REGISTRY[addr] = True
+                elif v == _RW_TAG_EQ_JOINT_SPARSE and plen == 4:
+                    _EQ_JOINT_SPARSE_REGISTRY[addr] = {
+                        "ct_eq": int(p[0]),
+                        "refsafe_bit": int(p[1]),
+                        "is_newton": bool(p[2]),
+                        "num_args": int(p[3]),
+                    }
+                elif v == _RW_TAG_FRIC_DOF_SPARSE and plen == 3:
+                    _FRIC_DOF_SPARSE_REGISTRY[addr] = {
+                        "ct_fric": int(p[0]),
+                        "refsafe_bit": int(p[1]),
+                        "num_args": int(p[2]),
+                    }
+                elif v == _RW_TAG_LIM_SH_SPARSE and plen == 4:
+                    _LIM_SH_SPARSE_REGISTRY[addr] = {
+                        "ct_lim": int(p[0]),
+                        "refsafe_bit": int(p[1]),
+                        "is_newton": bool(p[2]),
+                        "num_args": int(p[3]),
+                    }
+                elif v == _RW_TAG_CONTACT_JAC_SPARSE and plen == 3:
+                    _CONTACT_JAC_SPARSE_REGISTRY[addr] = {
+                        "is_elliptic": bool(p[0]),
+                        "nmaxdim": int(p[1]),
+                        "num_args": int(p[2]),
+                    }
+                elif v == _RW_TAG_SOLVE_INIT_DOF_DENSE and plen == 1:
+                    _SOLVE_INIT_DOF_DENSE_REGISTRY[addr] = int(p[0])
                 elif v == _RW_TAG_ROW_LDS_ATOMIC and plen >= 7:
                     tag_int = (
                         (int(p[0]) & 0xFFFF)
@@ -1038,6 +1153,7 @@ def extract_kernel_rw_meta(adj, forward_body: str) -> dict[str, Any] | None:
             _append_elliptic_rw_tags(adj, writes_out)
             _append_dead_guard_tag(adj, forward_body, label_to_idx, writes_out)
             _append_row_lds_atomic_tag(adj, writes_out)
+            _append_vec3_inplace_norm_tag(adj, writes_out)
             _append_csr_copy_spmv_tags(adj, writes_out)
             _append_contact_jac_update_tags(adj, forward_body, writes_out)
             _append_dense_noncontact_efc_tags(adj, forward_body, writes_out)
@@ -1047,6 +1163,8 @@ def extract_kernel_rw_meta(adj, forward_body: str) -> dict[str, Any] | None:
             _append_deriv_smooth_vel_tags(adj, forward_body, writes_out)
             _append_compos_camlight_tags(adj, forward_body, writes_out)
             _append_chol_solve_block_tag(adj, forward_body, writes_out)
+            _append_euler_advance_tags(adj, forward_body, writes_out)
+            _append_crb_rne_fwdaccel_tags(adj, forward_body, writes_out)
             return {"all": all_arrays, "writes": writes_out}
     # Otherwise, find all array params touched by any store/atomic/view-mutate/pointer-passing op.
     write_set: set[int] = set()
@@ -1122,6 +1240,7 @@ def extract_kernel_rw_meta(adj, forward_body: str) -> dict[str, Any] | None:
         _append_elliptic_rw_tags(adj, writes_out)
     _append_dead_guard_tag(adj, forward_body, label_to_idx, writes_out)
     _append_row_lds_atomic_tag(adj, writes_out)
+    _append_vec3_inplace_norm_tag(adj, writes_out)
     _append_csr_copy_spmv_tags(adj, writes_out)
     _append_contact_jac_update_tags(adj, forward_body, writes_out)
     _append_dense_noncontact_efc_tags(adj, forward_body, writes_out)
@@ -1131,6 +1250,8 @@ def extract_kernel_rw_meta(adj, forward_body: str) -> dict[str, Any] | None:
     _append_deriv_smooth_vel_tags(adj, forward_body, writes_out)
     _append_compos_camlight_tags(adj, forward_body, writes_out)
     _append_chol_solve_block_tag(adj, forward_body, writes_out)
+    _append_euler_advance_tags(adj, forward_body, writes_out)
+    _append_crb_rne_fwdaccel_tags(adj, forward_body, writes_out)
     return {"all": all_arrays, "writes": writes_out}
 
 
@@ -2102,13 +2223,87 @@ def _plan_pass15b_dead_buffer_pruning(
     return pruned
 
 
+_HIP_STREAM_GET_CAPTURE_INFO_FN = None
+
+
+def _get_capturing_hip_graph(stream_ptr: int) -> int:
+    """Query the currently capturing hipGraph_t on a HIP stream via hipStreamGetCaptureInfo_v2."""
+    if not stream_ptr:
+        return 0
+    global _HIP_STREAM_GET_CAPTURE_INFO_FN
+    if _HIP_STREAM_GET_CAPTURE_INFO_FN is None:
+        _HIP_STREAM_GET_CAPTURE_INFO_FN = False
+        for lib_name in (None, "libamdhip64.so"):
+            try:
+                lib = (
+                    ctypes.CDLL(lib_name)
+                    if lib_name is None
+                    else ctypes.CDLL(lib_name, mode=getattr(os, "RTLD_NOLOAD", 4))
+                )
+                fn = getattr(lib, "hipStreamGetCaptureInfo_v2", None)
+                if fn is not None:
+                    fn.argtypes = [
+                        ctypes.c_void_p,
+                        ctypes.POINTER(ctypes.c_int),
+                        ctypes.POINTER(ctypes.c_uint64),
+                        ctypes.POINTER(ctypes.c_void_p),
+                        ctypes.c_void_p,
+                        ctypes.c_void_p,
+                    ]
+                    fn.restype = ctypes.c_int
+                    _HIP_STREAM_GET_CAPTURE_INFO_FN = fn
+                    break
+            except OSError:
+                continue
+    if not _HIP_STREAM_GET_CAPTURE_INFO_FN:
+        return 0
+    status = ctypes.c_int(0)
+    cid = ctypes.c_uint64(0)
+    graph = ctypes.c_void_p(0)
+    rc = int(
+        _HIP_STREAM_GET_CAPTURE_INFO_FN(
+            ctypes.c_void_p(stream_ptr),
+            ctypes.byref(status),
+            ctypes.byref(cid),
+            ctypes.byref(graph),
+            None,
+            None,
+        )
+    )
+    # hipStreamCaptureStatusActive == 1
+    if rc == 0 and status.value == 1 and graph.value:
+        return int(graph.value)
+    return 0
+
+
 def _plan_root_graph_before_end(device_ordinal: int) -> None:
     """Run safe root-graph planner passes on the full captured graph right before capture_end."""
     entry = _LAST_PARENT_GRAPH.pop(device_ordinal, None)
-    if entry is None or os.environ.get("WARP_HIP_GRAPH_PLANNER", "1") == "0":
+    if os.environ.get("WARP_HIP_GRAPH_PLANNER", "1") == "0":
         _DEAD_BUFFER_CANDIDATES.pop(device_ordinal, None)
         return
-    if len(entry) == 4:
+    if entry is None:
+        # Graph had no conditional node (e.g. render-only graph); query active capture graph from stream.
+        try:
+            from warp._src import context as _wp_ctx  # noqa: PLC0415
+
+            rt = _wp_ctx.runtime
+            if rt is None:
+                _DEAD_BUFFER_CANDIDATES.pop(device_ordinal, None)
+                return
+            dev = rt.get_device(f"cuda:{device_ordinal}")
+            if dev is None or not dev.is_hip or dev.stream is None:
+                _DEAD_BUFFER_CANDIDATES.pop(device_ordinal, None)
+                return
+            rg = _get_capturing_hip_graph(int(dev.stream.cuda_stream))
+            if not rg:
+                _DEAD_BUFFER_CANDIDATES.pop(device_ordinal, None)
+                return
+            root_graph, core, device, runtime = rg, rt.core, dev, rt
+        except Exception:
+            _DEAD_BUFFER_CANDIDATES.pop(device_ordinal, None)
+            return
+    elif len(entry) == 4:
         root_graph, core, device, runtime = entry
     else:
         root_graph, core = entry
@@ -2139,7 +2334,16 @@ def _plan_root_graph_before_end(device_ordinal: int) -> None:
         _plan_pass2_zero_force_fusion(core, device_ordinal, root_graph, root_graph, r_kernels, r_fwd, ok_ret)
         if device is not None and runtime is not None:
             with _HipRelaxedCaptureMode():
+                _plan_pass29_comvel_cacc_rne_fusion(core, device, runtime, root_graph, ok_ret)
+                _plan_pass22_shared_tree_collapse(core, device, runtime, root_graph, ok_ret)
+        _plan_pass8_rne_fusion(core, device_ordinal, root_graph, ok_ret)
+        _plan_pass12_cacc_fusion(core, device_ordinal, root_graph, ok_ret)
+        if device is not None and runtime is not None:
+            with _HipRelaxedCaptureMode():
+                _plan_pass16_row_lds_atomic_fusion(core, device, runtime, root_graph, ok_ret)
+                _plan_pass30_root_pair_fusion(core, device, runtime, root_graph, ok_ret)
                 _plan_pass23_deriv_smooth_vel_fusion(core, device, runtime, root_graph, ok_ret)
+                _plan_pass27_euler_advance_fusion(core, device, runtime, root_graph, ok_ret)
                 _plan_pass25_subwave16_cholesky(core, device, runtime, root_graph, ok_ret)
     except Exception:
         _DEAD_BUFFER_CANDIDATES.pop(device_ordinal, None)
@@ -2291,6 +2495,41 @@ def _array_sig(desc: array_t, ndim: int) -> tuple:
         tuple(int(desc.shape[i]) for i in range(ndim)),
         tuple(int(desc.strides[i]) for i in range(ndim)),
     )
+
+
+_NATIVE_NODE_READ_SPANS: dict[int, list[tuple[int, int]]] = {}
+
+
+def record_native_read_spans_for_new_nodes(device, before_nodes: set[int], read_spans: list[tuple[int, int]]) -> None:
+    """Record exact read buffer spans for native runtime kernel nodes added during stream capture."""
+    try:
+        rt = device.runtime
+        core = rt.core
+        if not _ensure_native_api(core):
+            return
+        rg = _get_capturing_hip_graph(int(device.stream.cuda_stream))
+        if not rg:
+            return
+        after_nodes = _get_graph_nodes(core, rg) or []
+        for n in after_nodes:
+            if n not in before_nodes:
+                _NATIVE_NODE_READ_SPANS[n] = list(read_spans)
+    except Exception:
+        pass
+
+
+def get_capturing_graph_node_set(device) -> set[int]:
+    try:
+        rt = device.runtime
+        core = rt.core
+        if not _ensure_native_api(core):
+            return set()
+        rg = _get_capturing_hip_graph(int(device.stream.cuda_stream))
+        if not rg:
+            return set()
+        return set(_get_graph_nodes(core, rg) or ())
+    except Exception:
+        return set()
 
 
 def _has_local_provenance(device_ordinal: int, desc: array_t, min_bytes: int) -> tuple[int, int] | None:
@@ -3850,7 +4089,7 @@ def _plan_pass7_linesearch_efc_fusion(
             and l_info.grid[2] == 1
             and int(l_bounds.size) == nworld * 32
         ):
-            new_grid = ((nworld + 3) // 4, 1, 1)
+            new_grid = (min((nworld + 127) // 128, 512), 1, 1) if use_ballot32 else ((nworld + 3) // 4, 1, 1)
             new_block = (128, 1, 1)
         elif l_info.block != (32, 1, 1):
             continue
@@ -4050,6 +4289,44 @@ def _plan_pass8_rne_fusion(
         if c_out_live:
             continue
 
+        # Pass 8b: optionally fuse immediately following _qfrc_bias (cfrc_int is already in LDS!)
+        qb_info: _KernelNodeInfo | None = None
+        qb_nv = 0
+        qb_dof_b = qb_cdof = qb_out = None
+        if _QFRC_BIAS_REGISTRY and os.environ.get("WARP_HIP_RNE_QFRC_BIAS_FUSION", "1") != "0":
+            cur_qb = w_node
+            for _ in range(8):
+                succs_qb = fwd.get(cur_qb, ())
+                if len(succs_qb) != 1:
+                    break
+                nxt_qb = succs_qb[0]
+                if len(rev.get(nxt_qb, ())) != 1:
+                    break
+                if nxt_qb in kernels:
+                    cand = kernels[nxt_qb]
+                    if nxt_qb not in used_nodes and cand.func in _QFRC_BIAS_REGISTRY:
+                        b_qb = _read_launch_bounds(cand.kernel_params, 2)
+                        d_db = _read_array_desc(cand.kernel_params, 0)
+                        d_cd = _read_array_desc(cand.kernel_params, 1)
+                        d_cf = _read_array_desc(cand.kernel_params, 2)
+                        d_qo = _read_array_desc(cand.kernel_params, 3)
+                        if (
+                            b_qb is not None
+                            and int(b_qb.coord_mult) == 1
+                            and int(b_qb.shape[0]) == nworld
+                            and int(b_qb.shape[1]) > 0
+                            and all(d is not None and d.data for d in (d_db, d_cd, d_cf, d_qo))
+                            and _array_sig(d_cf, 2) == _array_sig(s_out, 2)
+                        ):
+                            qb_info = cand
+                            qb_nv = int(b_qb.shape[1])
+                            qb_dof_b, qb_cdof, qb_out = d_db, d_cd, d_qo
+                    break
+                if int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(nxt_qb))) in (_NODE_TYPE_EMPTY, _NODE_TYPE_EVENT_RECORD):
+                    cur_qb = nxt_qb
+                    continue
+                break
+
         if c_meta.get("packed_small") and nbody <= 16:
             rne_grid = ((nworld + 7) // 8, 1, 1)
             rne_blk = (128, 1, 1)
@@ -4059,6 +4336,14 @@ def _plan_pass8_rne_fusion(
         else:
             rne_grid = (nworld, 1, 1)
             rne_blk = (64, 1, 1)
+        extra_rne_params = [
+            (s_sub, sz_arr),
+            (s_out, sz_arr),
+            (ctypes.c_int32(qb_nv), 4),
+            (qb_dof_b if qb_info is not None else s_sub, sz_arr),
+            (qb_cdof if qb_info is not None else s_out, sz_arr),
+            (qb_out if qb_info is not None else s_out, sz_arr),
+        ]
         ok = _patch_node_append_params(
             core,
             parent_graph,
@@ -4066,7 +4351,7 @@ def _plan_pass8_rne_fusion(
             c_info.meta.sibling_func,
             rne_grid,
             rne_blk,
-            [(s_sub, sz_arr), (s_out, sz_arr)],
+            extra_rne_params,
             ok_ret,
         )
         if not ok:
@@ -4077,6 +4362,9 @@ def _plan_pass8_rne_fusion(
             continue
         if not core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(w_node)):
             continue
+        if qb_info is not None:
+            core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(qb_info.node))
+            used_nodes.add(qb_info.node)
 
         used_nodes.add(c_info.node)
         used_nodes.add(s_node)
@@ -4086,13 +4374,290 @@ def _plan_pass8_rne_fusion(
     return fused
 
 
+_FUSED_FULL_PASSIVE_CACHE: dict[tuple, tuple[int, int]] = {}
+
+
+class _FusedFullPassive1DofArgs(ctypes.Structure):
+    _fields_ = [
+        ("nworld", ctypes.c_int32),
+        ("nv", ctypes.c_int32),
+        ("qs_len", ctypes.c_int32),
+        ("js_len", ctypes.c_int32),
+        ("jsp_len", ctypes.c_int32),
+        ("dd_len", ctypes.c_int32),
+        ("ddp_len", ctypes.c_int32),
+        ("ad_len", ctypes.c_int32),
+        ("adp_len", ctypes.c_int32),
+        ("ag_len", ctypes.c_int32),
+        ("grav_len", ctypes.c_int32),
+        ("bm_len", ctypes.c_int32),
+        ("bgc_len", ctypes.c_int32),
+        ("s0_qs", ctypes.c_int32),
+        ("s0_js", ctypes.c_int32),
+        ("s0_jsp", ctypes.c_int32),
+        ("s0_dd", ctypes.c_int32),
+        ("s0_ddp", ctypes.c_int32),
+        ("s0_ad", ctypes.c_int32),
+        ("s0_adp", ctypes.c_int32),
+        ("s0_ag", ctypes.c_int32),
+        ("s0_qpos", ctypes.c_int32),
+        ("s0_qvel", ctypes.c_int32),
+        ("s0_plastic", ctypes.c_int32),
+        ("s0_qspr", ctypes.c_int32),
+        ("s0_qdmp", ctypes.c_int32),
+        ("s0_bm", ctypes.c_int32),
+        ("s0_bgc", ctypes.c_int32),
+        ("s0_bis", ctypes.c_int32),
+        ("s0_xipos", ctypes.c_int32),
+        ("s0_subcom", ctypes.c_int32),
+        ("s0_cdof", ctypes.c_int32),
+        ("s0_qgrav", ctypes.c_int32),
+        ("s0_qpass", ctypes.c_int32),
+        ("qpos_spring", ctypes.c_uint64),
+        ("jnt_qposadr", ctypes.c_uint64),
+        ("jnt_actuatorid", ctypes.c_uint64),
+        ("jnt_plasticadr", ctypes.c_uint64),
+        ("jnt_stiffness", ctypes.c_uint64),
+        ("jnt_stiffnesspoly", ctypes.c_uint64),
+        ("dof_damping", ctypes.c_uint64),
+        ("dof_dampingpoly", ctypes.c_uint64),
+        ("actuator_damping", ctypes.c_uint64),
+        ("actuator_dampingpoly", ctypes.c_uint64),
+        ("actuator_gear", ctypes.c_uint64),
+        ("qpos_in", ctypes.c_uint64),
+        ("qvel_in", ctypes.c_uint64),
+        ("plastic_in", ctypes.c_uint64),
+        ("qfrc_spring_out", ctypes.c_uint64),
+        ("qfrc_damper_out", ctypes.c_uint64),
+        ("opt_gravity", ctypes.c_uint64),
+        ("body_rootid", ctypes.c_uint64),
+        ("body_mass", ctypes.c_uint64),
+        ("body_gravcomp", ctypes.c_uint64),
+        ("dof_bodyid", ctypes.c_uint64),
+        ("body_subtreenum", ctypes.c_uint64),
+        ("body_isdofancestor", ctypes.c_uint64),
+        ("xipos_in", ctypes.c_uint64),
+        ("subtree_com_in", ctypes.c_uint64),
+        ("cdof_in", ctypes.c_uint64),
+        ("qfrc_gravcomp_out", ctypes.c_uint64),
+        ("jnt_actgravcomp", ctypes.c_uint64),
+        ("dof_jntid", ctypes.c_uint64),
+        ("qfrc_passive_out", ctypes.c_uint64),
+        ("zero_buf_out", ctypes.c_uint64),
+    ]
+
+
+def _compile_fused_full_passive_1dof(
+    device,
+    runtime,
+    nv: int,
+    has_gravcomp: bool,
+    has_zero_buf: bool,
+    has_spring: bool = True,
+    has_dpoly: bool = True,
+    has_act_damp: bool = True,
+) -> int | None:
+    key = (device.ordinal, nv, has_gravcomp, has_zero_buf, has_spring, has_dpoly, has_act_damp)
+    cached = _FUSED_FULL_PASSIVE_CACHE.get(key)
+    if cached is not None:
+        return cached[1]
+
+    import hashlib  # noqa: PLC0415
+    import warp as wp  # noqa: PLC0415
+
+    cache_dir = wp.config.kernel_cache_dir
+    if not cache_dir:
+        return None
+
+    kernel_name = f"hip_fused_full_passive_1dof_n{nv}_g{int(has_gravcomp)}_z{int(has_zero_buf)}_s{int(has_spring)}_p{int(has_dpoly)}_a{int(has_act_damp)}"
+    src = f"""#include <hip/hip_runtime.h>
+#include <stdint.h>
+
+struct FusedFullPassive1DofArgs {{
+    int nworld, nv, qs_len, js_len, jsp_len, dd_len, ddp_len, ad_len, adp_len, ag_len;
+    int grav_len, bm_len, bgc_len;
+    int s0_qs, s0_js, s0_jsp, s0_dd, s0_ddp, s0_ad, s0_adp, s0_ag;
+    int s0_qpos, s0_qvel, s0_plastic, s0_qspr, s0_qdmp;
+    int s0_bm, s0_bgc, s0_bis, s0_xipos, s0_subcom, s0_cdof, s0_qgrav, s0_qpass;
+    uint64_t qpos_spring, jnt_qposadr, jnt_actuatorid, jnt_plasticadr;
+    uint64_t jnt_stiffness, jnt_stiffnesspoly, dof_damping, dof_dampingpoly;
+    uint64_t actuator_damping, actuator_dampingpoly, actuator_gear;
+    uint64_t qpos_in, qvel_in, plastic_in, qfrc_spring_out, qfrc_damper_out;
+    uint64_t opt_gravity, body_rootid, body_mass, body_gravcomp, dof_bodyid, body_subtreenum, body_isdofancestor;
+    uint64_t xipos_in, subtree_com_in, cdof_in, qfrc_gravcomp_out;
+    uint64_t jnt_actgravcomp, dof_jntid, qfrc_passive_out, zero_buf_out;
+}};
+
+extern "C" __launch_bounds__(256) __global__ void {kernel_name}(FusedFullPassive1DofArgs a)
+{{
+    constexpr int NV = {nv};
+    const int tid = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    const int total = a.nworld * NV;
+    if (tid >= total) return;
+    const int w = tid / NV;
+    const int d = tid - w * NV;
+    const size_t w_sz = static_cast<size_t>(w);
+
+    // 1. Damper (1-DOF joint d)
+    float act_d = 0.0f, act_dp0 = 0.0f, act_dp1 = 0.0f;
+    if constexpr ({1 if has_act_damp else 0}) {{
+        const int aid = reinterpret_cast<const int*>(a.jnt_actuatorid)[d];
+        if (aid >= 0) {{
+            const size_t ag_r = (a.ag_len > 1) ? static_cast<size_t>(w % a.ag_len) : 0u;
+            const float gear = reinterpret_cast<const float*>(a.actuator_gear)[ag_r * static_cast<size_t>(a.s0_ag) + aid * 6];
+            const float g2 = gear * gear;
+            const size_t ad_r = (a.ad_len > 1) ? static_cast<size_t>(w % a.ad_len) : 0u;
+            const size_t adp_r = (a.adp_len > 1) ? static_cast<size_t>(w % a.adp_len) : 0u;
+            act_d = reinterpret_cast<const float*>(a.actuator_damping)[ad_r * static_cast<size_t>(a.s0_ad) + aid] * g2;
+            const float* __restrict__ adp = reinterpret_cast<const float*>(a.actuator_dampingpoly) + adp_r * static_cast<size_t>(a.s0_adp) + aid * 2;
+            act_dp0 = adp[0] * g2;
+            act_dp1 = adp[1] * g2;
+        }}
+    }}
+    const size_t dd_r = (a.dd_len > 1) ? static_cast<size_t>(w % a.dd_len) : 0u;
+    const float damping = reinterpret_cast<const float*>(a.dof_damping)[dd_r * static_cast<size_t>(a.s0_dd) + d] + act_d;
+    float qd = 0.0f;
+    if constexpr ({1 if (has_dpoly or has_act_damp) else 0}) {{
+        const size_t ddp_r = (a.ddp_len > 1) ? static_cast<size_t>(w % a.ddp_len) : 0u;
+        const float* __restrict__ ddp_p = reinterpret_cast<const float*>(a.dof_dampingpoly) + ddp_r * static_cast<size_t>(a.s0_ddp) + d * 2;
+        const float dp0 = ddp_p[0] + act_dp0;
+        const float dp1 = ddp_p[1] + act_dp1;
+        if (damping != 0.0f || dp0 != 0.0f || dp1 != 0.0f) {{
+            const float v = reinterpret_cast<const float*>(a.qvel_in)[w_sz * static_cast<size_t>(a.s0_qvel) + d];
+            const float av = fabsf(v);
+            qd = -v * (damping + dp0 * av + dp1 * av * av);
+        }}
+    }} else {{
+        if (damping != 0.0f) {{
+            const float v = reinterpret_cast<const float*>(a.qvel_in)[w_sz * static_cast<size_t>(a.s0_qvel) + d];
+            qd = -v * damping;
+        }}
+    }}
+    reinterpret_cast<float*>(a.qfrc_damper_out)[w_sz * static_cast<size_t>(a.s0_qdmp) + d] = qd;
+
+    // 2. Spring (1-DOF joint d)
+    float qs = 0.0f;
+    if constexpr ({1 if has_spring else 0}) {{
+        const size_t js_r = (a.js_len > 1) ? static_cast<size_t>(w % a.js_len) : 0u;
+        const size_t jsp_r = (a.jsp_len > 1) ? static_cast<size_t>(w % a.jsp_len) : 0u;
+        const float stiffness = reinterpret_cast<const float*>(a.jnt_stiffness)[js_r * static_cast<size_t>(a.s0_js) + d];
+        const float* __restrict__ sp_p = reinterpret_cast<const float*>(a.jnt_stiffnesspoly) + jsp_r * static_cast<size_t>(a.s0_jsp) + d * 2;
+        const float sp0 = sp_p[0], sp1 = sp_p[1];
+        if (stiffness != 0.0f || sp0 != 0.0f || sp1 != 0.0f) {{
+            const int qposid = reinterpret_cast<const int*>(a.jnt_qposadr)[d];
+            const int padr = reinterpret_cast<const int*>(a.jnt_plasticadr)[d];
+            float ref_s;
+            if (padr >= 0) {{
+                ref_s = reinterpret_cast<const float*>(a.plastic_in)[w_sz * static_cast<size_t>(a.s0_plastic) + padr];
+            }} else {{
+                const size_t qs_r = (a.qs_len > 1) ? static_cast<size_t>(w % a.qs_len) : 0u;
+                ref_s = reinterpret_cast<const float*>(a.qpos_spring)[qs_r * static_cast<size_t>(a.s0_qs) + qposid];
+            }}
+            const float fdif = reinterpret_cast<const float*>(a.qpos_in)[w_sz * static_cast<size_t>(a.s0_qpos) + qposid] - ref_s;
+            qs = -fdif * (stiffness + sp0 * fdif + sp1 * fdif * fdif);
+        }}
+    }}
+    reinterpret_cast<float*>(a.qfrc_spring_out)[w_sz * static_cast<size_t>(a.s0_qspr) + d] = qs;
+
+    // 3. Gravity compensation force
+    float qg = 0.0f;
+    if constexpr ({1 if has_gravcomp else 0}) {{
+        const float* __restrict__ grav = reinterpret_cast<const float*>(a.opt_gravity) + ((a.grav_len > 1) ? (w % a.grav_len) : 0) * 3;
+        const float gx = grav[0], gy = grav[1], gz = grav[2];
+        const int dofbodyid = reinterpret_cast<const int*>(a.dof_bodyid)[d];
+        const int end_b = dofbodyid + reinterpret_cast<const int*>(a.body_subtreenum)[dofbodyid];
+        const size_t bgc_r = (a.bgc_len > 1) ? static_cast<size_t>(w % a.bgc_len) : 0u;
+        const float* __restrict__ bgc_row = reinterpret_cast<const float*>(a.body_gravcomp) + bgc_r * static_cast<size_t>(a.s0_bgc);
+        const size_t bm_r = (a.bm_len > 1) ? static_cast<size_t>(w % a.bm_len) : 0u;
+        const float* __restrict__ bm_row = reinterpret_cast<const float*>(a.body_mass) + bm_r * static_cast<size_t>(a.s0_bm);
+        const int* __restrict__ broot = reinterpret_cast<const int*>(a.body_rootid);
+        const int* __restrict__ bis = reinterpret_cast<const int*>(a.body_isdofancestor);
+        const float* __restrict__ xipos_w = reinterpret_cast<const float*>(a.xipos_in) + w_sz * static_cast<size_t>(a.s0_xipos);
+        const float* __restrict__ subcom_w = reinterpret_cast<const float*>(a.subtree_com_in) + w_sz * static_cast<size_t>(a.s0_subcom);
+        const float* __restrict__ cd = reinterpret_cast<const float*>(a.cdof_in) + w_sz * static_cast<size_t>(a.s0_cdof) + d * 6;
+        const float ca0 = cd[0], ca1 = cd[1], ca2 = cd[2], cl0 = cd[3], cl1 = cd[4], cl2 = cd[5];
+        for (int b = dofbodyid; b < end_b; ++b) {{
+            const float gc = bgc_row[b];
+            if (gc != 0.0f && bis[static_cast<size_t>(b) * static_cast<size_t>(a.s0_bis) + d] != 0) {{
+                const float mg = -bm_row[b] * gc;
+                const float fx = gx * mg, fy = gy * mg, fz = gz * mg;
+                const int rid = broot[b];
+                const float ox = xipos_w[b * 3 + 0] - subcom_w[rid * 3 + 0];
+                const float oy = xipos_w[b * 3 + 1] - subcom_w[rid * 3 + 1];
+                const float oz = xipos_w[b * 3 + 2] - subcom_w[rid * 3 + 2];
+                const float jx = cl0 + (ca1 * oz - ca2 * oy);
+                const float jy = cl1 + (ca2 * ox - ca0 * oz);
+                const float jz = cl2 + (ca0 * oy - ca1 * ox);
+                qg += jx * fx + jy * fy + jz * fz;
+            }}
+        }}
+    }}
+    reinterpret_cast<float*>(a.qfrc_gravcomp_out)[w_sz * static_cast<size_t>(a.s0_qgrav) + d] = qg;
+
+    // 4. Passive sum (+ optional zeroing of disjoint buffer such as qfrc_adhesion)
+    float qp = qs + qd;
+    if constexpr ({1 if has_gravcomp else 0}) {{
+        const int jid = reinterpret_cast<const int*>(a.dof_jntid)[d];
+        if (reinterpret_cast<const int*>(a.jnt_actgravcomp)[jid] == 0) {{
+            qp += qg;
+        }}
+    }}
+    reinterpret_cast<float*>(a.qfrc_passive_out)[w_sz * static_cast<size_t>(a.s0_qpass) + d] = qp;
+    if constexpr ({1 if has_zero_buf else 0}) {{
+        reinterpret_cast<float*>(a.zero_buf_out)[tid] = 0.0f;
+    }}
+}}
+"""
+    h = hashlib.sha256((device.arch_str + "\n" + src).encode("utf-8")).hexdigest()[:16]
+    out_dir = os.path.join(cache_dir, f"hip_fused_full_passive_{h}")
+    os.makedirs(out_dir, exist_ok=True)
+    cu_path = os.path.join(out_dir, f"{kernel_name}.cu")
+    hsaco_path = os.path.join(out_dir, f"{kernel_name}.hsaco")
+
+    if not os.path.exists(hsaco_path):
+        tmp_cu = f"{cu_path}.tmp.{os.getpid()}"
+        with open(tmp_cu, "w", encoding="utf-8") as f:
+            f.write(src)
+        os.replace(tmp_cu, cu_path)
+        tmp_hsaco = f"{hsaco_path}.tmp.{os.getpid()}"
+        from warp._src import build as _wp_build  # noqa: PLC0415
+
+        try:
+            _wp_build.build_cuda(
+                cu_path, device.arch_str, tmp_hsaco, pch_dir=None, config="release",
+                optimization_level=3, verify_fp=False, fast_math=True, fuse_fp=True,
+                use_precompiled_headers=False,
+            )
+            os.replace(tmp_hsaco, hsaco_path)
+        except Exception:
+            if os.path.exists(tmp_hsaco):
+                try:
+                    os.remove(tmp_hsaco)
+                except OSError:
+                    pass
+            return None
+
+    mod = runtime.core.wp_cuda_load_module(device.context, hsaco_path.encode("utf-8"))
+    if not mod:
+        return None
+    fn = runtime.core.wp_cuda_get_kernel(device.context, mod, kernel_name.encode("utf-8"))
+    if not fn:
+        return None
+    fn_int = int(fn.value) if hasattr(fn, "value") else int(fn)
+    mod_int = int(mod.value) if hasattr(mod, "value") else int(mod)
+    _FUSED_FULL_PASSIVE_CACHE[key] = (mod_int, fn_int)
+    return fn_int
+
+
 def _plan_pass9_passive_fusion(
     core,
     device_ordinal: int,
     parent_graph: int,
     ok_ret: int,
+    device=None,
+    runtime=None,
 ) -> int:
-    """Pass 9: fuse (passive_grav -> [disjoint memset] -> passive_sum) into 1 kernel."""
+    """Pass 9: fuse ([_spring_damper_dof_passive ->] passive_grav -> [disjoint memset] -> passive_sum) into 1 kernel."""
     if not parent_graph:
         return 0
 
@@ -4110,6 +4675,241 @@ def _plan_pass9_passive_fusion(
     fused = 0
     used_nodes: set[int] = set()
     sz_arr = ctypes.sizeof(array_t)
+
+    # Pass 9b: Fuse (_spring_damper_dof_passive -> passive_grav -> [MEMSET(0, nworld*nv*4)] -> passive_sum)
+    # for 1-DOF-per-joint models into 1 flat 1D-coalesced 0-SMEM kernel.
+    if device is not None and runtime is not None and os.environ.get("WARP_HIP_FULL_PASSIVE_FUSION", "1") != "0":
+        import struct as _st9b  # noqa: PLC0415
+
+        _TR9 = (_NODE_TYPE_EMPTY, _NODE_TYPE_EVENT_RECORD)
+        written_ptrs9: set[int] = set()
+        for _ki in kernels.values():
+            _rw = _RW_REGISTRY.get(_ki.func)
+            if _rw is not None and len(_rw[1]) < len(_rw[0]):
+                for _wi in _rw[1]:
+                    _wd = _read_array_desc(_ki.kernel_params, _wi)
+                    if _wd is not None and _wd.data:
+                        written_ptrs9.add(int(_wd.data))
+
+        def _prev_kernel9(node: int) -> _KernelNodeInfo | None:
+            cur = node
+            vis = {cur}
+            for _ in range(8):
+                ps = rev.get(cur, ())
+                if len(ps) != 1:
+                    return None
+                pr = ps[0]
+                if pr in vis or len(fwd.get(pr, ())) != 1:
+                    return None
+                vis.add(pr)
+                if pr in kernels:
+                    return kernels[pr]
+                if int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(pr))) in _TR9:
+                    cur = pr
+                    continue
+                return None
+            return None
+
+        for g_info in kernels.values():
+            if g_info.node in used_nodes or g_info.meta is None or g_info.meta.role != "passive_grav":
+                continue
+            sd_info = _prev_kernel9(g_info.node)
+            if sd_info is None or sd_info.node in used_nodes:
+                continue
+            if _RW_REGISTRY.get(sd_info.func) != (tuple(range(1, 21)), (19, 20)):
+                continue
+            ci_sd = _lookup_warp_kernel_cu_info(device, sd_info.func)
+            if ci_sd is None or len(ci_sd["arg_decls"]) != 21 or "_poly_force" not in ci_sd["body"] or "actuator_target_damping" not in ci_sd["body"]:
+                continue
+
+            # Match g_info -> [optional memset] -> p_info (passive_sum)
+            g_succs = fwd.get(g_info.node, ())
+            if len(g_succs) != 1:
+                continue
+            mid = g_succs[0]
+            mid_memset_node = 0
+            memset_info = None
+            if mid in kernels:
+                p_node = mid
+                p_info = kernels[p_node]
+            elif int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(mid))) == _NODE_TYPE_MEMSET:
+                if len(rev.get(mid, ())) != 1 or len(fwd.get(mid, ())) != 1:
+                    continue
+                p_node = fwd[mid][0]
+                p_info = kernels.get(p_node)
+                memset_info = _get_hip_memset_node_info(mid)
+                if p_info is None or memset_info is None:
+                    continue
+                mid_memset_node = mid
+            else:
+                continue
+            if p_node in used_nodes or p_info.meta is None or p_info.meta.role != "passive_sum" or len(rev.get(p_node, ())) != 1:
+                continue
+
+            sd_b = _read_launch_bounds(sd_info.kernel_params, 2)
+            g_b = _read_launch_bounds(g_info.kernel_params, 2)
+            p_b = _read_launch_bounds(p_info.kernel_params, 2)
+            if sd_b is None or g_b is None or p_b is None:
+                continue
+            nworld, nv = int(g_b.shape[0]), int(g_b.shape[1])
+            if (
+                nworld <= 0 or nv <= 0
+                or int(sd_b.shape[0]) != nworld or int(sd_b.shape[1]) != nv
+                or int(p_b.shape[0]) != nworld or int(p_b.shape[1]) != nv
+                or int(sd_b.coord_mult) != 1 or int(g_b.coord_mult) != 1 or int(p_b.coord_mult) != 1
+            ):
+                continue
+            dflags = _read_scalar_i32(sd_info.kernel_params, 0)
+            if dflags is None:
+                continue
+            if dflags != 0:
+                import re as _re9b  # noqa: PLC0415
+
+                _body9 = ci_sd["body"]
+                _sd_mask = 0
+                for _v in _re9b.findall(r"wp::bit_and\([^,]+,\s*(var_\w+)\)", _body9):
+                    _m = _re9b.search(rf"\b{_v}\s*=\s*(\d+)\s*;", _body9)
+                    if _m:
+                        _sd_mask |= int(_m.group(1))
+                for _lit in _re9b.findall(r"wp::bit_and\([^,]+,\s*(\d+)\)", _body9):
+                    _sd_mask |= int(_lit)
+                if _sd_mask == 0 or (dflags & _sd_mask) != 0:
+                    continue
+
+            sd_ds = [_read_array_desc(sd_info.kernel_params, i) for i in range(1, 21)]
+            g_ds = [_read_array_desc(g_info.kernel_params, i) for i in range(12)]
+            p_meta = p_info.meta.info
+            p_act = _read_array_desc(p_info.kernel_params, int(p_meta["actgravcomp_idx"]))
+            p_jnt = _read_array_desc(p_info.kernel_params, int(p_meta["dof_jntid_idx"]))
+            p_spr = _read_array_desc(p_info.kernel_params, int(p_meta["spring_idx"]))
+            p_dmp = _read_array_desc(p_info.kernel_params, int(p_meta["damper_idx"]))
+            p_grav = _read_array_desc(p_info.kernel_params, int(p_meta["gravcomp_idx"]))
+            p_out = _read_array_desc(p_info.kernel_params, int(p_meta["out_idx"]))
+            if any(d is None or not d.data for d in (*sd_ds[:17], sd_ds[18], sd_ds[19], *g_ds, p_act, p_jnt, p_spr, p_dmp, p_grav, p_out)):
+                continue
+            if (
+                int(sd_ds[18].data) != int(p_spr.data)
+                or int(sd_ds[19].data) != int(p_dmp.data)
+                or int(g_ds[11].data) != int(p_grav.data)
+            ):
+                continue
+            # Check strides
+            if (
+                any(int(d.strides[0]) != 4 for d in (sd_ds[2], sd_ds[3], sd_ds[4], sd_ds[5], g_ds[2], g_ds[5], g_ds[6], p_act, p_jnt))
+                or any(int(d.strides[1]) != 4 for d in (sd_ds[0], sd_ds[6], sd_ds[8], sd_ds[12], sd_ds[15], sd_ds[16], sd_ds[18], sd_ds[19], g_ds[3], g_ds[4], g_ds[7], g_ds[11], p_out))
+                or any(int(d.strides[1]) != 8 for d in (sd_ds[7], sd_ds[9], sd_ds[13]))
+                or int(sd_ds[14].strides[1]) != 24
+                or (int(g_ds[0].shape[0]) > 1 and int(g_ds[0].strides[0]) != 12)
+                or int(g_ds[8].strides[1]) != 12 or int(g_ds[9].strides[1]) != 12 or int(g_ds[10].strides[1]) != 24
+            ):
+                continue
+            if sd_ds[17] is not None and sd_ds[17].data and int(sd_ds[17].strides[1]) != 4:
+                continue
+
+            # Verify jnt_dofadr == [0..nv-1] and jnt_actuatorid >= -1 (proves 1-DOF per joint & no multi-act scan)
+            if int(sd_ds[3].data) in written_ptrs9 or int(sd_ds[4].data) in written_ptrs9:
+                continue
+            with _HipRelaxedCaptureMode():
+                raw_jd = _hip_memcpy_d2h(int(sd_ds[3].data), nv * 4)
+                raw_ja = _hip_memcpy_d2h(int(sd_ds[4].data), nv * 4)
+            if raw_jd is None or len(raw_jd) != nv * 4 or raw_ja is None or len(raw_ja) != nv * 4:
+                continue
+            jd_vals = _st9b.unpack(f"<{nv}i", raw_jd)
+            ja_vals = _st9b.unpack(f"<{nv}i", raw_ja)
+            if any(jd_vals[j] != j for j in range(nv)) or any(a < -1 for a in ja_vals):
+                continue
+
+            # Optional: check if constant model arrays are all-zero
+            def _is_const_all_zero_f32(desc, n_floats: int) -> bool:
+                if int(desc.shape[0]) != 1 or int(desc.data) in written_ptrs9 or n_floats <= 0 or n_floats > 1024:
+                    return False
+                with _HipRelaxedCaptureMode():
+                    raw_z = _hip_memcpy_d2h(int(desc.data), n_floats * 4)
+                return raw_z is not None and len(raw_z) == n_floats * 4 and all(v == 0.0 for v in _st9b.unpack(f"<{n_floats}f", raw_z))
+
+            has_gravcomp = not _is_const_all_zero_f32(g_ds[4], int(g_ds[4].shape[1]))
+            has_spring = not (_is_const_all_zero_f32(sd_ds[6], nv) and _is_const_all_zero_f32(sd_ds[7], nv * 2))
+            has_dpoly = not _is_const_all_zero_f32(sd_ds[9], nv * 2)
+            nu_sd = int(sd_ds[12].shape[1])
+            has_act_damp = any(a >= 0 for a in ja_vals) and not (
+                _is_const_all_zero_f32(sd_ds[12], nu_sd) and _is_const_all_zero_f32(sd_ds[13], nu_sd * 2)
+            )
+
+            # Check if mid memset can be folded into the kernel
+            has_zero_buf = False
+            zero_buf_ptr = 0
+            if mid_memset_node and memset_info is not None:
+                m_ptr, m_sz, m_val = memset_info
+                # Verify memset is disjoint from all arrays of sd, g, p
+                all_spans9: list[tuple[int, int]] = []
+                spans_ok = True
+                for d_chk in (*sd_ds[:17], sd_ds[18], sd_ds[19], *g_ds, p_act, p_jnt, p_out):
+                    sp = _desc_byte_span(d_chk, int(d_chk.ndim), 24)
+                    if sp is None:
+                        spans_ok = False
+                        break
+                    if sp[1] > 0:
+                        all_spans9.append(sp)
+                if not spans_ok or any(_ranges_overlap(m_ptr, m_sz, sp[0], sp[1]) for sp in all_spans9):
+                    continue
+                if m_val == 0 and (m_ptr % 4) == 0 and m_sz == nworld * nv * 4:
+                    has_zero_buf = True
+                    zero_buf_ptr = m_ptr
+
+            fn_ptr = _compile_fused_full_passive_1dof(
+                device, runtime, nv, has_gravcomp, has_zero_buf, has_spring, has_dpoly, has_act_damp
+            )
+            if not fn_ptr:
+                continue
+
+            args_obj = _FusedFullPassive1DofArgs(
+                nworld=nworld, nv=nv,
+                qs_len=int(sd_ds[0].shape[0]), js_len=int(sd_ds[6].shape[0]), jsp_len=int(sd_ds[7].shape[0]),
+                dd_len=int(sd_ds[8].shape[0]), ddp_len=int(sd_ds[9].shape[0]),
+                ad_len=int(sd_ds[12].shape[0]), adp_len=int(sd_ds[13].shape[0]), ag_len=int(sd_ds[14].shape[0]),
+                grav_len=int(g_ds[0].shape[0]), bm_len=int(g_ds[3].shape[0]), bgc_len=int(g_ds[4].shape[0]),
+                s0_qs=int(sd_ds[0].strides[0]) // 4, s0_js=int(sd_ds[6].strides[0]) // 4, s0_jsp=int(sd_ds[7].strides[0]) // 4,
+                s0_dd=int(sd_ds[8].strides[0]) // 4, s0_ddp=int(sd_ds[9].strides[0]) // 4,
+                s0_ad=int(sd_ds[12].strides[0]) // 4, s0_adp=int(sd_ds[13].strides[0]) // 4, s0_ag=int(sd_ds[14].strides[0]) // 4,
+                s0_qpos=int(sd_ds[15].strides[0]) // 4, s0_qvel=int(sd_ds[16].strides[0]) // 4,
+                s0_plastic=(int(sd_ds[17].strides[0]) // 4) if (sd_ds[17] is not None and sd_ds[17].data) else 0,
+                s0_qspr=int(sd_ds[18].strides[0]) // 4, s0_qdmp=int(sd_ds[19].strides[0]) // 4,
+                s0_bm=int(g_ds[3].strides[0]) // 4, s0_bgc=int(g_ds[4].strides[0]) // 4, s0_bis=int(g_ds[7].strides[0]) // 4,
+                s0_xipos=int(g_ds[8].strides[0]) // 4, s0_subcom=int(g_ds[9].strides[0]) // 4, s0_cdof=int(g_ds[10].strides[0]) // 4,
+                s0_qgrav=int(g_ds[11].strides[0]) // 4, s0_qpass=int(p_out.strides[0]) // 4,
+                qpos_spring=int(sd_ds[0].data), jnt_qposadr=int(sd_ds[2].data), jnt_actuatorid=int(sd_ds[4].data),
+                jnt_plasticadr=int(sd_ds[5].data), jnt_stiffness=int(sd_ds[6].data), jnt_stiffnesspoly=int(sd_ds[7].data),
+                dof_damping=int(sd_ds[8].data), dof_dampingpoly=int(sd_ds[9].data),
+                actuator_damping=int(sd_ds[12].data), actuator_dampingpoly=int(sd_ds[13].data), actuator_gear=int(sd_ds[14].data),
+                qpos_in=int(sd_ds[15].data), qvel_in=int(sd_ds[16].data),
+                plastic_in=int(sd_ds[17].data) if (sd_ds[17] is not None and sd_ds[17].data) else 0,
+                qfrc_spring_out=int(sd_ds[18].data), qfrc_damper_out=int(sd_ds[19].data),
+                opt_gravity=int(g_ds[0].data), body_rootid=int(g_ds[2].data), body_mass=int(g_ds[3].data),
+                body_gravcomp=int(g_ds[4].data), dof_bodyid=int(g_ds[5].data), body_subtreenum=int(g_ds[6].data),
+                body_isdofancestor=int(g_ds[7].data), xipos_in=int(g_ds[8].data), subtree_com_in=int(g_ds[9].data),
+                cdof_in=int(g_ds[10].data), qfrc_gravcomp_out=int(g_ds[11].data),
+                jnt_actgravcomp=int(p_act.data), dof_jntid=int(p_jnt.data), qfrc_passive_out=int(p_out.data),
+                zero_buf_out=zero_buf_ptr,
+            )
+            args_sz = ctypes.sizeof(_FusedFullPassive1DofArgs)
+            host_buf = core.wp_hip_graph_alloc_host_params(ctypes.c_void_p(parent_graph), ctypes.c_size_t(16 + args_sz))
+            if not host_buf:
+                continue
+            arg_addr = int(host_buf) + 16
+            ctypes.memmove(arg_addr, ctypes.byref(args_obj), args_sz)
+            ctypes.c_uint64.from_address(int(host_buf)).value = arg_addr
+
+            grid9 = ((nworld * nv + 255) // 256, 1, 1)
+            if _set_kernel_node_info(core, sd_info.node, fn_ptr, grid9, (256, 1, 1), 0, int(host_buf), ok_ret):
+                core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(g_info.node))
+                core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(p_node))
+                if has_zero_buf and mid_memset_node:
+                    core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(mid_memset_node))
+                    used_nodes.add(mid_memset_node)
+                used_nodes.add(sd_info.node)
+                used_nodes.add(g_info.node)
+                used_nodes.add(p_node)
+                fused += 1
 
     for g_info in kernels.values():
         if (
@@ -4719,6 +5519,166 @@ def _plan_pass11_muljac_efc(
     return fused
 
 
+class _PackedSolveInitArgs(ctypes.Structure):
+    _fields_ = [
+        ("nworld", ctypes.c_int32),
+        ("nv", ctypes.c_int32),
+        ("s0_M", ctypes.c_int32),
+        ("s0_qwarm", ctypes.c_int32),
+        ("s0_qsmooth", ctypes.c_int32),
+        ("s0_qacc", ctypes.c_int32),
+        ("s0_qfrc", ctypes.c_int32),
+        ("pre2_zero_cols", ctypes.c_int32),
+        ("M_rownnz", ctypes.c_uint64),
+        ("M_rowadr", ctypes.c_uint64),
+        ("M_in", ctypes.c_uint64),
+        ("inertia_scale_out", ctypes.c_uint64),
+        ("niter_out", ctypes.c_uint64),
+        ("sdot_out", ctypes.c_uint64),
+        ("done_out", ctypes.c_uint64),
+        ("nsolving_ptr", ctypes.c_uint64),
+        ("nefc_in", ctypes.c_uint64),
+        ("qwarm_in", ctypes.c_uint64),
+        ("qsmooth_in", ctypes.c_uint64),
+        ("qacc_out", ctypes.c_uint64),
+        ("qfrc_out", ctypes.c_uint64),
+        ("pre_zero_ptr", ctypes.c_uint64),
+        ("post_zero_ptr", ctypes.c_uint64),
+        ("pre2_zero_ptr", ctypes.c_uint64),
+    ]
+
+
+def _compile_packed_solve_init(device, runtime, lanes: int, is_sparse: bool) -> int | None:
+    key = (device.ordinal, lanes, is_sparse)
+    cached = _PACKED_SOLVE_INIT_CACHE.get(key)
+    if cached is not None:
+        return cached[1]
+
+    import hashlib  # noqa: PLC0415
+    import warp as wp  # noqa: PLC0415
+
+    cache_dir = wp.config.kernel_cache_dir
+    if not cache_dir:
+        return None
+
+    wpb = 128 // lanes
+    kernel_name = f"hip_packed_solve_init_l{lanes}_s{int(is_sparse)}"
+    if lanes <= 32:
+        red_code = """
+    float trace = dval;
+    if constexpr (LANES >= 32) trace += __shfl_xor(trace, 16, LANES);
+    trace += __shfl_xor(trace, 8, LANES);
+    trace += __shfl_xor(trace, 4, LANES);
+    trace += __shfl_xor(trace, 2, LANES);
+    trace += __shfl_xor(trace, 1, LANES);
+"""
+    else:
+        red_code = """
+    __shared__ float s_part[4];
+    float trace = dval;
+    trace += __shfl_xor(trace, 16, 32);
+    trace += __shfl_xor(trace, 8, 32);
+    trace += __shfl_xor(trace, 4, 32);
+    trace += __shfl_xor(trace, 2, 32);
+    trace += __shfl_xor(trace, 1, 32);
+    const int wsub = lane >> 5;
+    if ((lane & 31) == 0) s_part[sub * 2 + wsub] = trace;
+    __syncthreads();
+    if (lane == 0) trace = s_part[sub * 2 + 0] + s_part[sub * 2 + 1];
+"""
+    src = f"""#include <hip/hip_runtime.h>
+#include <stdint.h>
+
+struct PackedSolveInitArgs {{
+    int nworld, nv, s0_M, s0_qwarm, s0_qsmooth, s0_qacc, s0_qfrc, pre2_zero_cols;
+    uint64_t M_rownnz, M_rowadr, M_in, inertia_scale_out;
+    uint64_t niter_out, sdot_out, done_out, nsolving_ptr;
+    uint64_t nefc_in, qwarm_in, qsmooth_in, qacc_out, qfrc_out;
+    uint64_t pre_zero_ptr, post_zero_ptr, pre2_zero_ptr;
+}};
+
+extern "C" __launch_bounds__(128) __global__ void {kernel_name}(PackedSolveInitArgs a)
+{{
+    constexpr int LANES = {lanes};
+    constexpr int WPB = {wpb};
+    constexpr bool IS_SPARSE = {"true" if is_sparse else "false"};
+    const int sub = static_cast<int>(threadIdx.x) / LANES;
+    const int lane = static_cast<int>(threadIdx.x) - sub * LANES;
+    const int w = static_cast<int>(blockIdx.x) * WPB + sub;
+    const bool valid_w = (w < a.nworld);
+
+    float dval = 0.0f;
+    if (valid_w && lane < a.nv) {{
+        const int adr = reinterpret_cast<const int*>(a.M_rowadr)[lane] + reinterpret_cast<const int*>(a.M_rownnz)[lane] - 1;
+        dval = reinterpret_cast<const float*>(a.M_in)[static_cast<size_t>(w) * static_cast<size_t>(a.s0_M) + adr];
+        const int nefc_w = reinterpret_cast<const int*>(a.nefc_in)[w];
+        float* __restrict__ qa = reinterpret_cast<float*>(a.qacc_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qacc);
+        if (nefc_w > 0) {{
+            qa[lane] = reinterpret_cast<const float*>(a.qwarm_in)[static_cast<size_t>(w) * static_cast<size_t>(a.s0_qwarm) + lane];
+        }} else {{
+            qa[lane] = reinterpret_cast<const float*>(a.qsmooth_in)[static_cast<size_t>(w) * static_cast<size_t>(a.s0_qsmooth) + lane];
+            if constexpr (IS_SPARSE) {{
+                reinterpret_cast<float*>(a.qfrc_out)[static_cast<size_t>(w) * static_cast<size_t>(a.s0_qfrc) + lane] = 0.0f;
+            }}
+        }}
+    }}
+    if (valid_w && a.pre2_zero_ptr) {{
+        float* __restrict__ z2 = reinterpret_cast<float*>(a.pre2_zero_ptr) + static_cast<size_t>(w) * static_cast<size_t>(a.pre2_zero_cols);
+        for (int c = lane; c < a.pre2_zero_cols; c += LANES) z2[c] = 0.0f;
+    }}
+{red_code}
+    if (valid_w && lane == 0) {{
+        reinterpret_cast<float*>(a.inertia_scale_out)[w] = 1.0f / fmaxf(1.0e-15f, trace);
+        reinterpret_cast<int*>(a.niter_out)[w] = 0;
+        reinterpret_cast<float*>(a.sdot_out)[w] = 0.0f;
+        reinterpret_cast<uint8_t*>(a.done_out)[w] = 0;
+        if (a.pre_zero_ptr) reinterpret_cast<uint8_t*>(a.pre_zero_ptr)[w] = 0;
+        if (a.post_zero_ptr) reinterpret_cast<uint8_t*>(a.post_zero_ptr)[w] = 0;
+        if (w == 0 && a.nsolving_ptr) *reinterpret_cast<int*>(a.nsolving_ptr) = a.nworld;
+    }}
+}}
+"""
+    h = hashlib.sha256(src.encode("utf-8")).hexdigest()[:16]
+    out_dir = os.path.join(cache_dir, f"hip_packed_solve_init_{h}")
+    os.makedirs(out_dir, exist_ok=True)
+    cu_path = os.path.join(out_dir, f"{kernel_name}.cu")
+    hsaco_path = os.path.join(out_dir, f"{kernel_name}.hsaco")
+
+    if not os.path.exists(hsaco_path):
+        tmp_cu = f"{cu_path}.tmp.{os.getpid()}"
+        with open(tmp_cu, "w", encoding="utf-8") as f:
+            f.write(src)
+        os.replace(tmp_cu, cu_path)
+        tmp_hsaco = f"{hsaco_path}.tmp.{os.getpid()}"
+        from warp._src import build as _wp_build  # noqa: PLC0415
+
+        try:
+            _wp_build.build_cuda(
+                cu_path, device.arch_str, tmp_hsaco, pch_dir=None, config="release",
+                optimization_level=3, verify_fp=False, fast_math=True, fuse_fp=True,
+                use_precompiled_headers=False,
+            )
+            os.replace(tmp_hsaco, hsaco_path)
+        except Exception:
+            if os.path.exists(tmp_hsaco):
+                try:
+                    os.remove(tmp_hsaco)
+                except OSError:
+                    pass
+            return None
+
+    mod = runtime.core.wp_cuda_load_module(device.context, hsaco_path.encode("utf-8"))
+    if not mod:
+        return None
+    fn = runtime.core.wp_cuda_get_kernel(device.context, mod, kernel_name.encode("utf-8"))
+    if not fn:
+        return None
+    fn_int = int(fn.value) if hasattr(fn, "value") else int(fn)
+    mod_int = int(mod.value) if hasattr(mod, "value") else int(mod)
+    _PACKED_SOLVE_INIT_CACHE[key] = (mod_int, fn_int)
+    return fn_int
+
+
 def _plan_pass11c_solve_init_fusion(
     core,
     device_ordinal: int,
@@ -4726,6 +5686,8 @@ def _plan_pass11c_solve_init_fusion(
     cond_node: int,
     nsolving_ptr: int,
     ok_ret: int,
+    device=None,
+    runtime=None,
 ) -> int:
     """Pass 11c: fuse adjacent inertia_scale -> solve_init_efc (and optionally nsolving.fill_(nworld)) in parent_graph."""
     if not parent_graph or os.environ.get("WARP_HIP_SOLVE_INIT_FUSION", "1") == "0":
@@ -4913,15 +5875,19 @@ def _plan_pass11c_solve_init_fusion(
                                 fold_nsolving_ptr = nsolving_ptr
                                 fold_fill_node = fn_node
 
-        # Optionally fuse preceding solve_init_dof -> inertia_scale -> solve_init_efc (+ nsolving.fill_).
+        # Optionally fuse preceding solve_init_dof (sparse or dense) -> inertia_scale -> solve_init_efc (+ memsets + nsolving.fill_).
         dof_info: _KernelNodeInfo | None = None
+        dof_is_sparse = True
+        dof_descs = None
         dof_extra: list[tuple[Any, int]] = []
         dof_fn = int(im.get("dof_fused_func", 0))
-        if dof_fn and nv <= 256 and os.environ.get("WARP_HIP_SOLVE_INIT_DOF_FUSION", "1") != "0":
+        if (dof_fn or (device is not None and runtime is not None)) and nv <= 256 and os.environ.get("WARP_HIP_SOLVE_INIT_DOF_FUSION", "1") != "0":
             i_preds = rev.get(i_info.node, ())
             if len(i_preds) == 1 and len(fwd.get(i_preds[0], ())) == 1:
                 cand = kernels.get(i_preds[0])
-                if cand is not None and cand.meta is not None and cand.meta.role == "solve_init_dof":
+                is_sp_cand = cand is not None and cand.meta is not None and cand.meta.role == "solve_init_dof"
+                is_dn_cand = cand is not None and cand.func in _SOLVE_INIT_DOF_DENSE_REGISTRY
+                if is_sp_cand or is_dn_cand:
                     d_bounds = _read_launch_bounds(cand.kernel_params, 2)
                     if (
                         d_bounds is not None
@@ -4929,12 +5895,19 @@ def _plan_pass11c_solve_init_fusion(
                         and int(d_bounds.shape[0]) == nworld
                         and int(d_bounds.shape[1]) == nv
                     ):
-                        dm = cand.meta.info
-                        d_nefc = _read_array_desc(cand.kernel_params, int(dm["nefc_idx"]))
-                        d_qwarm = _read_array_desc(cand.kernel_params, int(dm["qwarm_idx"]))
-                        d_qsmooth = _read_array_desc(cand.kernel_params, int(dm["qsmooth_idx"]))
-                        d_qacc = _read_array_desc(cand.kernel_params, int(dm["qacc_idx"]))
-                        d_qfrc = _read_array_desc(cand.kernel_params, int(dm["qfrc_idx"]))
+                        if is_sp_cand:
+                            dm = cand.meta.info
+                            idx_nefc, idx_qw, idx_qs, idx_qa, idx_qf = (
+                                int(dm["nefc_idx"]), int(dm["qwarm_idx"]), int(dm["qsmooth_idx"]),
+                                int(dm["qacc_idx"]), int(dm["qfrc_idx"]),
+                            )
+                        else:
+                            idx_nefc, idx_qw, idx_qs, idx_qa, idx_qf = 0, 1, 2, 3, 4
+                        d_nefc = _read_array_desc(cand.kernel_params, idx_nefc)
+                        d_qwarm = _read_array_desc(cand.kernel_params, idx_qw)
+                        d_qsmooth = _read_array_desc(cand.kernel_params, idx_qs)
+                        d_qacc = _read_array_desc(cand.kernel_params, idx_qa)
+                        d_qfrc = _read_array_desc(cand.kernel_params, idx_qf) if is_sp_cand else d_qacc
                         if all(d is not None for d in (d_nefc, d_qwarm, d_qsmooth, d_qacc, d_qfrc)):
                             if (
                                 int(d_nefc.shape[0]) >= nworld
@@ -4950,14 +5923,13 @@ def _plan_pass11c_solve_init_fusion(
                                 )
                             ):
                                 d_in_sp = [
-                                    _array_span_proven(device_ordinal, cand.kernel_params, int(dm["nefc_idx"])),
-                                    _array_span_proven(device_ordinal, cand.kernel_params, int(dm["qwarm_idx"])),
-                                    _array_span_proven(device_ordinal, cand.kernel_params, int(dm["qsmooth_idx"])),
+                                    _array_span_proven(device_ordinal, cand.kernel_params, idx_nefc),
+                                    _array_span_proven(device_ordinal, cand.kernel_params, idx_qw),
+                                    _array_span_proven(device_ordinal, cand.kernel_params, idx_qs),
                                 ]
-                                d_out_sp = [
-                                    _array_span_proven(device_ordinal, cand.kernel_params, int(dm["qacc_idx"])),
-                                    _array_span_proven(device_ordinal, cand.kernel_params, int(dm["qfrc_idx"])),
-                                ]
+                                d_out_sp = [_array_span_proven(device_ordinal, cand.kernel_params, idx_qa)]
+                                if is_sp_cand:
+                                    d_out_sp.append(_array_span_proven(device_ordinal, cand.kernel_params, idx_qf))
                                 if all(sp is not None and sp[1] > 0 for sp in (*d_in_sp, *d_out_sp)):
                                     all_out = [*out_spans, *d_out_sp]
                                     all_in = [*in_spans, *d_in_sp]
@@ -4981,17 +5953,126 @@ def _plan_pass11c_solve_init_fusion(
                                             d_ok = False
                                     if d_ok:
                                         dof_info = cand
-                                        dof_extra = [
-                                            (ctypes.c_uint64(int(d_nefc.data)), sz_ptr),
-                                            (ctypes.c_uint64(int(d_qwarm.data)), sz_ptr),
-                                            (ctypes.c_int32(int(d_qwarm.strides[0]) // 4), sz_i32),
-                                            (ctypes.c_uint64(int(d_qsmooth.data)), sz_ptr),
-                                            (ctypes.c_int32(int(d_qsmooth.strides[0]) // 4), sz_i32),
-                                            (ctypes.c_uint64(int(d_qacc.data)), sz_ptr),
-                                            (ctypes.c_int32(int(d_qacc.strides[0]) // 4), sz_i32),
-                                            (ctypes.c_uint64(int(d_qfrc.data)), sz_ptr),
-                                            (ctypes.c_int32(int(d_qfrc.strides[0]) // 4), sz_i32),
-                                        ]
+                                        dof_is_sparse = is_sp_cand
+                                        dof_descs = (d_nefc, d_qwarm, d_qsmooth, d_qacc, d_qfrc)
+                                        if is_sp_cand and dof_fn:
+                                            dof_extra = [
+                                                (ctypes.c_uint64(int(d_nefc.data)), sz_ptr),
+                                                (ctypes.c_uint64(int(d_qwarm.data)), sz_ptr),
+                                                (ctypes.c_int32(int(d_qwarm.strides[0]) // 4), sz_i32),
+                                                (ctypes.c_uint64(int(d_qsmooth.data)), sz_ptr),
+                                                (ctypes.c_int32(int(d_qsmooth.strides[0]) // 4), sz_i32),
+                                                (ctypes.c_uint64(int(d_qacc.data)), sz_ptr),
+                                                (ctypes.c_int32(int(d_qacc.strides[0]) // 4), sz_i32),
+                                                (ctypes.c_uint64(int(d_qfrc.data)), sz_ptr),
+                                                (ctypes.c_int32(int(d_qfrc.strides[0]) // 4), sz_i32),
+                                            ]
+
+        # Pass 11d: Packed multi-world solve-init (nv <= 64, 8/4/2 worlds/WG) + absorb adjacent 1B/world zero-memsets!
+        if (
+            dof_info is not None
+            and dof_descs is not None
+            and device is not None
+            and runtime is not None
+            and nv <= 64
+            and os.environ.get("WARP_HIP_PACKED_SOLVE_INIT", "1") != "0"
+        ):
+            d_nefc, d_qwarm, d_qsmooth, d_qacc, d_qfrc = dof_descs
+            pre_ms_node = 0
+            pre_zero_ptr = 0
+            pre2_ms_node = 0
+            pre2_zero_ptr = 0
+            pre2_zero_cols = 0
+            cur_pre = dof_info.node
+            for _ in range(4):
+                dp = rev.get(cur_pre, ())
+                if len(dp) != 1 or len(fwd.get(dp[0], ())) != 1:
+                    break
+                p_cand = dp[0]
+                nt_p = int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(p_cand)))
+                if nt_p in (_NODE_TYPE_EMPTY, _NODE_TYPE_EVENT_RECORD):
+                    cur_pre = p_cand
+                    continue
+                if nt_p == _NODE_TYPE_MEMSET:
+                    ms_i = _get_hip_memset_node_info(p_cand)
+                    if ms_i is not None and ms_i[2] == 0:
+                        if ms_i[1] == nworld and not pre_ms_node:
+                            if not any(_ranges_overlap(ms_i[0], nworld, s, nb) for s, nb in (*in_spans, *out_spans)):
+                                pre_ms_node = p_cand
+                                pre_zero_ptr = ms_i[0]
+                                cur_pre = p_cand
+                                continue
+                        elif (
+                            not pre2_ms_node
+                            and (ms_i[0] % 4) == 0
+                            and ms_i[1] >= nworld * 4
+                            and (ms_i[1] % (nworld * 4)) == 0
+                            and (ms_i[1] // (nworld * 4)) <= 256
+                        ):
+                            if not any(_ranges_overlap(ms_i[0], ms_i[1], s, nb) for s, nb in (*in_spans, *out_spans)):
+                                if pre_zero_ptr == 0 or not _ranges_overlap(ms_i[0], ms_i[1], pre_zero_ptr, nworld):
+                                    pre2_ms_node = p_cand
+                                    pre2_zero_ptr = ms_i[0]
+                                    pre2_zero_cols = ms_i[1] // (nworld * 4)
+                                    cur_pre = p_cand
+                                    continue
+                break
+
+            post_ms_node = 0
+            post_zero_ptr = 0
+            es = fwd.get(e_node, ())
+            if len(es) == 1 and len(rev.get(es[0], ())) == 1:
+                if int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(es[0]))) == _NODE_TYPE_MEMSET:
+                    ms_i = _get_hip_memset_node_info(es[0])
+                    if ms_i is not None and ms_i[1] == nworld and ms_i[2] == 0:
+                        if not any(_ranges_overlap(ms_i[0], nworld, s, nb) for s, nb in (*in_spans, *out_spans)):
+                            if pre_zero_ptr == 0 or not _ranges_overlap(ms_i[0], nworld, pre_zero_ptr, nworld):
+                                post_ms_node = es[0]
+                                post_zero_ptr = ms_i[0]
+
+            p_lanes = 16 if nv <= 16 else (32 if nv <= 32 else 64)
+            p_wpb = 128 // p_lanes
+            with _HipRelaxedCaptureMode():
+                p_fn = _compile_packed_solve_init(device, runtime, p_lanes, dof_is_sparse)
+            if p_fn:
+                p_args = _PackedSolveInitArgs(
+                    nworld=nworld, nv=nv,
+                    s0_M=int(m_desc.strides[0]) // 4,
+                    s0_qwarm=int(d_qwarm.strides[0]) // 4,
+                    s0_qsmooth=int(d_qsmooth.strides[0]) // 4,
+                    s0_qacc=int(d_qacc.strides[0]) // 4,
+                    s0_qfrc=int(d_qfrc.strides[0]) // 4,
+                    pre2_zero_cols=pre2_zero_cols,
+                    M_rownnz=int(a1_desc.data), M_rowadr=int(a2_desc.data),
+                    M_in=int(m_desc.data), inertia_scale_out=int(out_desc.data),
+                    niter_out=int(niter_desc.data), sdot_out=int(sdot_desc.data),
+                    done_out=int(done_desc.data), nsolving_ptr=fold_nsolving_ptr,
+                    nefc_in=int(d_nefc.data), qwarm_in=int(d_qwarm.data),
+                    qsmooth_in=int(d_qsmooth.data), qacc_out=int(d_qacc.data),
+                    qfrc_out=int(d_qfrc.data),
+                    pre_zero_ptr=pre_zero_ptr, post_zero_ptr=post_zero_ptr,
+                    pre2_zero_ptr=pre2_zero_ptr,
+                )
+                p_sz = ctypes.sizeof(_PackedSolveInitArgs)
+                p_buf = core.wp_hip_graph_alloc_host_params(ctypes.c_void_p(parent_graph), ctypes.c_size_t(16 + p_sz))
+                if p_buf:
+                    p_addr = int(p_buf) + 16
+                    ctypes.memmove(p_addr, ctypes.byref(p_args), p_sz)
+                    ctypes.c_uint64.from_address(int(p_buf)).value = p_addr
+                    p_grid = ((nworld + p_wpb - 1) // p_wpb, 1, 1)
+                    if _set_kernel_node_info(core, i_info.node, p_fn, p_grid, (128, 1, 1), 0, int(p_buf), ok_ret):
+                        core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(e_node))
+                        core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(dof_info.node))
+                        if pre_ms_node:
+                            core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(pre_ms_node))
+                        if pre2_ms_node:
+                            core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(pre2_ms_node))
+                        if post_ms_node:
+                            core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(post_ms_node))
+                        if fold_fill_node:
+                            core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(fold_fill_node))
+                        fused += 2 + (1 if pre_ms_node else 0) + (1 if pre2_ms_node else 0) + (1 if post_ms_node else 0) + (1 if fold_fill_node else 0)
+                        break
 
         extra_items = [
             (ctypes.c_uint64(int(niter_desc.data)), sz_ptr),
@@ -5000,7 +6081,7 @@ def _plan_pass11c_solve_init_fusion(
             (ctypes.c_uint64(fold_nsolving_ptr), sz_ptr),
             (ctypes.c_int32(nworld), sz_i32),
         ]
-        if dof_info is not None:
+        if dof_info is not None and dof_is_sparse and dof_fn:
             extra_items.extend(dof_extra)
             dof_bdim = ((nv + 31) // 32) * 32
             target_func = dof_fn
@@ -5028,7 +6109,7 @@ def _plan_pass11c_solve_init_fusion(
             _rollback_nodes(core, [i_info], ok_ret)
             continue
 
-        if dof_info is not None:
+        if dof_info is not None and dof_is_sparse and dof_fn:
             core.wp_hip_graph_bypass_and_destroy_node(
                 ctypes.c_void_p(parent_graph), ctypes.c_void_p(dof_info.node)
             )
@@ -7835,6 +8916,7 @@ def _plan_pass14_sparse_pyramidal_multiwave(
 
     from warp._src.hip_persistent_solver import (  # noqa: PLC0415
         PersistentSolveArgs,
+        get_or_compile_persistent_sparse_pyramidal_blkdiag,
         get_or_compile_persistent_sparse_pyramidal_mw,
     )
 
@@ -7845,6 +8927,90 @@ def _plan_pass14_sparse_pyramidal_multiwave(
     else:
         rc_cap = 128
     always_rc = njmax1 <= rc_cap
+
+    # Detect contiguous block-diagonal mass matrix M for dedicated LDS-only blkdiag solver
+    blk_sizes: tuple[int, ...] | None = None
+    if (
+        do_fuse_init
+        and len(init_chain_nodes) >= 2
+        and os.environ.get("WARP_HIP_BLKDIAG_SOLVER", "1") != "0"
+    ):
+        raw_ra = _hip_memcpy_d2h(int(d_rowadr_m.data), (nv + 1) * 4)
+        if raw_ra is not None and len(raw_ra) == (nv + 1) * 4:
+            import struct as _struct  # noqa: PLC0415
+
+            rowadr_m = _struct.unpack(f"<{nv + 1}i", raw_ra)
+            nnz_m = rowadr_m[nv]
+            if 0 < nnz_m <= nv * nv:
+                raw_ent = _hip_memcpy_d2h(int(d_entry_m.data), nnz_m * 8)
+                if raw_ent is not None and len(raw_ent) == nnz_m * 8:
+                    entries_m = _struct.unpack(f"<{nnz_m}Q", raw_ent)
+                    uf_p = list(range(nv))
+
+                    def _uf_find(x: int) -> int:
+                        while uf_p[x] != x:
+                            uf_p[x] = uf_p[uf_p[x]]
+                            x = uf_p[x]
+                        return x
+
+                    valid_m = True
+                    for r_i in range(nv):
+                        st_i = rowadr_m[r_i]
+                        en_i = rowadr_m[r_i + 1]
+                        if st_i < 0 or en_i < st_i or en_i > nnz_m:
+                            valid_m = False
+                            break
+                        for k_i in range(st_i, en_i):
+                            c_i = int(entries_m[k_i] & 0xFFFFFFFF)
+                            if c_i < 0 or c_i >= nv:
+                                valid_m = False
+                                break
+                            ra_i, rb_i = _uf_find(r_i), _uf_find(c_i)
+                            if ra_i != rb_i:
+                                uf_p[ra_i] = rb_i
+                        if not valid_m:
+                            break
+                    if valid_m:
+                        comps: dict[int, list[int]] = {}
+                        for i_v in range(nv):
+                            comps.setdefault(_uf_find(i_v), []).append(i_v)
+                        ranges = sorted((min(v), max(v), len(v)) for v in comps.values())
+                        if 2 <= len(ranges) <= 4:
+                            cur_dof = 0
+                            bsz_list: list[int] = []
+                            tot_tri = 0
+                            ok_blk = True
+                            for lo_b, hi_b, cnt_b in ranges:
+                                if lo_b != cur_dof or hi_b - lo_b + 1 != cnt_b or cnt_b < 2 or cnt_b > 32:
+                                    ok_blk = False
+                                    break
+                                bsz_list.append(cnt_b)
+                                tot_tri += (cnt_b * (cnt_b + 1)) >> 1
+                                cur_dof = hi_b + 1
+                            if ok_blk and cur_dof == nv and tot_tri <= 2048:
+                                blk_sizes = tuple(bsz_list)
+
+    fn_blkdiag = 0
+    fb_buf = 0
+    if blk_sizes is not None:
+        fb_buf_ptr = core.wp_hip_graph_alloc_sideband(ctypes.c_void_p(owner_graph), ctypes.c_size_t((2 + nworld) * 4))
+        if fb_buf_ptr:
+            fn_bd = get_or_compile_persistent_sparse_pyramidal_blkdiag(
+                device,
+                runtime,
+                nv_const=nv,
+                blk_sizes=blk_sizes,
+                ls_iterations=int(m_ls["ls_iterations"]),
+                st_sat=int(m_uefc["STATE_SATISFIED"]),
+                st_quad=int(m_uefc["STATE_QUADRATIC"]),
+                st_lneg=int(m_uefc["STATE_LINEARNEG"]),
+                st_lpos=int(m_uefc["STATE_LINEARPOS"]),
+                rc_cap=rc_cap,
+                always_rc=always_rc,
+            )
+            if fn_bd:
+                fn_blkdiag = fn_bd
+                fb_buf = int(fb_buf_ptr)
 
     fn_ptr = get_or_compile_persistent_sparse_pyramidal_mw(
         device,
@@ -7858,6 +9024,7 @@ def _plan_pass14_sparse_pyramidal_multiwave(
         rc_cap=rc_cap,
         always_rc=always_rc,
         fuse_init=do_fuse_init,
+        fallback_queue=bool(fn_blkdiag),
     )
     if not fn_ptr:
         return 0
@@ -7906,7 +9073,7 @@ def _plan_pass14_sparse_pyramidal_multiwave(
         solver_niter=int(d_niter.data),
         nsolving=int(d_nsolving.data),
         M_colind=int(d_Hfactor.data),
-        M_hinit_i=0,
+        M_hinit_i=fb_buf,
         efc_aref=int(d_aref0.data) if (do_fuse_init and d_aref0 is not None) else 0,
         nworld=nworld,
         nv=nv,
@@ -7957,6 +9124,35 @@ def _plan_pass14_sparse_pyramidal_multiwave(
     grid_arr = (ctypes.c_uint32 * 3)(nworld, 1, 1)
     block_arr = (ctypes.c_uint32 * 3)(32, 1, 1)
     dyn_smem = 3456
+    if fn_blkdiag and do_fuse_init:
+        ret0 = int(
+            core.wp_hip_graph_kernel_node_set_info(
+                ctypes.c_void_p(init_chain_nodes[0]),
+                ctypes.c_void_p(fn_blkdiag),
+                grid_arr,
+                block_arr,
+                ctypes.c_uint32(0),
+                ctypes.c_void_p(host_buf),
+            )
+        )
+        ret1 = int(
+            core.wp_hip_graph_kernel_node_set_info(
+                ctypes.c_void_p(init_chain_nodes[1]),
+                ctypes.c_void_p(fn_ptr),
+                grid_arr,
+                block_arr,
+                ctypes.c_uint32(dyn_smem),
+                ctypes.c_void_p(host_buf),
+            )
+        )
+        if ret0 != ok_ret or ret1 != ok_ret:
+            return 0
+        for node_ptr in init_chain_nodes[2:]:
+            core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(node_ptr))
+        if fill_nsolving_node:
+            core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(fill_nsolving_node))
+        return 2
+
     target_node = init_chain_nodes[0] if do_fuse_init else k_ls.node
     ret = int(
         core.wp_hip_graph_kernel_node_set_info(
@@ -9250,6 +10446,53 @@ def _append_row_lds_atomic_tag(adj, writes_out: list[int]) -> None:
     writes_out.extend([_RW_TAG_ROW_LDS_ATOMIC, len(payload), *payload])
 
 
+def _append_vec3_inplace_norm_tag(adj, writes_out: list[int]) -> None:
+    """Structurally match a 2D vec3f in-place wp.normalize(arr[i, j]) kernel."""
+    if len(getattr(adj, "args", ())) != 1:
+        return
+    a0 = adj.args[0]
+    from warp._src import hip_stage_fusions as _hsf  # noqa: PLC0415
+
+    if not _hsf._is_2d_array_of(a0.type, lambda dt: _hsf._is_vec_f32(dt, 3)):
+        return
+    import ast as _ast  # noqa: PLC0415
+
+    body = _hsf._folded_body(adj)
+    if body and isinstance(body[0], _ast.Expr) and isinstance(body[0].value, _ast.Constant) and isinstance(body[0].value.value, str):
+        body = body[1:]
+    if body is None or len(body) != 2:
+        return
+    tid = _hsf._parse_tid2d(adj, body[0])
+    if tid is None:
+        return
+    v0, v1 = tid
+
+    st = body[1]
+    if not isinstance(st, _ast.Assign) or len(st.targets) != 1:
+        return
+    aname = a0.label
+    if (
+        _hsf._match_sub2d(
+            st.targets[0], {aname}, lambda n: _hsf._is_name(n, v0), lambda n: _hsf._is_name(n, v1)
+        )
+        != aname
+    ):
+        return
+    val = st.value
+    if not isinstance(val, _ast.Call) or len(val.args) != 1 or val.keywords:
+        return
+    if not _hsf._is_wp_call(adj, val, "normalize"):
+        return
+    if (
+        _hsf._match_sub2d(
+            val.args[0], {aname}, lambda n: _hsf._is_name(n, v0), lambda n: _hsf._is_name(n, v1)
+        )
+        != aname
+    ):
+        return
+    writes_out.extend([_RW_TAG_VEC3_INPLACE_NORMALIZE, 0])
+
+
 def _find_cu_text_by_marker(cache_dir: str, marker: str) -> str | None:
     """Locate a cached .cu file containing `marker` under `cache_dir`."""
     for root, _dirs, files in os.walk(cache_dir):
@@ -9522,6 +10765,848 @@ def _get_or_compile_fused_2lds(
     return fn_int
 
 
+def _get_or_compile_fused_lds_norm(
+    device,
+    runtime,
+    tag1: str,
+    store_only: bool,
+) -> int | None:
+    """Synthesize, compile, and cache a fused 2D vec3f row-LDS-atomic + in-place wp::normalize HIP kernel."""
+    key = (device.ordinal, tag1, store_only)
+    cached = _FUSED_LDS_NORM_CACHE.get(key)
+    if cached is not None:
+        return cached[1]
+
+    import json  # noqa: PLC0415
+    import warp  # noqa: PLC0415
+
+    cache_dir = getattr(warp.config, "kernel_cache_dir", None)
+    if not cache_dir:
+        return None
+
+    m1_path = os.path.join(cache_dir, f"hip_row_lds_meta_{tag1}.json")
+    if not os.path.exists(m1_path):
+        return None
+    try:
+        with open(m1_path, "r", encoding="utf-8") as f:
+            m1 = json.load(f)
+    except OSError:
+        return None
+
+    if len(m1.get("target_indices", ())) != 1:
+        return None
+    t_idx = int(m1["target_indices"][0])
+    t_name = str(m1["target_names"][0])
+
+    so_sig = "so" if store_only else "rmw"
+    kernel_name = f"hip_fused_lds_norm_{tag1}_{so_sig}"
+    out_dir = os.path.join(cache_dir, f"hip_fused_lds_norm_{tag1}")
+    os.makedirs(out_dir, exist_ok=True)
+    cu_path = os.path.join(out_dir, f"{kernel_name}.cu")
+    hsaco_path = os.path.join(out_dir, f"{kernel_name}.hsaco")
+
+    if not os.path.exists(hsaco_path):
+        cu1 = _find_cu_text_by_marker(cache_dir, f"// hip_row_lds_tag:{tag1}")
+        if cu1 is None:
+            return None
+        sp1 = _split_cu_header_and_helpers(cu1)
+        if sp1 is None:
+            return None
+        common_hdr, helpers1 = sp1
+
+        all_sig_args = [
+            "    wp::launch_bounds_t<2> dim",
+            *(f"    {decl}" for decl in m1["arg_decls"]),
+        ]
+        if store_only:
+            load_and_norm = (
+                f"                const float _vx = _lds_{t_name}[_vi * 3u + 0u];\n"
+                f"                const float _vy = _lds_{t_name}[_vi * 3u + 1u];\n"
+                f"                const float _vz = _lds_{t_name}[_vi * 3u + 2u];\n"
+            )
+        else:
+            load_and_norm = (
+                f"                const float _vx = _dst[_vi * 3u + 0u] + _lds_{t_name}[_vi * 3u + 0u];\n"
+                f"                const float _vy = _dst[_vi * 3u + 1u] + _lds_{t_name}[_vi * 3u + 1u];\n"
+                f"                const float _vz = _dst[_vi * 3u + 2u] + _lds_{t_name}[_vi * 3u + 2u];\n"
+            )
+
+        src = (
+            common_hdr
+            + "\n"
+            + helpers1
+            + "\n\n"
+            + f'extern "C" __launch_bounds__(256) __global__ void {kernel_name}(\n'
+            + ",\n".join(all_sig_args)
+            + "\n)\n{\n"
+            + "    const unsigned int _lds_s0 = static_cast<unsigned int>(dim.shape[0]);\n"
+            + "    const unsigned int _lds_s1 = static_cast<unsigned int>(dim.shape[1]);\n"
+            + f"    const unsigned int _lds_nv = static_cast<unsigned int>({t_name}.shape[1]);\n"
+            + "    const unsigned int _lds_tot = _lds_nv * 3u;\n"
+            + "    __shared__ alignas(16) float _lds_mem[4096];\n"
+            + "    const unsigned int _lds_rows_per_blk = (blockDim.x == 256u && _lds_s1 <= 64u && _lds_tot <= 1024u) ? 4u : ((blockDim.x == 256u && _lds_s1 <= 128u && _lds_tot <= 2048u) ? 2u : 1u);\n"
+            + "    const unsigned int _lds_sub_dim = (_lds_rows_per_blk == 4u) ? 64u : ((_lds_rows_per_blk == 2u) ? 128u : blockDim.x);\n"
+            + "    const unsigned int _lds_sub = (_lds_rows_per_blk == 4u) ? (threadIdx.x >> 6) : ((_lds_rows_per_blk == 2u) ? (threadIdx.x >> 7) : 0u);\n"
+            + "    const unsigned int _lds_tid = (_lds_rows_per_blk == 4u) ? (threadIdx.x & 63u) : ((_lds_rows_per_blk == 2u) ? (threadIdx.x & 127u) : threadIdx.x);\n"
+            + "    const unsigned int _lds_slice_stride = (_lds_rows_per_blk == 4u) ? 1024u : ((_lds_rows_per_blk == 2u) ? 2048u : 0u);\n"
+            + f"    float* __restrict__ _lds_base = _lds_mem + _lds_sub * _lds_slice_stride;\n"
+            + f"    float* __restrict__ _lds_{t_name} = _lds_base;\n"
+            + "    const unsigned int _lds_tot4 = (_lds_tot + 3u) >> 2;\n"
+            + "    for (unsigned int _lds_base_row = blockIdx.x * _lds_rows_per_blk; _lds_base_row < _lds_s0; _lds_base_row += gridDim.x * _lds_rows_per_blk) {\n"
+            + "        const unsigned int _lds_row = _lds_base_row + _lds_sub;\n"
+            + "        const bool _lds_row_valid = (_lds_row < _lds_s0);\n"
+            + "        float4* __restrict__ _lds_z4 = reinterpret_cast<float4*>(_lds_base);\n"
+            + "        for (unsigned int _zi = _lds_tid; _zi < _lds_tot4; _zi += _lds_sub_dim) _lds_z4[_zi] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);\n"
+            + "        __syncthreads();\n"
+            + "        if (_lds_row_valid) {\n"
+            + m1["decl_part"]
+            + "\n            for (unsigned int _lds_col = _lds_tid; _lds_col < _lds_s1; _lds_col += _lds_sub_dim) {\n"
+            + m1["lds_exec"]
+            + "\n            _lds_col_done:;\n"
+            + "            }\n"
+            + "        }\n"
+            + "        __syncthreads();\n"
+            + "        if (_lds_row_valid) {\n"
+            + f"            float* __restrict__ _dst = reinterpret_cast<float*>({t_name}.data) + static_cast<size_t>(_lds_row) * (static_cast<size_t>({t_name}.strides[0]) >> 2);\n"
+            + "            for (unsigned int _vi = _lds_tid; _vi < _lds_nv; _vi += _lds_sub_dim) {\n"
+            + load_and_norm
+            + "                const wp::vec_t<3, wp::float32> _n = wp::normalize(wp::vec_t<3, wp::float32>(_vx, _vy, _vz));\n"
+            + "                _dst[_vi * 3u + 0u] = _n[0];\n"
+            + "                _dst[_vi * 3u + 1u] = _n[1];\n"
+            + "                _dst[_vi * 3u + 2u] = _n[2];\n"
+            + "            }\n"
+            + "        }\n"
+            + "        if (_lds_base_row + gridDim.x * _lds_rows_per_blk < _lds_s0) __syncthreads();\n"
+            + "    }\n"
+            + "}\n"
+        )
+        tmp_cu = f"{cu_path}.tmp.{os.getpid()}"
+        with open(tmp_cu, "w", encoding="utf-8") as f:
+            f.write(src)
+        os.replace(tmp_cu, cu_path)
+        tmp_hsaco = f"{hsaco_path}.tmp.{os.getpid()}"
+        from warp._src import build as _wp_build  # noqa: PLC0415
+
+        try:
+            _wp_build.build_cuda(
+                cu_path,
+                device.arch_str,
+                tmp_hsaco,
+                pch_dir=None,
+                config="release",
+                optimization_level=3,
+                verify_fp=False,
+                fast_math=True,
+                fuse_fp=True,
+                use_precompiled_headers=False,
+            )
+            os.replace(tmp_hsaco, hsaco_path)
+        except Exception:
+            if os.path.exists(tmp_hsaco):
+                try:
+                    os.remove(tmp_hsaco)
+                except OSError:
+                    pass
+            return None
+
+    mod = runtime.core.wp_cuda_load_module(device.context, hsaco_path.encode("utf-8"))
+    if not mod:
+        return None
+    fn = runtime.core.wp_cuda_get_kernel(device.context, mod, kernel_name.encode("utf-8"))
+    if not fn:
+        return None
+    fn_int = int(fn.value) if hasattr(fn, "value") else int(fn)
+    mod_int = int(mod.value) if hasattr(mod, "value") else int(mod)
+    _FUSED_LDS_NORM_CACHE[key] = (mod_int, fn_int)
+    return fn_int
+
+
+_WARP_KERNEL_CU_INFO_CACHE: dict[int, dict[str, Any] | None] = {}
+_FUSED_LDS_NORM_CONS_CACHE: dict[tuple, tuple[int, int]] = {}
+_ROOT_PAIR_FUSION_CACHE: dict[tuple, tuple[int, int]] = {}
+
+
+def _cpp_arg_byte_size(type_str: str) -> int | None:
+    t = type_str.strip()
+    if t.startswith("wp::array_t<"):
+        return ctypes.sizeof(array_t)
+    if t in ("wp::int32", "wp::uint32", "wp::float32", "int", "float", "unsigned int"):
+        return 4
+    if t in ("wp::int64", "wp::uint64", "wp::float64", "double", "int64_t", "uint64_t"):
+        return 8
+    if t in ("bool", "wp::int8", "wp::uint8"):
+        return 1
+    if t in ("wp::int16", "wp::uint16"):
+        return 2
+    return None
+
+
+def _extract_global_fn_from_cu(cu_text: str, sym_name: str) -> tuple[int, list[tuple[str, str]], list[int], str] | None:
+    """Extract (ndim, arg_decls[(type, name)], arg_sizes, body) for a __global__ void sym_name(...) in cu_text."""
+    m = re.search(rf'extern\s+"C"[^\n]*__global__\s+void\s+{re.escape(sym_name)}\s*\(', cu_text)
+    if m is None:
+        return None
+    pos = m.end()
+    depth = 1
+    n = len(cu_text)
+    while pos < n and depth > 0:
+        ch = cu_text[pos]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        pos += 1
+    if depth != 0:
+        return None
+    params_str = cu_text[m.end() : pos - 1]
+    brace_open = cu_text.find("{", pos)
+    if brace_open < 0:
+        return None
+    bdepth = 1
+    bpos = brace_open + 1
+    while bpos < n and bdepth > 0:
+        ch = cu_text[bpos]
+        if ch == "{":
+            bdepth += 1
+        elif ch == "}":
+            bdepth -= 1
+        bpos += 1
+    if bdepth != 0:
+        return None
+    body = cu_text[brace_open + 1 : bpos - 1]
+
+    # Split top-level comma-separated parameters (respecting <...>)
+    raw_params: list[str] = []
+    cur: list[str] = []
+    adepth = 0
+    for ch in params_str:
+        if ch == "<":
+            adepth += 1
+            cur.append(ch)
+        elif ch == ">":
+            adepth -= 1
+            cur.append(ch)
+        elif ch == "," and adepth == 0:
+            raw_params.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        raw_params.append("".join(cur).strip())
+    if not raw_params:
+        return None
+
+    m_dim = re.match(r"wp::launch_bounds_t<(\d+)>\s+dim$", raw_params[0])
+    if m_dim is None:
+        return None
+    ndim = int(m_dim.group(1))
+    arg_decls: list[tuple[str, str]] = []
+    arg_sizes: list[int] = []
+    for rp in raw_params[1:]:
+        sp = rp.rsplit(None, 1)
+        if len(sp) != 2:
+            return None
+        t_str, v_name = sp[0].strip(), sp[1].strip()
+        sz = _cpp_arg_byte_size(t_str)
+        if sz is None:
+            return None
+        arg_decls.append((t_str, v_name))
+        arg_sizes.append(sz)
+    return ndim, arg_decls, arg_sizes, body
+
+
+def _lookup_warp_kernel_cu_info(device, func_ptr: int) -> dict[str, Any] | None:
+    if func_ptr in _WARP_KERNEL_CU_INFO_CACHE:
+        return _WARP_KERNEL_CU_INFO_CACHE[func_ptr]
+    try:
+        from warp._src import context as _wp_ctx  # noqa: PLC0415
+        import warp as _wp  # noqa: PLC0415
+    except Exception:
+        return None
+    cache_dir = _wp.config.kernel_cache_dir
+    if not cache_dir:
+        return None
+
+    found_sym: str | None = None
+    for mod in list(_wp_ctx.user_modules.values()):
+        for mexec in list(mod.execs.values()):
+            for kname, hooks in list(mexec.kernel_hooks.items()):
+                candidates = (
+                    (hooks.forward, f"{kname}_cuda_kernel_forward"),
+                    (getattr(hooks, "hip_nogs_forward", None), f"{kname}_cuda_kernel_forward_nogs"),
+                    (getattr(hooks, "hip_zero_arr_forward", None), f"{kname}_cuda_kernel_forward_zero_arr"),
+                    (getattr(hooks, "hip_small_grid_coop_minmax", None), f"{kname}_cuda_kernel_forward_coop_minmax"),
+                )
+                for ptr_obj, sym in candidates:
+                    if not ptr_obj:
+                        continue
+                    p_int = int(ptr_obj.value) if hasattr(ptr_obj, "value") else int(ptr_obj)
+                    if p_int == func_ptr:
+                        found_sym = sym
+                        break
+                if found_sym:
+                    break
+            if found_sym:
+                break
+        if found_sym:
+            break
+
+    if not found_sym:
+        _WARP_KERNEL_CU_INFO_CACHE[func_ptr] = None
+        return None
+
+    cu_text = _find_cu_text_by_marker(cache_dir, f" {found_sym}(")
+    if cu_text is None:
+        _WARP_KERNEL_CU_INFO_CACHE[func_ptr] = None
+        return None
+    sp = _split_cu_header_and_helpers(cu_text)
+    parsed = _extract_global_fn_from_cu(cu_text, found_sym)
+    if sp is None or parsed is None:
+        _WARP_KERNEL_CU_INFO_CACHE[func_ptr] = None
+        return None
+    common_hdr, helpers = sp
+    ndim, arg_decls, arg_sizes, body = parsed
+    std_idx_re = re.compile(
+        r"const\s+size_t\s+_idx\s*=\s*static_cast<size_t>\(blockIdx\.z\s*\*\s*gridDim\.y\s*\+\s*blockIdx\.y\)\s*\*\s*"
+        r"static_cast<size_t>\(gridDim\.x\s*\*\s*blockDim\.x\)\s*\+\s*static_cast<size_t>\(blockIdx\.x\s*\*\s*blockDim\.x\s*\+\s*threadIdx\.x\);\s*"
+        r"if\s*\(_idx\s*>=\s*dim\.size\)\s*return;"
+    )
+    nogs_idx_re = re.compile(
+        r"const\s+unsigned\s+int\s+_idx_u32\s*=\s*blockDim\.x\s*\*\s*blockIdx\.x\s*\+\s*threadIdx\.x;\s*"
+        r"if\s*\(_idx_u32\s*>=\s*static_cast<unsigned\s+int>\(dim\.size\)\)\s*return;\s*"
+        r"const\s+size_t\s+_idx\s*=\s*static_cast<size_t>\(_idx_u32\);"
+    )
+    coop_idx_re = re.compile(
+        r"const\s+size_t\s+_idx\s*=\s*static_cast<size_t>\(blockIdx\.x\);\s*if\s*\(_idx\s*>=\s*dim\.size\)\s*return;"
+    )
+    idx_mode = "none"
+    stripped_body = body
+    if std_idx_re.search(body):
+        idx_mode = "std"
+        stripped_body = std_idx_re.sub("if (_idx >= dim.size) return;", body, count=1)
+    elif nogs_idx_re.search(body):
+        idx_mode = "std"
+        stripped_body = nogs_idx_re.sub(
+            "if (_idx >= dim.size) return;\n    const unsigned int _idx_u32 = static_cast<unsigned int>(_idx);",
+            body,
+            count=1,
+        )
+    elif coop_idx_re.search(body):
+        idx_mode = "coop_block"
+        stripped_body = coop_idx_re.sub("if (_idx >= dim.size) return;", body, count=1)
+
+    info = {
+        "sym": found_sym,
+        "ndim": ndim,
+        "arg_decls": arg_decls,
+        "arg_sizes": arg_sizes,
+        "common_hdr": common_hdr,
+        "helpers": helpers,
+        "body": body,
+        "stripped_body": stripped_body,
+        "idx_mode": idx_mode,
+        "uses_sync": ("__syncthreads" in body or "tile_load" in body or "tile_store" in body),
+    }
+    _WARP_KERNEL_CU_INFO_CACHE[func_ptr] = info
+    return info
+
+
+def _get_or_compile_fused_lds_norm_consumer(
+    device,
+    runtime,
+    tag1: str,
+    store_only: bool,
+    cinfo: dict[str, Any],
+    norm_param_idx: int,
+    skip_flush: bool = False,
+) -> int | None:
+    key = (device.ordinal, tag1, store_only, cinfo["sym"], norm_param_idx, skip_flush)
+    cached = _FUSED_LDS_NORM_CONS_CACHE.get(key)
+    if cached is not None:
+        return cached[1]
+
+    import warp as _wp  # noqa: PLC0415
+    cache_dir = _wp.config.kernel_cache_dir
+    if not cache_dir:
+        return None
+    m1_path = os.path.join(cache_dir, f"hip_row_lds_meta_{tag1}.json")
+    if not os.path.exists(m1_path):
+        return None
+    try:
+        with open(m1_path, "r", encoding="utf-8") as f:
+            m1 = json.load(f)
+    except OSError:
+        return None
+    if len(m1.get("target_indices", ())) != 1:
+        return None
+    t_name = str(m1["target_names"][0])
+
+    ch = hashlib.sha256(
+        f"{device.arch_str}|{tag1}|{int(store_only)}|{cinfo['sym']}|{norm_param_idx}|{int(skip_flush)}|v2".encode("utf-8")
+    ).hexdigest()[:12]
+    kernel_name = f"hip_fused_lds_norm_cons_{ch}"
+    out_dir = os.path.join(cache_dir, f"hip_fused_lds_norm_cons_{ch}")
+    os.makedirs(out_dir, exist_ok=True)
+    cu_path = os.path.join(out_dir, f"{kernel_name}.cu")
+    hsaco_path = os.path.join(out_dir, f"{kernel_name}.hsaco")
+
+    if not os.path.exists(hsaco_path):
+        cu1 = _find_cu_text_by_marker(cache_dir, f"// hip_row_lds_tag:{tag1}")
+        if cu1 is None:
+            return None
+        sp1 = _split_cu_header_and_helpers(cu1)
+        if sp1 is None:
+            return None
+        common_hdr, helpers1 = sp1
+        if cinfo["helpers"] != helpers1:
+            if re.search(r"\bfunc_[A-Za-z0-9_]+\s*\(", cinfo["stripped_body"]):
+                return None
+
+        c_decls = cinfo["arg_decls"]
+        c_helper_params = [
+            "    size_t _idx",
+            "    wp::launch_bounds_t<2> dim",
+            *(f"    {t_s} {v_n}" for t_s, v_n in c_decls),
+        ]
+        c_helper_src = (
+            "static __device__ __forceinline__ void _cons_body(\n"
+            + ",\n".join(c_helper_params)
+            + "\n)\n{\n"
+            + cinfo["stripped_body"]
+            + "\n}\n"
+        )
+
+        all_sig_args = [
+            "    wp::launch_bounds_t<2> dim",
+            "    wp::launch_bounds_t<2> _c_dim",
+            *(f"    {decl}" for decl in m1["arg_decls"]),
+            *(f"    {t_s} _c_arg_{i}" for i, (t_s, _) in enumerate(c_decls)),
+        ]
+        c_call_args = [
+            "_c_idx",
+            "_c_dim",
+            *("_c_norm_lds" if i == norm_param_idx else f"_c_arg_{i}" for i in range(len(c_decls))),
+        ]
+        if store_only:
+            load_and_norm = (
+                f"                const float _vx = _lds_{t_name}[_vi * 3u + 0u];\n"
+                f"                const float _vy = _lds_{t_name}[_vi * 3u + 1u];\n"
+                f"                const float _vz = _lds_{t_name}[_vi * 3u + 2u];\n"
+            )
+        else:
+            load_and_norm = (
+                f"                const float _vx = _dst[_vi * 3u + 0u] + _lds_{t_name}[_vi * 3u + 0u];\n"
+                f"                const float _vy = _dst[_vi * 3u + 1u] + _lds_{t_name}[_vi * 3u + 1u];\n"
+                f"                const float _vz = _dst[_vi * 3u + 2u] + _lds_{t_name}[_vi * 3u + 2u];\n"
+            )
+
+        src = (
+            common_hdr
+            + "\n"
+            + helpers1
+            + "\n\n"
+            + c_helper_src
+            + "\n\n"
+            + f'extern "C" __launch_bounds__(256) __global__ void {kernel_name}(\n'
+            + ",\n".join(all_sig_args)
+            + "\n)\n{\n"
+            + "    const unsigned int _lds_s0 = static_cast<unsigned int>(dim.shape[0]);\n"
+            + "    const unsigned int _lds_s1 = static_cast<unsigned int>(dim.shape[1]);\n"
+            + f"    const unsigned int _lds_nv = static_cast<unsigned int>({t_name}.shape[1]);\n"
+            + "    const unsigned int _lds_tot = _lds_nv * 3u;\n"
+            + "    __shared__ alignas(16) float _lds_mem[4096];\n"
+            + "    const unsigned int _lds_rows_per_blk = (blockDim.x == 256u && _lds_s1 <= 64u && _lds_tot <= 1024u) ? 4u : ((blockDim.x == 256u && _lds_s1 <= 128u && _lds_tot <= 2048u) ? 2u : 1u);\n"
+            + "    const unsigned int _lds_sub_dim = (_lds_rows_per_blk == 4u) ? 64u : ((_lds_rows_per_blk == 2u) ? 128u : blockDim.x);\n"
+            + "    const unsigned int _lds_sub = (_lds_rows_per_blk == 4u) ? (threadIdx.x >> 6) : ((_lds_rows_per_blk == 2u) ? (threadIdx.x >> 7) : 0u);\n"
+            + "    const unsigned int _lds_tid = (_lds_rows_per_blk == 4u) ? (threadIdx.x & 63u) : ((_lds_rows_per_blk == 2u) ? (threadIdx.x & 127u) : threadIdx.x);\n"
+            + "    const unsigned int _lds_slice_stride = (_lds_rows_per_blk == 4u) ? 1024u : ((_lds_rows_per_blk == 2u) ? 2048u : 0u);\n"
+            + "    float* __restrict__ _lds_base = _lds_mem + _lds_sub * _lds_slice_stride;\n"
+            + f"    float* __restrict__ _lds_{t_name} = _lds_base;\n"
+            + "    const unsigned int _lds_tot4 = (_lds_tot + 3u) >> 2;\n"
+            + "    const unsigned int _c_s1 = static_cast<unsigned int>(_c_dim.shape[1]);\n"
+            + "    for (unsigned int _lds_base_row = blockIdx.x * _lds_rows_per_blk; _lds_base_row < _lds_s0; _lds_base_row += gridDim.x * _lds_rows_per_blk) {\n"
+            + "        const unsigned int _lds_row = _lds_base_row + _lds_sub;\n"
+            + "        const bool _lds_row_valid = (_lds_row < _lds_s0);\n"
+            + "        float4* __restrict__ _lds_z4 = reinterpret_cast<float4*>(_lds_base);\n"
+            + "        for (unsigned int _zi = _lds_tid; _zi < _lds_tot4; _zi += _lds_sub_dim) _lds_z4[_zi] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);\n"
+            + "        __syncthreads();\n"
+            + "        if (_lds_row_valid) {\n"
+            + m1["decl_part"]
+            + "\n            for (unsigned int _lds_col = _lds_tid; _lds_col < _lds_s1; _lds_col += _lds_sub_dim) {\n"
+            + m1["lds_exec"]
+            + "\n            _lds_col_done:;\n"
+            + "            }\n"
+            + "        }\n"
+            + "        __syncthreads();\n"
+            + "        if (_lds_row_valid) {\n"
+            + ("" if skip_flush else f"            float* __restrict__ _dst = reinterpret_cast<float*>({t_name}.data) + static_cast<size_t>(_lds_row) * (static_cast<size_t>({t_name}.strides[0]) >> 2);\n")
+            + "            for (unsigned int _vi = _lds_tid; _vi < _lds_nv; _vi += _lds_sub_dim) {\n"
+            + load_and_norm
+            + "                const wp::vec_t<3, wp::float32> _n = wp::normalize(wp::vec_t<3, wp::float32>(_vx, _vy, _vz));\n"
+            + ("" if skip_flush else (
+                "                _dst[_vi * 3u + 0u] = _n[0];\n"
+                "                _dst[_vi * 3u + 1u] = _n[1];\n"
+                "                _dst[_vi * 3u + 2u] = _n[2];\n"
+            ))
+            + "                _lds_base[_vi * 3u + 0u] = _n[0];\n"
+            + "                _lds_base[_vi * 3u + 1u] = _n[1];\n"
+            + "                _lds_base[_vi * 3u + 2u] = _n[2];\n"
+            + "            }\n"
+            + "        }\n"
+            + "        __syncthreads();\n"
+            + "        if (_lds_row_valid) {\n"
+            + f"            auto _c_norm_lds = _c_arg_{norm_param_idx};\n"
+            + "            _c_norm_lds.data = reinterpret_cast<wp::vec_t<3, wp::float32>*>(_lds_base);\n"
+            + "            _c_norm_lds.strides[0] = 0;\n"
+            + "            for (unsigned int _c_col = _lds_tid; _c_col < _c_s1; _c_col += _lds_sub_dim) {\n"
+            + "                const size_t _c_idx = static_cast<size_t>(_lds_row) * static_cast<size_t>(_c_s1) + static_cast<size_t>(_c_col);\n"
+            + "                _cons_body(" + ", ".join(c_call_args) + ");\n"
+            + "            }\n"
+            + "        }\n"
+            + "        if (_lds_base_row + gridDim.x * _lds_rows_per_blk < _lds_s0) __syncthreads();\n"
+            + "    }\n"
+            + "}\n"
+        )
+        tmp_cu = f"{cu_path}.tmp.{os.getpid()}"
+        with open(tmp_cu, "w", encoding="utf-8") as f:
+            f.write(src)
+        os.replace(tmp_cu, cu_path)
+        tmp_hsaco = f"{hsaco_path}.tmp.{os.getpid()}"
+        from warp._src import build as _wp_build  # noqa: PLC0415
+        try:
+            _wp_build.build_cuda(
+                cu_path,
+                device.arch_str,
+                tmp_hsaco,
+                pch_dir=None,
+                config="release",
+                optimization_level=3,
+                verify_fp=False,
+                fast_math=True,
+                fuse_fp=True,
+                use_precompiled_headers=False,
+            )
+            os.replace(tmp_hsaco, hsaco_path)
+        except Exception:
+            if os.path.exists(tmp_hsaco):
+                try:
+                    os.remove(tmp_hsaco)
+                except OSError:
+                    pass
+            return None
+
+    mod = runtime.core.wp_cuda_load_module(device.context, hsaco_path.encode("utf-8"))
+    if not mod:
+        return None
+    fn = runtime.core.wp_cuda_get_kernel(device.context, mod, kernel_name.encode("utf-8"))
+    if not fn:
+        return None
+    fn_int = int(fn.value) if hasattr(fn, "value") else int(fn)
+    mod_int = int(mod.value) if hasattr(mod, "value") else int(mod)
+    _FUSED_LDS_NORM_CONS_CACHE[key] = (mod_int, fn_int)
+    return fn_int
+
+
+def _get_or_compile_root_pair_fusion(
+    device,
+    runtime,
+    info1: dict[str, Any],
+    info2: dict[str, Any],
+    blk_dim: int,
+) -> int | None:
+    key = (device.ordinal, info1["sym"], info2["sym"], blk_dim)
+    cached = _ROOT_PAIR_FUSION_CACHE.get(key)
+    if cached is not None:
+        return cached[1]
+    if info1["helpers"] != info2["helpers"]:
+        return None
+    import warp as _wp  # noqa: PLC0415
+    cache_dir = _wp.config.kernel_cache_dir
+    if not cache_dir:
+        return None
+
+    ch = hashlib.sha256(f"{device.arch_str}|{info1['sym']}|{info2['sym']}|{blk_dim}|v2".encode("utf-8")).hexdigest()[:12]
+    kernel_name = f"hip_root_pair_{ch}"
+    out_dir = os.path.join(cache_dir, f"hip_root_pair_{ch}")
+    os.makedirs(out_dir, exist_ok=True)
+    cu_path = os.path.join(out_dir, f"{kernel_name}.cu")
+    hsaco_path = os.path.join(out_dir, f"{kernel_name}.hsaco")
+
+    if not os.path.exists(hsaco_path):
+        d1 = info1["arg_decls"]
+        d2 = info2["arg_decls"]
+        h1_params = ["    size_t _idx", "    wp::launch_bounds_t<2> dim", *(f"    {t_s} {v_n}" for t_s, v_n in d1)]
+        h2_params = ["    size_t _idx", "    wp::launch_bounds_t<2> dim", *(f"    {t_s} {v_n}" for t_s, v_n in d2)]
+        h1_src = "static __device__ __forceinline__ void _part1(\n" + ",\n".join(h1_params) + "\n)\n{\n" + info1["stripped_body"] + "\n}\n"
+        h2_src = "static __device__ __forceinline__ void _part2(\n" + ",\n".join(h2_params) + "\n)\n{\n" + info2["stripped_body"] + "\n}\n"
+        all_sig = [
+            "    wp::launch_bounds_t<2> _d1",
+            "    wp::launch_bounds_t<2> _d2",
+            *(f"    {t_s} _a1_{i}" for i, (t_s, _) in enumerate(d1)),
+            *(f"    {t_s} _a2_{i}" for i, (t_s, _) in enumerate(d2)),
+        ]
+        c1_args = ["_idx1", "_d1", *(f"_a1_{i}" for i in range(len(d1)))]
+        c2_args = ["_idx2", "_d2", *(f"_a2_{i}" for i in range(len(d2)))]
+        if info2["idx_mode"] == "coop_block":
+            part2_call = (
+                "    const unsigned int _s2_1 = static_cast<unsigned int>(_d2.shape[1]);\n"
+                "    for (unsigned int _c2 = 0u; _c2 < _s2_1; ++_c2) {\n"
+                "        const size_t _idx2 = static_cast<size_t>(_w) * static_cast<size_t>(_s2_1) + static_cast<size_t>(_c2);\n"
+                "        _part2(" + ", ".join(c2_args) + ");\n"
+                "    }\n"
+            )
+        else:
+            part2_call = (
+                "    const unsigned int _s2_1 = static_cast<unsigned int>(_d2.shape[1]);\n"
+                "    for (unsigned int _c2 = threadIdx.x; _c2 < _s2_1; _c2 += blockDim.x) {\n"
+                "        const size_t _idx2 = static_cast<size_t>(_w) * static_cast<size_t>(_s2_1) + static_cast<size_t>(_c2);\n"
+                "        _part2(" + ", ".join(c2_args) + ");\n"
+                "    }\n"
+            )
+        src = (
+            info1["common_hdr"]
+            + "\n"
+            + info1["helpers"]
+            + "\n\n"
+            + h1_src
+            + "\n"
+            + h2_src
+            + "\n\n"
+            + f'extern "C" __launch_bounds__(256) __global__ void {kernel_name}(\n'
+            + ",\n".join(all_sig)
+            + "\n)\n{\n"
+            + "    const unsigned int _w = blockIdx.x;\n"
+            + "    if (_w >= static_cast<unsigned int>(_d1.shape[0])) return;\n"
+            + "    const unsigned int _s1_1 = static_cast<unsigned int>(_d1.shape[1]);\n"
+            + "    for (unsigned int _c1 = threadIdx.x; _c1 < _s1_1; _c1 += blockDim.x) {\n"
+            + "        const size_t _idx1 = static_cast<size_t>(_w) * static_cast<size_t>(_s1_1) + static_cast<size_t>(_c1);\n"
+            + "        _part1(" + ", ".join(c1_args) + ");\n"
+            + "    }\n"
+            + "    __syncthreads();\n"
+            + part2_call
+            + "}\n"
+        )
+        tmp_cu = f"{cu_path}.tmp.{os.getpid()}"
+        with open(tmp_cu, "w", encoding="utf-8") as f:
+            f.write(src)
+        os.replace(tmp_cu, cu_path)
+        tmp_hsaco = f"{hsaco_path}.tmp.{os.getpid()}"
+        from warp._src import build as _wp_build  # noqa: PLC0415
+        try:
+            _wp_build.build_cuda(
+                cu_path,
+                device.arch_str,
+                tmp_hsaco,
+                pch_dir=None,
+                config="release",
+                optimization_level=3,
+                verify_fp=False,
+                fast_math=True,
+                fuse_fp=True,
+                use_precompiled_headers=False,
+            )
+            os.replace(tmp_hsaco, hsaco_path)
+        except Exception:
+            if os.path.exists(tmp_hsaco):
+                try:
+                    os.remove(tmp_hsaco)
+                except OSError:
+                    pass
+            return None
+
+    mod = runtime.core.wp_cuda_load_module(device.context, hsaco_path.encode("utf-8"))
+    if not mod:
+        return None
+    fn = runtime.core.wp_cuda_get_kernel(device.context, mod, kernel_name.encode("utf-8"))
+    if not fn:
+        return None
+    fn_int = int(fn.value) if hasattr(fn, "value") else int(fn)
+    mod_int = int(mod.value) if hasattr(mod, "value") else int(mod)
+    _ROOT_PAIR_FUSION_CACHE[key] = (mod_int, fn_int)
+    return fn_int
+
+
+def _plan_pass30_root_pair_fusion(
+    core,
+    device,
+    runtime,
+    root_graph: int,
+    ok_ret: int,
+) -> int:
+    """Pass 30: Fuse adjacent 2D per-world Warp kernels with no RAW/WAR hazard into 1 block-per-world kernel."""
+    if not root_graph or os.environ.get("WARP_HIP_ROOT_PAIR_FUSION", "1") == "0":
+        return 0
+    nodes = _get_graph_nodes(core, root_graph)
+    edges = _get_graph_edges(core, root_graph)
+    if not nodes or edges is None:
+        return 0
+    fwd, rev = _build_adj(edges)
+    kernels: dict[int, _KernelNodeInfo] = {}
+    for n in nodes:
+        ki, _ = _inspect_kernel_node(core, n)
+        if ki is not None:
+            kernels[n] = ki
+    if len(kernels) < 2:
+        return 0
+
+    _TR = (_NODE_TYPE_EMPTY, _NODE_TYPE_EVENT_RECORD)
+
+    def _next_k(node: int) -> _KernelNodeInfo | None:
+        cur = node
+        visited = {cur}
+        for _ in range(4):
+            succs = fwd.get(cur, ())
+            if len(succs) != 1:
+                return None
+            nxt = succs[0]
+            if nxt in visited or len(rev.get(nxt, ())) != 1:
+                return None
+            visited.add(nxt)
+            if nxt in kernels:
+                return kernels[nxt]
+            if int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(nxt))) in _TR:
+                cur = nxt
+                continue
+            return None
+        return None
+
+    fused = 0
+    used_nodes: set[int] = set()
+    device_ordinal = device.ordinal
+    bounds_cls = _launch_bounds_classes[2]
+    bsz = ctypes.sizeof(bounds_cls)
+
+    for k1_node, k1 in kernels.items():
+        if k1_node in used_nodes or k1.shared_bytes != 0 or k1.grid[1] != 1 or k1.grid[2] != 1:
+            continue
+        if k1.grid[0] > 64:
+            continue
+        k2 = _next_k(k1_node)
+        if k2 is None or k2.node in used_nodes or k2.shared_bytes != 0 or k2.grid[1] != 1 or k2.grid[2] != 1:
+            continue
+        if k2.grid[0] > 256 or k2.block[0] not in (128, 256) or k2.block[1] != 1 or k2.block[2] != 1:
+            continue
+        rw1 = _RW_REGISTRY.get(k1.func)
+        rw2 = _RW_REGISTRY.get(k2.func)
+        if rw1 is None or rw2 is None:
+            continue
+        info1 = _lookup_warp_kernel_cu_info(device, k1.func)
+        info2 = _lookup_warp_kernel_cu_info(device, k2.func)
+        if info1 is None or info2 is None:
+            continue
+        if info1["ndim"] != 2 or info2["ndim"] != 2:
+            continue
+        if info1["idx_mode"] != "std" or info1["uses_sync"]:
+            continue
+        if info2["idx_mode"] not in ("std", "coop_block"):
+            continue
+        if info1["helpers"] != info2["helpers"]:
+            continue
+        b1 = _read_launch_bounds(k1.kernel_params, 2)
+        b2 = _read_launch_bounds(k2.kernel_params, 2)
+        if b1 is None or b2 is None or int(b1.coord_mult) != 1 or int(b2.coord_mult) != 1:
+            continue
+        nworld = int(b1.shape[0])
+        if nworld < 1 or nworld > 256 or int(b2.shape[0]) != nworld:
+            continue
+        if info2["idx_mode"] == "coop_block" and int(b2.shape[1]) != 1:
+            continue
+
+        # Verify no RAW or WAR hazard between k1 and k2
+        def _spans(ki_x, idxs):
+            res = []
+            for idx in idxs:
+                d = _read_array_desc(ki_x.kernel_params, idx)
+                if d is not None and not d.data:
+                    continue
+                sp = _array_span_proven(device_ordinal, ki_x.kernel_params, idx)
+                if sp is None:
+                    return None
+                if sp[1] > 0:
+                    res.append(sp)
+            return res
+
+        w1_set = set(rw1[1])
+        w2_set = set(rw2[1])
+        r1_idxs = [i for i in rw1[0] if i not in w1_set]
+        r2_idxs = [i for i in rw2[0] if i not in w2_set]
+        w1_sp = _spans(k1, rw1[1])
+        w2_sp = _spans(k2, rw2[1])
+        r1_sp = _spans(k1, r1_idxs)
+        r2_sp = _spans(k2, r2_idxs)
+        if w1_sp is None or w2_sp is None or r1_sp is None or r2_sp is None:
+            continue
+        hazard = False
+        for a0, a1 in w1_sp:
+            for b0, b1s in r2_sp:
+                if _ranges_overlap(a0, a1, b0, b1s):
+                    hazard = True
+                    break
+            if hazard:
+                break
+        if not hazard:
+            for a0, a1 in w2_sp:
+                for b0, b1s in r1_sp:
+                    if _ranges_overlap(a0, a1, b0, b1s):
+                        hazard = True
+                        break
+                if hazard:
+                    break
+        if not hazard:
+            for a0, a1 in w1_sp:
+                for b0, b1s in w2_sp:
+                    if _ranges_overlap(a0, a1, b0, b1s):
+                        hazard = True
+                        break
+                if hazard:
+                    break
+        if hazard:
+            continue
+
+        blk_dim = int(k2.block[0])
+        fn_ptr = _get_or_compile_root_pair_fusion(device, runtime, info1, info2, blk_dim)
+        if not fn_ptr:
+            continue
+
+        a1_sizes = info1["arg_sizes"]
+        a2_sizes = info2["arg_sizes"]
+        n_total = 2 + len(a1_sizes) + len(a2_sizes)
+        off = (n_total * ctypes.sizeof(ctypes.c_void_p) + 15) & ~15
+        offsets = []
+        for sz in (bsz, bsz, *a1_sizes, *a2_sizes):
+            offsets.append(off)
+            off = (off + int(sz) + 15) & ~15
+        host_buf = core.wp_hip_graph_alloc_host_params(ctypes.c_void_p(root_graph), ctypes.c_size_t(off))
+        if not host_buf:
+            continue
+        host_addr = int(host_buf)
+        new_ptrs = ctypes.cast(ctypes.c_void_p(host_addr), ctypes.POINTER(ctypes.c_void_p))
+        p1_ptrs = ctypes.cast(ctypes.c_void_p(k1.kernel_params), ctypes.POINTER(ctypes.c_void_p))
+        p2_ptrs = ctypes.cast(ctypes.c_void_p(k2.kernel_params), ctypes.POINTER(ctypes.c_void_p))
+        ctypes.memmove(ctypes.c_void_p(host_addr + offsets[0]), ctypes.c_void_p(p1_ptrs[0]), bsz)
+        new_ptrs[0] = ctypes.c_void_p(host_addr + offsets[0])
+        ctypes.memmove(ctypes.c_void_p(host_addr + offsets[1]), ctypes.c_void_p(p2_ptrs[0]), bsz)
+        new_ptrs[1] = ctypes.c_void_p(host_addr + offsets[1])
+        idx_out = 2
+        for i, sz in enumerate(a1_sizes, start=1):
+            dst_a = host_addr + offsets[idx_out]
+            ctypes.memmove(ctypes.c_void_p(dst_a), ctypes.c_void_p(p1_ptrs[i]), int(sz))
+            new_ptrs[idx_out] = ctypes.c_void_p(dst_a)
+            idx_out += 1
+        for j, sz in enumerate(a2_sizes, start=1):
+            dst_a = host_addr + offsets[idx_out]
+            ctypes.memmove(ctypes.c_void_p(dst_a), ctypes.c_void_p(p2_ptrs[j]), int(sz))
+            new_ptrs[idx_out] = ctypes.c_void_p(dst_a)
+            idx_out += 1
+
+        if _set_kernel_node_info(core, k1_node, fn_ptr, (nworld, 1, 1), (blk_dim, 1, 1), 0, host_addr, ok_ret):
+            core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(root_graph), ctypes.c_void_p(k2.node))
+            used_nodes.add(k1_node)
+            used_nodes.add(k2.node)
+            fused += 1
+    return fused
+
+
 def _plan_pass16_row_lds_atomic_fusion(
     core,
     device,
@@ -9606,20 +11691,21 @@ def _plan_pass16_row_lds_atomic_fusion(
         tot = 0
         for tidx in rmeta["target_indices"]:
             d = _read_array_desc(kinfo.kernel_params, tidx)
-            if d is None:
+            if d is None or not d.data:
                 return None
+            eb = int(d.strides[1])
+            if eb not in (4, 12):
+                return None
+            ef = eb // 4
             if (
                 int(d.shape[0]) != nrows
                 or int(d.shape[1]) <= 0
-                or int(d.strides[1]) != 4
-                or int(d.strides[0]) != 4 * int(d.shape[1])
+                or int(d.strides[0]) != eb * int(d.shape[1])
             ):
                 return None
             nbytes = nrows * int(d.strides[0])
-            if _has_local_provenance(device.ordinal, d, nbytes) is None:
-                return None
-            descs.append((int(d.data), nrows, int(d.shape[1]), nbytes))
-            tot += int(d.shape[1])
+            descs.append((int(d.data), nrows, int(d.shape[1]), nbytes, ef))
+            tot += int(d.shape[1]) * ef
         if tot <= 0 or tot > 4096:
             return None
         return b, descs, tot
@@ -9648,9 +11734,188 @@ def _plan_pass16_row_lds_atomic_fusion(
             if target_spans == memset_spans and not any(m[0] in used_nodes for m in m_cands):
                 matched_memsets = [m[0] for m in m_cands]
 
+        # Step 2c: 1-producer vec3f row-LDS-atomic + immediately following 2D vec3f in-place normalize
+        if len(descs1) == 1 and descs1[0][4] == 3 and _VEC3_INPLACE_NORM_REGISTRY:
+            p2_norm = _next_kernel_node(p1_node)
+            if (
+                p2_norm is not None
+                and p2_norm.node not in used_nodes
+                and p2_norm.func in _VEC3_INPLACE_NORM_REGISTRY
+            ):
+                b2n = _read_launch_bounds(p2_norm.kernel_params, 2)
+                d2n = _read_array_desc(p2_norm.kernel_params, 0)
+                if (
+                    b2n is not None
+                    and d2n is not None
+                    and int(b2n.coord_mult) == 1
+                    and int(b2n.shape[0]) == nrows
+                    and int(b2n.shape[1]) == descs1[0][2]
+                    and int(d2n.data) == descs1[0][0]
+                    and int(d2n.shape[0]) == nrows
+                    and int(d2n.shape[1]) == descs1[0][2]
+                    and int(d2n.strides[1]) == 12
+                    and int(d2n.strides[0]) == 12 * descs1[0][2]
+                ):
+                    # Step 2d: also fuse immediately following 2D consumer reading the normalized vec3f array directly from LDS
+                    p3_fused = False
+                    p3_cons = _next_kernel_node(p2_norm.node)
+                    if (
+                        p3_cons is not None
+                        and p3_cons.node not in used_nodes
+                        and p3_cons.shared_bytes == 0
+                        and p3_cons.block == (256, 1, 1)
+                        and p3_cons.func in _RW_REGISTRY
+                        and os.environ.get("WARP_HIP_LDS_NORM_CONS_FUSION", "1") != "0"
+                    ):
+                        cinfo = _lookup_warp_kernel_cu_info(device, p3_cons.func)
+                        if cinfo is not None and cinfo["ndim"] == 2 and cinfo["idx_mode"] == "std" and not cinfo["uses_sync"]:
+                            b3 = _read_launch_bounds(p3_cons.kernel_params, 2)
+                            if b3 is not None and int(b3.coord_mult) == 1 and int(b3.shape[0]) == nrows and int(b3.shape[1]) > 0:
+                                rw3 = _RW_REGISTRY[p3_cons.func]
+                                w3_set = set(rw3[1])
+                                norm_idx = -1
+                                norm_alias_write = False
+                                for aidx in rw3[0]:
+                                    ad = _read_array_desc(p3_cons.kernel_params, aidx)
+                                    if ad is None or not ad.data:
+                                        continue
+                                    if int(ad.data) == descs1[0][0]:
+                                        if aidx in w3_set:
+                                            norm_alias_write = True
+                                            break
+                                        if (
+                                            int(ad.shape[0]) == nrows
+                                            and int(ad.shape[1]) == descs1[0][2]
+                                            and int(ad.strides[1]) == 12
+                                            and int(ad.strides[0]) == 12 * descs1[0][2]
+                                        ):
+                                            norm_idx = aidx
+                                if norm_idx >= 0 and not norm_alias_write:
+                                    # Check if the normalized temporary is capture-local and unread outside (p1, p2, p3)
+                                    t_ptr_n, t_bytes_n = descs1[0][0], descs1[0][3]
+                                    can_skip_flush = bool(matched_memsets) and (_has_local_provenance(device.ordinal, d2n, t_bytes_n) is not None)
+                                    if can_skip_flush:
+                                        for on in p_nodes:
+                                            if on in (p1_node, p2_norm.node, p3_cons.node) or on in matched_memsets:
+                                                continue
+                                            if not _reachable(p3_cons.node, on, p_fwd):
+                                                continue
+                                            ont = int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(on)))
+                                            if ont in (_NODE_TYPE_EVENT_RECORD, _NODE_TYPE_EMPTY, _NODE_TYPE_MEM_ALLOC, _NODE_TYPE_MEM_FREE):
+                                                continue
+                                            oki = p_kernels.get(on)
+                                            if oki is None:
+                                                can_skip_flush = False
+                                                break
+                                            nat_spans = _NATIVE_NODE_READ_SPANS.get(on)
+                                            if nat_spans is not None:
+                                                for ns0, ns1 in nat_spans:
+                                                    if ns1 > 0 and _ranges_overlap(t_ptr_n, t_bytes_n, ns0, ns1):
+                                                        can_skip_flush = False
+                                                        break
+                                                if not can_skip_flush:
+                                                    break
+                                                continue
+                                            orw = _RW_REGISTRY.get(oki.func)
+                                            if orw is None:
+                                                can_skip_flush = False
+                                                break
+                                            for oidx in orw[0]:
+                                                osp = _array_span_proven(device.ordinal, oki.kernel_params, oidx)
+                                                if osp is None or (osp[1] > 0 and _ranges_overlap(t_ptr_n, t_bytes_n, osp[0], osp[1])):
+                                                    can_skip_flush = False
+                                                    break
+                                            if not can_skip_flush:
+                                                break
+                                    fn_cons = _get_or_compile_fused_lds_norm_consumer(
+                                        device, runtime, rm1["tag"], bool(matched_memsets), cinfo, norm_idx, skip_flush=can_skip_flush
+                                    )
+                                    if fn_cons:
+                                        a1_sizes = rm1["arg_sizes"]
+                                        a3_sizes = cinfo["arg_sizes"]
+                                        n_total = 2 + len(a1_sizes) + len(a3_sizes)
+                                        bounds_cls = _launch_bounds_classes[2]
+                                        bsz = ctypes.sizeof(bounds_cls)
+                                        off = (n_total * ctypes.sizeof(ctypes.c_void_p) + 15) & ~15
+                                        offsets = []
+                                        for sz in (bsz, bsz, *a1_sizes, *a3_sizes):
+                                            offsets.append(off)
+                                            off = (off + int(sz) + 15) & ~15
+                                        host_buf = core.wp_hip_graph_alloc_host_params(
+                                            ctypes.c_void_p(parent_graph), ctypes.c_size_t(off)
+                                        )
+                                        if host_buf:
+                                            host_addr = int(host_buf)
+                                            new_ptrs = ctypes.cast(ctypes.c_void_p(host_addr), ctypes.POINTER(ctypes.c_void_p))
+                                            p1_ptrs = ctypes.cast(ctypes.c_void_p(p1_info.kernel_params), ctypes.POINTER(ctypes.c_void_p))
+                                            p3_ptrs = ctypes.cast(ctypes.c_void_p(p3_cons.kernel_params), ctypes.POINTER(ctypes.c_void_p))
+                                            ctypes.memmove(ctypes.c_void_p(host_addr + offsets[0]), ctypes.c_void_p(p1_ptrs[0]), bsz)
+                                            new_ptrs[0] = ctypes.c_void_p(host_addr + offsets[0])
+                                            ctypes.memmove(ctypes.c_void_p(host_addr + offsets[1]), ctypes.c_void_p(p3_ptrs[0]), bsz)
+                                            new_ptrs[1] = ctypes.c_void_p(host_addr + offsets[1])
+                                            idx_out = 2
+                                            for i, sz in enumerate(a1_sizes, start=1):
+                                                dst_a = host_addr + offsets[idx_out]
+                                                ctypes.memmove(ctypes.c_void_p(dst_a), ctypes.c_void_p(p1_ptrs[i]), int(sz))
+                                                new_ptrs[idx_out] = ctypes.c_void_p(dst_a)
+                                                idx_out += 1
+                                            for j, sz in enumerate(a3_sizes, start=1):
+                                                dst_a = host_addr + offsets[idx_out]
+                                                ctypes.memmove(ctypes.c_void_p(dst_a), ctypes.c_void_p(p3_ptrs[j]), int(sz))
+                                                new_ptrs[idx_out] = ctypes.c_void_p(dst_a)
+                                                idx_out += 1
+                                            s1_1 = int(b1.shape[1])
+                                            rows_per_blk = 4 if (s1_1 <= 64 and tot1 <= 1024) else (2 if (s1_1 <= 128 and tot1 <= 2048) else 1)
+                                            new_grid = ((nrows + rows_per_blk - 1) // rows_per_blk, 1, 1)
+                                            if _set_kernel_node_info(
+                                                core, p1_node, fn_cons, new_grid, (256, 1, 1), 0, host_addr, ok_ret
+                                            ):
+                                                core.wp_hip_graph_bypass_and_destroy_node(
+                                                    ctypes.c_void_p(parent_graph), ctypes.c_void_p(p2_norm.node)
+                                                )
+                                                core.wp_hip_graph_bypass_and_destroy_node(
+                                                    ctypes.c_void_p(parent_graph), ctypes.c_void_p(p3_cons.node)
+                                                )
+                                                for mn in matched_memsets:
+                                                    core.wp_hip_graph_bypass_and_destroy_node(
+                                                        ctypes.c_void_p(parent_graph), ctypes.c_void_p(mn)
+                                                    )
+                                                    used_nodes.add(mn)
+                                                used_nodes.add(p1_node)
+                                                used_nodes.add(p2_norm.node)
+                                                used_nodes.add(p3_cons.node)
+                                                fused += 1
+                                                p3_fused = True
+                    if p3_fused:
+                        continue
+                    fn_ptr = _get_or_compile_fused_lds_norm(device, runtime, rm1["tag"], bool(matched_memsets))
+                    if fn_ptr:
+                        s1_1 = int(b1.shape[1])
+                        rows_per_blk = 4 if (s1_1 <= 64 and tot1 <= 1024) else (2 if (s1_1 <= 128 and tot1 <= 2048) else 1)
+                        new_grid = ((nrows + rows_per_blk - 1) // rows_per_blk, 1, 1)
+                        if _set_kernel_node_info(
+                            core, p1_node, fn_ptr, new_grid, (256, 1, 1), 0, p1_info.kernel_params, ok_ret
+                        ):
+                            core.wp_hip_graph_bypass_and_destroy_node(
+                                ctypes.c_void_p(parent_graph), ctypes.c_void_p(p2_norm.node)
+                            )
+                            for mn in matched_memsets:
+                                core.wp_hip_graph_bypass_and_destroy_node(
+                                    ctypes.c_void_p(parent_graph), ctypes.c_void_p(mn)
+                                )
+                                used_nodes.add(mn)
+                            used_nodes.add(p1_node)
+                            used_nodes.add(p2_norm.node)
+                            fused += 1
+                            continue
+
         # Attempt Step 2b: 2-producer fusion (P1 -> P2) only when explicitly enabled
         # (fusing two heavy kernels increases VGPR pressure / reduces occupancy).
-        p2_info = _next_kernel_node(p1_node) if os.environ.get("WARP_HIP_ROW_LDS_FUSE_2P", "0") == "1" else None
+        p2_info = (
+            _next_kernel_node(p1_node)
+            if (os.environ.get("WARP_HIP_ROW_LDS_FUSE_2P", "0") == "1" and all(d[4] == 1 for d in descs1))
+            else None
+        )
         if (
             p2_info is not None
             and p2_info.node not in used_nodes
@@ -10379,6 +12644,52 @@ def _append_contact_jac_update_tags(adj, forward_body: str, writes_out: list[int
             )
             return
 
+    # 1b. Sparse contact Jacobian: 1D kernel, 24 args, outputs efc_J_colind (3D i32) at 21, efc_J (3D f32) at 22, efc_Jqvel (2D f32) at 23
+    if (
+        adj.kernel_dim == 1
+        and len(adj.args) == 24
+        and all(
+            matches_array_class(adj.args[k].type, array) and adj.args[k].type.ndim == 1 and adj.args[k].type.dtype == int32
+            for k in (0, 1, 2, 3, 4, 5, 13, 14, 19)
+        )
+        and adj.args[12].type == int32
+        and adj.args[20].type == int32
+        and matches_array_class(adj.args[21].type, array)
+        and adj.args[21].type.ndim == 3
+        and adj.args[21].type.dtype == int32
+        and matches_array_class(adj.args[22].type, array)
+        and adj.args[22].type.ndim == 3
+        and adj.args[22].type.dtype == float32
+        and matches_array_class(adj.args[23].type, array)
+        and adj.args[23].type.ndim == 2
+        and adj.args[23].type.dtype == float32
+        and "atomic_add" in forward_body
+    ):
+        closure_vals = {}
+        fun = getattr(adj, "func", None)
+        if fun is not None and getattr(fun, "__closure__", None) and getattr(fun, "__code__", None):
+            for cname, cell in zip(fun.__code__.co_freevars, fun.__closure__):
+                try:
+                    closure_vals[cname] = cell.cell_contents
+                except ValueError:
+                    pass
+        if (
+            isinstance(closure_vals.get("IS_ELLIPTIC"), bool)
+            and isinstance(closure_vals.get("nmaxdim"), int)
+            and 1 <= closure_vals["nmaxdim"] <= 10
+            and closure_vals.get("deterministic") is not True
+        ):
+            writes_out.extend(
+                [
+                    _RW_TAG_CONTACT_JAC_SPARSE,
+                    3,
+                    1 if closure_vals["IS_ELLIPTIC"] else 0,
+                    int(closure_vals["nmaxdim"]),
+                    24,
+                ]
+            )
+            return
+
     # 2. Contact update: 2D kernel, 30 args, scalars at 1, 11, 21; 8 outputs at 22..29
     if (
         adj.kernel_dim == 2
@@ -10516,9 +12827,10 @@ def _get_or_compile_fused_cjac_cupdate(
     ct_pyramidal: int,
     ct_elliptic: int,
     refsafe_bit: int,
+    ballot32: bool = False,
 ) -> int | None:
     """Compile and cache a zero-LDS 1-wave32/world fused contact Jacobian + contact update kernel."""
-    key = (device.ordinal, is_elliptic, nmaxcondim, ct_frictionless, ct_pyramidal, ct_elliptic, refsafe_bit)
+    key = (device.ordinal, is_elliptic, nmaxcondim, ct_frictionless, ct_pyramidal, ct_elliptic, refsafe_bit, ballot32)
     cached = _FUSED_CJAC_CUPDATE_CACHE.get(key)
     if cached is not None:
         return cached[1]
@@ -10529,7 +12841,7 @@ def _get_or_compile_fused_cjac_cupdate(
     cache_dir = getattr(warp.config, "kernel_cache_dir", None)
     if not cache_dir:
         return None
-    kernel_name = f"hip_fused_cjac_cupdate_{int(is_elliptic)}_{nmaxcondim}"
+    kernel_name = f"hip_fused_cjac_cupdate_{int(is_elliptic)}_{nmaxcondim}{'_b32' if ballot32 else ''}"
     src = f"""
 #include <hip/hip_runtime.h>
 #include <stdint.h>
@@ -10642,8 +12954,6 @@ static inline __device__ void _kbimp(
 
 extern "C" __launch_bounds__(128) __global__ void {kernel_name}(ContactJacUpdateArgs a)
 {{
-    const int w = static_cast<int>(blockIdx.x * 4u + (threadIdx.x >> 5));
-    if (w >= a.nworld) return;
     const int lane = static_cast<int>(threadIdx.x & 31u);
 
     const int* __restrict__ ne_in = reinterpret_cast<const int*>(a.ne_in);
@@ -10651,10 +12961,30 @@ extern "C" __launch_bounds__(128) __global__ void {kernel_name}(ContactJacUpdate
     const int* __restrict__ nl_in = reinterpret_cast<const int*>(a.nl_in);
     const int* __restrict__ nefc_in = reinterpret_cast<const int*>(a.nefc_in);
 
+    {("""const unsigned int wave_id = blockIdx.x * 4u + (threadIdx.x >> 5);
+    const unsigned int wave_stride = gridDim.x * 4u;
+    for (unsigned int w_base = wave_id * 32u; w_base < static_cast<unsigned int>(a.nworld); w_base += wave_stride * 32u) {
+        const int w_chk = static_cast<int>(w_base) + lane;
+        bool has_con = false;
+        int start_chk = 0, end_chk = 0;
+        if (w_chk < a.nworld) {
+            start_chk = ne_in[w_chk] + nf_in[w_chk] + nl_in[w_chk];
+            const int nefc_c = nefc_in[w_chk];
+            end_chk = (nefc_c < a.njmax) ? nefc_c : a.njmax;
+            has_con = (start_chk < end_chk);
+        }
+        uint32_t active_mask = static_cast<uint32_t>(__ballot(has_con));
+        while (active_mask) {
+            const int bit = __ffs(static_cast<int>(active_mask)) - 1;
+            active_mask &= (active_mask - 1u);
+            const int w = static_cast<int>(w_base) + bit;
+            const int efcid_start = __shfl(start_chk, bit);
+            const int efcid_end = __shfl(end_chk, bit);""" if ballot32 else """const int w = static_cast<int>(blockIdx.x * 4u + (threadIdx.x >> 5));
+    if (w >= a.nworld) return;
     const int efcid_start = ne_in[w] + nf_in[w] + nl_in[w];
     const int nefc_w = nefc_in[w];
     const int efcid_end = (nefc_w < a.njmax) ? nefc_w : a.njmax;
-    if (efcid_start >= efcid_end) return;
+    if (efcid_start >= efcid_end) return;""")}
 
     const int nv = a.nv;
     const bool valid_dof = (lane < nv);
@@ -10866,6 +13196,7 @@ extern "C" __launch_bounds__(128) __global__ void {kernel_name}(ContactJacUpdate
         efc_type_w[efcid] = etype;
         efc_id_w[efcid] = conid;
     }}
+    {("} }" if ballot32 else "")}
 }}
 """
     h = hashlib.sha256((device.arch_str + "\n" + src).encode("utf-8")).hexdigest()[:16]
@@ -11094,6 +13425,7 @@ def _plan_pass18_contact_jac_update_fusion(
         ):
             continue
 
+        use_ballot32 = nworld >= 16384
         fn_ptr = _get_or_compile_fused_cjac_cupdate(
             device,
             runtime,
@@ -11103,6 +13435,7 @@ def _plan_pass18_contact_jac_update_fusion(
             int(um["ct_pyramidal"]),
             int(um["ct_elliptic"]),
             int(um["refsafe_bit"]),
+            ballot32=use_ballot32,
         )
         if not fn_ptr:
             continue
@@ -11177,7 +13510,7 @@ def _plan_pass18_contact_jac_update_fusion(
         ctypes.memmove(arg_addr, ctypes.byref(args_obj), args_size)
         ctypes.c_uint64.from_address(int(host_buf)).value = arg_addr
 
-        new_grid = ((nworld + 3) // 4, 1, 1)
+        new_grid = (min((nworld + 127) // 128, 512), 1, 1) if use_ballot32 else ((nworld + 3) // 4, 1, 1)
         if _set_kernel_node_info(core, j_node, fn_ptr, new_grid, (128, 1, 1), 0, int(host_buf), ok_ret):
             core.wp_hip_graph_bypass_and_destroy_node(
                 ctypes.c_void_p(parent_graph), ctypes.c_void_p(u_info.node)
@@ -11218,8 +13551,10 @@ def _append_dense_noncontact_efc_tags(adj, forward_body: str, writes_out: list[i
                 closure_vals[cname] = cell.cell_contents
             except ValueError:
                 pass
-    if closure_vals.get("is_sparse") is not False or closure_vals.get("is_discrete") is not False:
+    is_sparse_val = closure_vals.get("is_sparse")
+    if not isinstance(is_sparse_val, bool) or closure_vals.get("is_discrete") is not False:
         return
+    is_newton_val = 1 if closure_vals.get("newton") is True else 0
     globs = getattr(fun, "__globals__", {}) if fun is not None else {}
     ct_cls = globs.get("ConstraintType")
     db_cls = globs.get("DisableBit")
@@ -11230,7 +13565,7 @@ def _append_dense_noncontact_efc_tags(adj, forward_body: str, writes_out: list[i
     except Exception:
         return
 
-    # 2. Dense _equality_joint: 36 args
+    # 2. Dense or sparse _equality_joint: 36 args
     if (
         len(adj.args) == 36
         and adj.args[0].type == int32
@@ -11248,10 +13583,13 @@ def _append_dense_noncontact_efc_tags(adj, forward_body: str, writes_out: list[i
             ct_eq = int(ct_cls.EQUALITY.value)
         except Exception:
             return
-        writes_out.extend([_RW_TAG_EQ_JOINT_DENSE, 3, ct_eq, refsafe_bit, 36])
+        if is_sparse_val:
+            writes_out.extend([_RW_TAG_EQ_JOINT_SPARSE, 4, ct_eq, refsafe_bit, is_newton_val, 36])
+        else:
+            writes_out.extend([_RW_TAG_EQ_JOINT_DENSE, 3, ct_eq, refsafe_bit, 36])
         return
 
-    # 3. Dense _friction_dof: 26 args
+    # 3. Dense or sparse _friction_dof: 26 args
     if (
         len(adj.args) == 26
         and adj.args[0].type == int32
@@ -11272,10 +13610,13 @@ def _append_dense_noncontact_efc_tags(adj, forward_body: str, writes_out: list[i
             ct_fric = int(ct_cls.FRICTION_DOF.value)
         except Exception:
             return
-        writes_out.extend([_RW_TAG_FRIC_DOF_DENSE, 3, ct_fric, refsafe_bit, 26])
+        if is_sparse_val:
+            writes_out.extend([_RW_TAG_FRIC_DOF_SPARSE, 3, ct_fric, refsafe_bit, 26])
+        else:
+            writes_out.extend([_RW_TAG_FRIC_DOF_DENSE, 3, ct_fric, refsafe_bit, 26])
         return
 
-    # 4. Dense _limit_slide_hinge: 33 args
+    # 4. Dense or sparse _limit_slide_hinge: 33 args
     if (
         len(adj.args) == 33
         and adj.args[0].type == int32
@@ -11293,7 +13634,10 @@ def _append_dense_noncontact_efc_tags(adj, forward_body: str, writes_out: list[i
             ct_lim = int(ct_cls.LIMIT_JOINT.value)
         except Exception:
             return
-        writes_out.extend([_RW_TAG_LIM_SH_DENSE, 3, ct_lim, refsafe_bit, 33])
+        if is_sparse_val:
+            writes_out.extend([_RW_TAG_LIM_SH_SPARSE, 4, ct_lim, refsafe_bit, is_newton_val, 33])
+        else:
+            writes_out.extend([_RW_TAG_LIM_SH_DENSE, 3, ct_lim, refsafe_bit, 33])
         return
 
 
@@ -12501,9 +14845,9 @@ class _Kinematics2Args(ctypes.Structure):
     ]
 
 
-def _compile_fused_kinematics2(device, runtime, has_site: bool, wave32_packed: bool = False) -> int | None:
+def _compile_fused_kinematics2(device, runtime, has_site: bool, wave32_packed: bool = False, blk_dim: int = 64) -> int | None:
     """Compile and cache fused block-per-world (or 4-worlds/block wave32-packed) LDS kinematics2 kernel."""
-    key = (device.ordinal, has_site, wave32_packed)
+    key = (device.ordinal, has_site, wave32_packed, blk_dim)
     cached = _FUSED_KIN2_CACHE.get(key)
     if cached is not None:
         return cached[1]
@@ -12515,7 +14859,7 @@ def _compile_fused_kinematics2(device, runtime, has_site: bool, wave32_packed: b
     if not cache_dir:
         return None
 
-    kernel_name = f"hip_fused_kinematics2_{int(has_site)}_{'w32' if wave32_packed else 'b64'}"
+    kernel_name = f"hip_fused_kinematics2_{int(has_site)}_{'w32' if wave32_packed else f'b{blk_dim}'}"
     src = f"""#include <hip/hip_runtime.h>
 #include <stdint.h>
 
@@ -12557,7 +14901,7 @@ __device__ __forceinline__ void _xform_local_to_global(
     );
 }}
 
-extern "C" __launch_bounds__(64) __global__ void {kernel_name}(Kinematics2Args a)
+extern "C" __launch_bounds__({blk_dim}) __global__ void {kernel_name}(Kinematics2Args a)
 {{
     const int w = static_cast<int>(blockIdx.x);
     if (w >= a.nworld) return;
@@ -12583,7 +14927,7 @@ extern "C" __launch_bounds__(64) __global__ void {kernel_name}(Kinematics2Args a
     const int* __restrict__ body_mocapid = reinterpret_cast<const int*>(a.body_mocapid);
 
     // Phase 1: Load xpos/xquat into LDS + compute body inertial frames + static-body flag
-    for (int b = tid; b < nbody; b += 64) {{
+    for (int b = tid; b < nbody; b += {blk_dim}) {{
         const float px = xpos_w[b * 3 + 0];
         const float py = xpos_w[b * 3 + 1];
         const float pz = xpos_w[b * 3 + 2];
@@ -12628,7 +14972,7 @@ extern "C" __launch_bounds__(64) __global__ void {kernel_name}(Kinematics2Args a
     float* __restrict__ sxpos_w = reinterpret_cast<float*>(a.site_xpos_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_sxpos);
     float* __restrict__ sxquat_w = reinterpret_cast<float*>(a.site_xquat_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_sxquat);
 
-    for (int idx = tid; idx < total; idx += 64) {{
+    for (int idx = tid; idx < total; idx += {blk_dim}) {{
         if (!{1 if has_site else 0} || idx < ngeom) {{
             const int g = idx;
             const int b = geom_bodyid[g];
@@ -12948,7 +15292,8 @@ def _plan_pass20_kinematics2_fusion(
                 nsite = 0
 
         wave32_packed = (nbody <= 32 and (ngeom + nsite) <= 32 and nworld >= 256)
-        fn_ptr = _compile_fused_kinematics2(device, runtime, s_info is not None, wave32_packed=wave32_packed)
+        kin2_blk_dim = 256 if (not wave32_packed and (ngeom + nsite) > 256) else 64
+        fn_ptr = _compile_fused_kinematics2(device, runtime, s_info is not None, wave32_packed=wave32_packed, blk_dim=kin2_blk_dim)
         if not fn_ptr:
             continue
 
@@ -13016,7 +15361,7 @@ def _plan_pass20_kinematics2_fusion(
             smem_bytes = per_world_smem * 4
         else:
             kin2_grid = (nworld, 1, 1)
-            kin2_blk = (64, 1, 1)
+            kin2_blk = (kin2_blk_dim, 1, 1)
             smem_bytes = per_world_smem
         if _set_kernel_node_info(core, b_node, fn_ptr, kin2_grid, kin2_blk, smem_bytes, int(host_buf), ok_ret):
             core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(g_info.node))
@@ -14008,8 +16353,8 @@ def _compile_topo_kernel(device, runtime, cache_key: tuple, kernel_name: str, sr
     return fn_int
 
 
-def _compile_kin_branch_topo(device, runtime) -> int | None:
-    kernel_name = "hip_kin_branch_topo_coal"
+def _compile_kin_branch_topo(device, runtime, wpw: int = 16) -> int | None:
+    kernel_name = f"hip_kin_branch_topo_coal_w{wpw}"
     src = f"""#include <hip/hip_runtime.h>
 #include <stdint.h>
 
@@ -14057,10 +16402,11 @@ __device__ __forceinline__ float4 _norm_quat(float4 q) {{
 // 16 worlds per wave32, 2 waves = 32 worlds per 64-thread block, 100% coalesced LDS-staged stores
 extern "C" __launch_bounds__(64) __global__ void {kernel_name}(KinBranchTopoArgs a)
 {{
+    constexpr int WPW = {wpw};
     const int wave = static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31u);
-    const int w_base = static_cast<int>((blockIdx.x * 2u + wave) * 16u);
-    const int nw = (w_base < a.nworld) ? (((a.nworld - w_base) < 16) ? (a.nworld - w_base) : 16) : 0;
+    const int w_base = static_cast<int>((blockIdx.x * 2u + wave) * {wpw}u);
+    const int nw = (w_base < a.nworld) ? (((a.nworld - w_base) < WPW) ? (a.nworld - w_base) : WPW) : 0;
 
     const int nbody = a.nbody;
     const int njnt = a.njnt;
@@ -14068,13 +16414,13 @@ extern "C" __launch_bounds__(64) __global__ void {kernel_name}(KinBranchTopoArgs
     const int xquat_n = nbody * 4;
     const int xanc_n = njnt * 3;
     const int xax_n = njnt * 3;
-    const int per_wave_floats = 16 * (xpos_n + xquat_n + xanc_n + xax_n);
+    const int per_wave_floats = WPW * (xpos_n + xquat_n + xanc_n + xax_n);
 
     extern __shared__ float smem[];
     float* __restrict__ s_xpos = smem + wave * per_wave_floats;
-    float* __restrict__ s_xquat = s_xpos + 16 * xpos_n;
-    float* __restrict__ s_xanc = s_xquat + 16 * xquat_n;
-    float* __restrict__ s_xax = s_xanc + 16 * xanc_n;
+    float* __restrict__ s_xquat = s_xpos + WPW * xpos_n;
+    float* __restrict__ s_xanc = s_xquat + WPW * xquat_n;
+    float* __restrict__ s_xax = s_xanc + WPW * xanc_n;
 
     if (lane < nw) {{
         const int w = w_base + lane;
@@ -14239,11 +16585,11 @@ extern "C" __launch_bounds__(64) __global__ void {kernel_name}(KinBranchTopoArgs
     }}
 }}
 """
-    return _compile_topo_kernel(device, runtime, (device.ordinal, "kin_branch_coal"), kernel_name, src)
+    return _compile_topo_kernel(device, runtime, (device.ordinal, "kin_branch_coal", wpw), kernel_name, src)
 
 
-def _compile_comvel_topo(device, runtime, has_root: bool, has_sleep: bool) -> int | None:
-    kernel_name = f"hip_comvel_topo_coal_{int(has_root)}_{int(has_sleep)}"
+def _compile_comvel_topo(device, runtime, has_root: bool, has_sleep: bool, wpw: int = 16) -> int | None:
+    kernel_name = f"hip_comvel_topo_coal_{int(has_root)}_{int(has_sleep)}_w{wpw}"
     src = f"""#include <hip/hip_runtime.h>
 #include <stdint.h>
 
@@ -14270,21 +16616,22 @@ __device__ __forceinline__ void _motion_cross_store(
 // 16 worlds per wave32, 2 waves = 32 worlds per 64-thread block, 100% coalesced LDS load + in-place store
 extern "C" __launch_bounds__(64) __global__ void {kernel_name}(ComvelTopoArgs a)
 {{
+    constexpr int WPW = {wpw};
     const int wave = static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31u);
-    const int w_base = static_cast<int>((blockIdx.x * 2u + wave) * 16u);
-    const int nw = (w_base < a.nworld) ? (((a.nworld - w_base) < 16) ? (a.nworld - w_base) : 16) : 0;
+    const int w_base = static_cast<int>((blockIdx.x * 2u + wave) * {wpw}u);
+    const int nw = (w_base < a.nworld) ? (((a.nworld - w_base) < WPW) ? (a.nworld - w_base) : WPW) : 0;
 
     const int nbody = a.nbody;
     const int nv = a.nv;
     const int cdof_n = nv * 6;
     const int cvel_n = nbody * 6;
-    const int per_wave_floats = 16 * (cdof_n + cvel_n + nv);
+    const int per_wave_floats = WPW * (cdof_n + cvel_n + nv);
 
     extern __shared__ float smem[];
     float* __restrict__ s_cdof = smem + wave * per_wave_floats;
-    float* __restrict__ s_cvel = s_cdof + 16 * cdof_n;
-    float* __restrict__ s_qvel = s_cvel + 16 * cvel_n;
+    float* __restrict__ s_cvel = s_cdof + WPW * cdof_n;
+    float* __restrict__ s_qvel = s_cvel + WPW * cvel_n;
 
     if (nw > 0) {{
         const float* __restrict__ g_cdof = reinterpret_cast<const float*>(a.cdof_in) + static_cast<size_t>(w_base) * static_cast<size_t>(cdof_n);
@@ -14414,11 +16761,11 @@ extern "C" __launch_bounds__(64) __global__ void {kernel_name}(ComvelTopoArgs a)
     }}
 }}
 """
-    return _compile_topo_kernel(device, runtime, (device.ordinal, "comvel_coal", has_root, has_sleep), kernel_name, src)
+    return _compile_topo_kernel(device, runtime, (device.ordinal, "comvel_coal", has_root, has_sleep, wpw), kernel_name, src)
 
 
-def _compile_cacc_topo(device, runtime, flg_acc: bool, has_world: bool) -> int | None:
-    kernel_name = f"hip_cacc_topo_coal_{int(flg_acc)}_{int(has_world)}"
+def _compile_cacc_topo(device, runtime, flg_acc: bool, has_world: bool, wpw: int = 16) -> int | None:
+    kernel_name = f"hip_cacc_topo_coal_{int(flg_acc)}_{int(has_world)}_w{wpw}"
     src = f"""#include <hip/hip_runtime.h>
 #include <stdint.h>
 
@@ -14432,21 +16779,22 @@ struct CaccTopoArgs {{
 // 16 worlds per wave32, 2 waves = 32 worlds per 64-thread block, 100% coalesced LDS load & store
 extern "C" __launch_bounds__(64) __global__ void {kernel_name}(CaccTopoArgs a)
 {{
+    constexpr int WPW = {wpw};
     const int wave = static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31u);
-    const int w_base = static_cast<int>((blockIdx.x * 2u + wave) * 16u);
-    const int nw = (w_base < a.nworld) ? (((a.nworld - w_base) < 16) ? (a.nworld - w_base) : 16) : 0;
+    const int w_base = static_cast<int>((blockIdx.x * 2u + wave) * {wpw}u);
+    const int nw = (w_base < a.nworld) ? (((a.nworld - w_base) < WPW) ? (a.nworld - w_base) : WPW) : 0;
 
     const int nbody = a.nbody;
     const int nv = a.nv;
     const int cdof_n = nv * 6;
     const int cacc_n = nbody * 6;
-    const int per_wave_floats = 16 * (cdof_n + cacc_n + nv);
+    const int per_wave_floats = WPW * (cdof_n + cacc_n + nv);
 
     extern __shared__ float smem[];
     float* __restrict__ s_cdofdot = smem + wave * per_wave_floats;
-    float* __restrict__ s_cacc = s_cdofdot + 16 * cdof_n;
-    float* __restrict__ s_qvel = s_cacc + 16 * cacc_n;
+    float* __restrict__ s_cacc = s_cdofdot + WPW * cdof_n;
+    float* __restrict__ s_qvel = s_cacc + WPW * cacc_n;
 
     if (nw > 0) {{
         const float* __restrict__ g_cdofdot = reinterpret_cast<const float*>(a.cdof_dot_in) + static_cast<size_t>(w_base) * static_cast<size_t>(cdof_n);
@@ -14518,7 +16866,252 @@ extern "C" __launch_bounds__(64) __global__ void {kernel_name}(CaccTopoArgs a)
     }}
 }}
 """
-    return _compile_topo_kernel(device, runtime, (device.ordinal, "cacc_coal", flg_acc, has_world), kernel_name, src)
+    return _compile_topo_kernel(device, runtime, (device.ordinal, "cacc_coal", flg_acc, has_world, wpw), kernel_name, src)
+
+
+def _compile_comvel_level_wave32(device, runtime, has_root: bool, has_sleep: bool) -> int | None:
+    kernel_name = f"hip_comvel_lvl32_{int(has_root)}_{int(has_sleep)}"
+    src = f"""#include <hip/hip_runtime.h>
+#include <stdint.h>
+
+struct ComvelTopoArgs {{
+    int nworld, ntopo, nbody, nv, jt_free, jt_ball, has_root, has_sleep;
+    int s0_qvel, s0_cdof, s0_cvel, s0_cdofdot, s0_awake, pad0;
+    uint64_t topo_bodies, topo_parents, body_jntnum, body_jntadr, body_dofadr, body_treeid, jnt_type;
+    uint64_t qvel_in, cdof_in, tree_awake_in, cvel_out, cdof_dot_out;
+}};
+
+__device__ __forceinline__ void _motion_cross_store(
+    float u0, float u1, float u2, float u3, float u4, float u5,
+    float v0, float v1, float v2, float v3, float v4, float v5,
+    float* __restrict__ dst
+) {{
+    dst[0] = u1 * v2 - u2 * v1;
+    dst[1] = u2 * v0 - u0 * v2;
+    dst[2] = u0 * v1 - u1 * v0;
+    dst[3] = (u4 * v2 - u5 * v1) + (u1 * v5 - u2 * v4);
+    dst[4] = (u5 * v0 - u3 * v2) + (u2 * v3 - u0 * v5);
+    dst[5] = (u3 * v1 - u4 * v0) + (u0 * v4 - u1 * v3);
+}}
+
+extern "C" __launch_bounds__(128) __global__ void {kernel_name}(ComvelTopoArgs a)
+{{
+    const int sub = static_cast<int>(threadIdx.x >> 5);
+    const int tid = static_cast<int>(threadIdx.x & 31u);
+    const int w = static_cast<int>(blockIdx.x * 4u + sub);
+    if (w >= a.nworld) return;
+
+    const int nbody = a.nbody;
+    const int nv = a.nv;
+    const int cdof_n = nv * 6;
+    const int cvel_n = nbody * 6;
+    const int per_w = cdof_n + cvel_n + nv;
+
+    extern __shared__ float smem[];
+    float* __restrict__ s_cdof = smem + sub * per_w;
+    float* __restrict__ s_cvel = s_cdof + cdof_n;
+    float* __restrict__ s_qvel = s_cvel + cvel_n;
+
+    const float* __restrict__ g_cdof = reinterpret_cast<const float*>(a.cdof_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cdof);
+    const float* __restrict__ g_qvel = reinterpret_cast<const float*>(a.qvel_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qvel);
+    for (int idx = tid; idx < cdof_n; idx += 32) s_cdof[idx] = g_cdof[idx];
+    for (int idx = tid; idx < nv; idx += 32) s_qvel[idx] = g_qvel[idx];
+    if (tid < 6) s_cvel[tid] = 0.0f;
+    __builtin_amdgcn_wave_barrier();
+
+    const int* __restrict__ level_bodies = reinterpret_cast<const int*>(a.topo_bodies);
+    const int* __restrict__ level_parents = reinterpret_cast<const int*>(a.topo_parents);
+    const int* __restrict__ level_starts = level_parents + (nbody - 1);
+    const int* __restrict__ body_jntnum = reinterpret_cast<const int*>(a.body_jntnum);
+    const int* __restrict__ body_jntadr = reinterpret_cast<const int*>(a.body_jntadr);
+    const int* __restrict__ body_dofadr = reinterpret_cast<const int*>(a.body_dofadr);
+    const int* __restrict__ jnt_type = reinterpret_cast<const int*>(a.jnt_type);
+
+    for (int d = 0; d < a.ntopo; ++d) {{
+        const int st = level_starts[d];
+        const int en = level_starts[d + 1];
+        const int idx = st + tid;
+        if (idx < en) {{
+            const int bodyid = level_bodies[idx];
+            const int pid = level_parents[idx];
+            float cv0 = 0.0f, cv1 = 0.0f, cv2 = 0.0f, cv3 = 0.0f, cv4 = 0.0f, cv5 = 0.0f;
+            if (pid != 0) {{
+                const float* __restrict__ pc = s_cvel + pid * 6;
+                cv0 = pc[0]; cv1 = pc[1]; cv2 = pc[2];
+                cv3 = pc[3]; cv4 = pc[4]; cv5 = pc[5];
+            }}
+            int dofid = body_dofadr[bodyid];
+            const int jntid = body_jntadr[bodyid];
+            const int jntnum = body_jntnum[bodyid];
+            for (int j = jntid; j < jntid + jntnum; ++j) {{
+                const int jt = jnt_type[j];
+                if (jt == a.jt_free) {{
+                    for (int k = 0; k < 3; ++k) {{
+                        const float qv = s_qvel[dofid + k];
+                        float* __restrict__ cd = s_cdof + (dofid + k) * 6;
+                        cv0 += cd[0] * qv; cv1 += cd[1] * qv; cv2 += cd[2] * qv;
+                        cv3 += cd[3] * qv; cv4 += cd[4] * qv; cv5 += cd[5] * qv;
+                        cd[0] = 0.0f; cd[1] = 0.0f; cd[2] = 0.0f;
+                        cd[3] = 0.0f; cd[4] = 0.0f; cd[5] = 0.0f;
+                    }}
+                    float d3[6], d4[6], d5[6];
+                    #pragma unroll
+                    for (int m = 0; m < 6; ++m) {{
+                        d3[m] = s_cdof[(dofid + 3) * 6 + m];
+                        d4[m] = s_cdof[(dofid + 4) * 6 + m];
+                        d5[m] = s_cdof[(dofid + 5) * 6 + m];
+                    }}
+                    _motion_cross_store(cv0, cv1, cv2, cv3, cv4, cv5, d3[0], d3[1], d3[2], d3[3], d3[4], d3[5], s_cdof + (dofid + 3) * 6);
+                    _motion_cross_store(cv0, cv1, cv2, cv3, cv4, cv5, d4[0], d4[1], d4[2], d4[3], d4[4], d4[5], s_cdof + (dofid + 4) * 6);
+                    _motion_cross_store(cv0, cv1, cv2, cv3, cv4, cv5, d5[0], d5[1], d5[2], d5[3], d5[4], d5[5], s_cdof + (dofid + 5) * 6);
+                    const float q3 = s_qvel[dofid + 3], q4 = s_qvel[dofid + 4], q5 = s_qvel[dofid + 5];
+                    cv0 += d3[0] * q3 + d4[0] * q4 + d5[0] * q5;
+                    cv1 += d3[1] * q3 + d4[1] * q4 + d5[1] * q5;
+                    cv2 += d3[2] * q3 + d4[2] * q4 + d5[2] * q5;
+                    cv3 += d3[3] * q3 + d4[3] * q4 + d5[3] * q5;
+                    cv4 += d3[4] * q3 + d4[4] * q4 + d5[4] * q5;
+                    cv5 += d3[5] * q3 + d4[5] * q4 + d5[5] * q5;
+                    dofid += 6;
+                }} else if (jt == a.jt_ball) {{
+                    float d0[6], d1[6], d2[6];
+                    #pragma unroll
+                    for (int m = 0; m < 6; ++m) {{
+                        d0[m] = s_cdof[(dofid + 0) * 6 + m];
+                        d1[m] = s_cdof[(dofid + 1) * 6 + m];
+                        d2[m] = s_cdof[(dofid + 2) * 6 + m];
+                    }}
+                    _motion_cross_store(cv0, cv1, cv2, cv3, cv4, cv5, d0[0], d0[1], d0[2], d0[3], d0[4], d0[5], s_cdof + (dofid + 0) * 6);
+                    _motion_cross_store(cv0, cv1, cv2, cv3, cv4, cv5, d1[0], d1[1], d1[2], d1[3], d1[4], d1[5], s_cdof + (dofid + 1) * 6);
+                    _motion_cross_store(cv0, cv1, cv2, cv3, cv4, cv5, d2[0], d2[1], d2[2], d2[3], d2[4], d2[5], s_cdof + (dofid + 2) * 6);
+                    const float q0 = s_qvel[dofid + 0], q1 = s_qvel[dofid + 1], q2 = s_qvel[dofid + 2];
+                    cv0 += d0[0] * q0 + d1[0] * q1 + d2[0] * q2;
+                    cv1 += d0[1] * q0 + d1[1] * q1 + d2[1] * q2;
+                    cv2 += d0[2] * q0 + d1[2] * q1 + d2[2] * q2;
+                    cv3 += d0[3] * q0 + d1[3] * q1 + d2[3] * q2;
+                    cv4 += d0[4] * q0 + d1[4] * q1 + d2[4] * q2;
+                    cv5 += d0[5] * q0 + d1[5] * q1 + d2[5] * q2;
+                    dofid += 3;
+                }} else {{
+                    float* __restrict__ cd = s_cdof + dofid * 6;
+                    const float c0 = cd[0], c1 = cd[1], c2 = cd[2], c3 = cd[3], c4 = cd[4], c5 = cd[5];
+                    _motion_cross_store(cv0, cv1, cv2, cv3, cv4, cv5, c0, c1, c2, c3, c4, c5, cd);
+                    const float qv = s_qvel[dofid];
+                    cv0 += c0 * qv; cv1 += c1 * qv; cv2 += c2 * qv;
+                    cv3 += c3 * qv; cv4 += c4 * qv; cv5 += c5 * qv;
+                    dofid += 1;
+                }}
+            }}
+            float* __restrict__ co = s_cvel + bodyid * 6;
+            co[0] = cv0; co[1] = cv1; co[2] = cv2;
+            co[3] = cv3; co[4] = cv4; co[5] = cv5;
+        }}
+        __builtin_amdgcn_wave_barrier();
+    }}
+
+    float* __restrict__ g_cdofdot = reinterpret_cast<float*>(a.cdof_dot_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cdofdot);
+    float* __restrict__ g_cvel = reinterpret_cast<float*>(a.cvel_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cvel);
+    for (int idx = tid; idx < cdof_n; idx += 32) g_cdofdot[idx] = s_cdof[idx];
+    for (int idx = tid; idx < cvel_n; idx += 32) g_cvel[idx] = s_cvel[idx];
+}}
+"""
+    return _compile_topo_kernel(device, runtime, (device.ordinal, "comvel_lvl32", has_root, has_sleep), kernel_name, src)
+
+
+def _compile_cacc_level_wave32(device, runtime, flg_acc: bool, has_world: bool) -> int | None:
+    kernel_name = f"hip_cacc_lvl32_{int(flg_acc)}_{int(has_world)}"
+    src = f"""#include <hip/hip_runtime.h>
+#include <stdint.h>
+
+struct CaccTopoArgs {{
+    int nworld, ntopo, nbody, nv, flg_acc, has_world, grav_len, pad0;
+    uint64_t topo_bodies, body_parentid, body_dofnum, body_dofadr;
+    uint64_t qvel_in, qacc_in, cdof_in, cdof_dot_in, gravity_in, cacc_out;
+    int s0_qvel, s0_qacc, s0_cdof, s0_cdofdot, s0_cacc, pad1;
+}};
+
+extern "C" __launch_bounds__(128) __global__ void {kernel_name}(CaccTopoArgs a)
+{{
+    const int sub = static_cast<int>(threadIdx.x >> 5);
+    const int tid = static_cast<int>(threadIdx.x & 31u);
+    const int w = static_cast<int>(blockIdx.x * 4u + sub);
+    if (w >= a.nworld) return;
+
+    const int nbody = a.nbody;
+    const int nv = a.nv;
+    const int cdof_n = nv * 6;
+    const int cacc_n = nbody * 6;
+    const int per_w = ({2 if flg_acc else 1}) * (cdof_n + nv) + cacc_n;
+
+    extern __shared__ float smem[];
+    float* __restrict__ s_cdofdot = smem + sub * per_w;
+    float* __restrict__ s_cacc = s_cdofdot + cdof_n;
+    float* __restrict__ s_qvel = s_cacc + cacc_n;
+    float* __restrict__ s_cdof = {("s_qvel + nv" if flg_acc else "nullptr")};
+    float* __restrict__ s_qacc = {("s_cdof + cdof_n" if flg_acc else "nullptr")};
+
+    const float* __restrict__ g_cdofdot = reinterpret_cast<const float*>(a.cdof_dot_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cdofdot);
+    const float* __restrict__ g_qvel = reinterpret_cast<const float*>(a.qvel_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qvel);
+    for (int idx = tid; idx < cdof_n; idx += 32) s_cdofdot[idx] = g_cdofdot[idx];
+    for (int idx = tid; idx < nv; idx += 32) s_qvel[idx] = g_qvel[idx];
+    if constexpr ({1 if flg_acc else 0}) {{
+        const float* __restrict__ g_cdof = reinterpret_cast<const float*>(a.cdof_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cdof);
+        const float* __restrict__ g_qacc = reinterpret_cast<const float*>(a.qacc_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qacc);
+        for (int idx = tid; idx < cdof_n; idx += 32) s_cdof[idx] = g_cdof[idx];
+        for (int idx = tid; idx < nv; idx += 32) s_qacc[idx] = g_qacc[idx];
+    }}
+    if (tid == 0) {{
+        s_cacc[0] = 0.0f; s_cacc[1] = 0.0f; s_cacc[2] = 0.0f;
+        if constexpr ({1 if has_world else 0}) {{
+            const float* __restrict__ grav = reinterpret_cast<const float*>(a.gravity_in) + ((a.grav_len > 1) ? (w % a.grav_len) : 0) * 3;
+            s_cacc[3] = -grav[0]; s_cacc[4] = -grav[1]; s_cacc[5] = -grav[2];
+        }} else {{
+            s_cacc[3] = 0.0f; s_cacc[4] = 0.0f; s_cacc[5] = 0.0f;
+        }}
+    }}
+    __builtin_amdgcn_wave_barrier();
+
+    const int* __restrict__ level_starts = reinterpret_cast<const int*>(a.topo_bodies);
+    const int* __restrict__ level_bodies = level_starts + (a.ntopo + 1);
+    const int* __restrict__ body_parentid = reinterpret_cast<const int*>(a.body_parentid);
+    const int* __restrict__ body_dofnum = reinterpret_cast<const int*>(a.body_dofnum);
+    const int* __restrict__ body_dofadr = reinterpret_cast<const int*>(a.body_dofadr);
+
+    for (int d = 0; d < a.ntopo; ++d) {{
+        const int st = level_starts[d];
+        const int en = level_starts[d + 1];
+        const int idx = st + tid;
+        if (idx < en) {{
+            const int bodyid = level_bodies[idx];
+            const int pid = body_parentid[bodyid];
+            const float* __restrict__ pc = s_cacc + pid * 6;
+            float c0 = pc[0], c1 = pc[1], c2 = pc[2], c3 = pc[3], c4 = pc[4], c5 = pc[5];
+            const int dofnum = body_dofnum[bodyid];
+            const int dofadr = body_dofadr[bodyid];
+            for (int j = 0; j < dofnum; ++j) {{
+                const int df = dofadr + j;
+                const float qv = s_qvel[df];
+                const float* __restrict__ cdd = s_cdofdot + df * 6;
+                c0 += cdd[0] * qv; c1 += cdd[1] * qv; c2 += cdd[2] * qv;
+                c3 += cdd[3] * qv; c4 += cdd[4] * qv; c5 += cdd[5] * qv;
+                if constexpr ({1 if flg_acc else 0}) {{
+                    const float qa = s_qacc[df];
+                    const float* __restrict__ cd = s_cdof + df * 6;
+                    c0 += cd[0] * qa; c1 += cd[1] * qa; c2 += cd[2] * qa;
+                    c3 += cd[3] * qa; c4 += cd[4] * qa; c5 += cd[5] * qa;
+                }}
+            }}
+            float* __restrict__ co = s_cacc + bodyid * 6;
+            co[0] = c0; co[1] = c1; co[2] = c2;
+            co[3] = c3; co[4] = c4; co[5] = c5;
+        }}
+        __builtin_amdgcn_wave_barrier();
+    }}
+
+    float* __restrict__ g_cacc = reinterpret_cast<float*>(a.cacc_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cacc);
+    for (int idx = tid; idx < cacc_n; idx += 32) g_cacc[idx] = s_cacc[idx];
+}}
+"""
+    return _compile_topo_kernel(device, runtime, (device.ordinal, "cacc_lvl32", flg_acc, has_world), kernel_name, src)
 
 
 def _plan_pass22_shared_tree_collapse(
@@ -14646,12 +17239,12 @@ def _plan_pass22_shared_tree_collapse(
             ) = ds
             nbody = int(xpos.shape[1])
             njnt = int(xanc.shape[1])
-            if nbody > 24 or njnt > 24 or njnt <= 0:
+            if nbody > 64 or njnt > 64 or njnt <= 0:
                 continue
             topo = _extract_shared_topo(bbst, bbr, nbranch, nbody)
             if topo is None:
                 continue
-            topo_bodies, _ = topo
+            topo_bodies, topo_parents_c = topo
             if len(topo_bodies) != nbody - 1:
                 continue
             if any(d.strides[0] != 4 for d in (bpar, bmoc, bjnum, bjadr, jtype, jqadr)):
@@ -14673,7 +17266,11 @@ def _plan_pass22_shared_tree_collapse(
                 or int(xax.strides[0]) != njnt * 12
             ):
                 continue
-            fn_ptr = _compile_kin_branch_topo(device, runtime)
+            wpw = 16 if (2 * 16 * (nbody * 7 + njnt * 6) * 4 <= 32768) else (8 if (2 * 8 * (nbody * 7 + njnt * 6) * 4 <= 32768) else 4)
+            smem_bytes = 2 * wpw * (nbody * 7 + njnt * 6) * 4
+            if smem_bytes > 32768:
+                continue
+            fn_ptr = _compile_kin_branch_topo(device, runtime, wpw)
             if not fn_ptr:
                 continue
             tbl_bytes = np.array(topo_bodies, dtype=np.int32).tobytes()
@@ -14705,8 +17302,7 @@ def _plan_pass22_shared_tree_collapse(
             arg_addr = int(host_buf) + 16
             ctypes.memmove(arg_addr, ctypes.byref(args_obj), args_size)
             ctypes.c_uint64.from_address(int(host_buf)).value = arg_addr
-            smem_bytes = 2 * 16 * (nbody * 7 + njnt * 6) * 4
-            if _set_kernel_node_info(core, node, fn_ptr, ((nworld + 31) // 32, 1, 1), (64, 1, 1), smem_bytes, int(host_buf), ok_ret):
+            if _set_kernel_node_info(core, node, fn_ptr, ((nworld + 2 * wpw - 1) // (2 * wpw), 1, 1), (64, 1, 1), smem_bytes, int(host_buf), ok_ret):
                 used_nodes.add(node)
                 collapsed += 1
             continue
@@ -14729,7 +17325,7 @@ def _plan_pass22_shared_tree_collapse(
                 continue
             nbody = int(cvel.shape[1])
             nv = int(qvel.shape[1])
-            if nbody > 24 or nv > 24 or nv <= 0 or has_sleep:
+            if nbody > 40 or nv > 40 or nv <= 0 or has_sleep:
                 continue
             topo = _extract_shared_topo(bbst, bbr, nbranch, nbody)
             if topo is None:
@@ -14756,7 +17352,68 @@ def _plan_pass22_shared_tree_collapse(
                 rcvel = _read_array_desc(root_info.kernel_params, 0)
                 if rb is not None and int(rb.shape[0]) == nworld and int(rb.shape[1]) == 6 and rcvel is not None and rcvel.data == cvel.data:
                     has_root = True
-            fn_ptr = _compile_comvel_topo(device, runtime, has_root, has_sleep)
+            # Try level-parallel wave32 for wide trees when 1-thread/world wpw=16 overflows 32KB LDS
+            cv_lvl_done = False
+            if (
+                24 <= nbody <= 32
+                and (2 * 16 * (nv * 6 + nbody * 6 + nv) * 4 > 32768)
+                and os.environ.get("WARP_HIP_COMVEL_LEVEL_WAVE32", "1") != "0"
+            ):
+                d_map = {0: 0}
+                l_dict: dict[int, list[tuple[int, int]]] = {}
+                for b_i, p_i in zip(topo_bodies, topo_parents):
+                    d_b = d_map[p_i] + 1
+                    d_map[b_i] = d_b
+                    l_dict.setdefault(d_b, []).append((b_i, p_i))
+                nlv = max(l_dict.keys())
+                if 2 * (nbody - 1) >= 5 * nlv and max(len(v) for v in l_dict.values()) <= 32:
+                    lvl_smem = 4 * (nv * 6 + nbody * 6 + nv) * 4
+                    if lvl_smem <= 32768:
+                        fn_lvl = _compile_comvel_level_wave32(device, runtime, has_root, has_sleep)
+                        if fn_lvl:
+                            l_st = [0]
+                            l_b: list[int] = []
+                            l_p: list[int] = []
+                            for d_i in range(1, nlv + 1):
+                                for b_i, p_i in l_dict.get(d_i, ()):
+                                    l_b.append(b_i)
+                                    l_p.append(p_i)
+                                l_st.append(len(l_b))
+                            flat_lvl = np.array(l_b + l_p + l_st, dtype=np.int32).tobytes()
+                            dev_lvl = core.wp_hip_graph_alloc_sideband(ctypes.c_void_p(parent_graph), ctypes.c_size_t(len(flat_lvl)))
+                            if dev_lvl and _hip_memcpy_h2d(int(dev_lvl), flat_lvl):
+                                args_lvl = _ComvelTopoArgs(
+                                    nworld=nworld, ntopo=nlv, nbody=nbody, nv=nv, jt_free=cm["jt_free"], jt_ball=cm["jt_ball"],
+                                    has_root=1 if has_root else 0, has_sleep=0,
+                                    s0_qvel=int(qvel.strides[0]) // 4, s0_cdof=int(cdof.strides[0]) // 4,
+                                    s0_cvel=int(cvel.strides[0]) // 4, s0_cdofdot=int(cdofdot.strides[0]) // 4,
+                                    s0_awake=0, pad0=0,
+                                    topo_bodies=int(dev_lvl), topo_parents=int(dev_lvl) + len(l_b) * 4,
+                                    body_jntnum=int(bjnum.data), body_jntadr=int(bjadr.data),
+                                    body_dofadr=int(bdadr.data), body_treeid=int(btid.data), jnt_type=int(jtype.data),
+                                    qvel_in=int(qvel.data), cdof_in=int(cdof.data),
+                                    tree_awake_in=0, cvel_out=int(cvel.data), cdof_dot_out=int(cdofdot.data),
+                                )
+                                sz_l = ctypes.sizeof(_ComvelTopoArgs)
+                                hb_l = core.wp_hip_graph_alloc_host_params(ctypes.c_void_p(parent_graph), ctypes.c_size_t(16 + sz_l))
+                                if hb_l:
+                                    aa_l = int(hb_l) + 16
+                                    ctypes.memmove(aa_l, ctypes.byref(args_lvl), sz_l)
+                                    ctypes.c_uint64.from_address(int(hb_l)).value = aa_l
+                                    if _set_kernel_node_info(core, node, fn_lvl, ((nworld + 3) // 4, 1, 1), (128, 1, 1), lvl_smem, int(hb_l), ok_ret):
+                                        if has_root:
+                                            core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(root_info.node))
+                                            used_nodes.add(root_info.node)
+                                        used_nodes.add(node)
+                                        collapsed += 1
+                                        cv_lvl_done = True
+            if cv_lvl_done:
+                continue
+            wpw = 16 if (2 * 16 * (nv * 6 + nbody * 6 + nv) * 4 <= 32768) else 8
+            smem_bytes = 2 * wpw * (nv * 6 + nbody * 6 + nv) * 4
+            if smem_bytes > 32768:
+                continue
+            fn_ptr = _compile_comvel_topo(device, runtime, has_root, has_sleep, wpw)
             if not fn_ptr:
                 continue
             flat_tbl = np.array(topo_bodies + topo_parents, dtype=np.int32)
@@ -14785,8 +17442,7 @@ def _plan_pass22_shared_tree_collapse(
             arg_addr = int(host_buf) + 16
             ctypes.memmove(arg_addr, ctypes.byref(args_obj), args_size)
             ctypes.c_uint64.from_address(int(host_buf)).value = arg_addr
-            smem_bytes = 2 * 16 * (nv * 6 + nbody * 6 + nv) * 4
-            if _set_kernel_node_info(core, node, fn_ptr, ((nworld + 31) // 32, 1, 1), (64, 1, 1), smem_bytes, int(host_buf), ok_ret):
+            if _set_kernel_node_info(core, node, fn_ptr, ((nworld + 2 * wpw - 1) // (2 * wpw), 1, 1), (64, 1, 1), smem_bytes, int(host_buf), ok_ret):
                 if has_root:
                     core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(root_info.node))
                     used_nodes.add(root_info.node)
@@ -14818,12 +17474,12 @@ def _plan_pass22_shared_tree_collapse(
             flg_acc = bool(ctypes.c_uint8.from_address(flg_addr).value)
             nbody = int(cacc.shape[1])
             nv = int(qvel.shape[1])
-            if nbody > 24 or nv > 24 or nv <= 0:
+            if nbody > 40 or nv > 40 or nv <= 0:
                 continue
             topo = _extract_shared_topo(bbst, bbr, nbranch, nbody)
             if topo is None:
                 continue
-            topo_bodies, _ = topo
+            topo_bodies, topo_parents_c = topo
             if len(topo_bodies) != nbody - 1:
                 continue
             if any(d.strides[0] != 4 for d in (bpar, bdnum, bdadr)):
@@ -14846,7 +17502,66 @@ def _plan_pass22_shared_tree_collapse(
                 ):
                     has_world = True
                     w_grav = wg
-            fn_ptr = _compile_cacc_topo(device, runtime, flg_acc, has_world)
+            # Try level-parallel wave32 for wide trees when 1-thread/world wpw=16 overflows 32KB LDS
+            ca_lvl_done = False
+            if (
+                24 <= nbody <= 32
+                and (2 * 16 * (nv * 6 + nbody * 6 + nv) * 4 > 32768)
+                and os.environ.get("WARP_HIP_CACC_LEVEL_WAVE32", "1") != "0"
+            ):
+                d_map_c = {0: 0}
+                l_dict_c: dict[int, list[int]] = {}
+                for b_i, p_i in zip(topo_bodies, topo_parents_c):
+                    d_b = d_map_c[p_i] + 1
+                    d_map_c[b_i] = d_b
+                    l_dict_c.setdefault(d_b, []).append(b_i)
+                nlv_c = max(l_dict_c.keys())
+                if 2 * (nbody - 1) >= 5 * nlv_c and max(len(v) for v in l_dict_c.values()) <= 32:
+                    lvl_smem_c = 4 * ((2 if flg_acc else 1) * (nv * 6 + nv) + nbody * 6) * 4
+                    if lvl_smem_c <= 32768:
+                        fn_lvl_c = _compile_cacc_level_wave32(device, runtime, flg_acc, has_world)
+                        if fn_lvl_c:
+                            l_st_c = [0]
+                            l_b_c: list[int] = []
+                            for d_i in range(1, nlv_c + 1):
+                                l_b_c.extend(l_dict_c.get(d_i, ()))
+                                l_st_c.append(len(l_b_c))
+                            flat_lvl_c = np.array(l_st_c + l_b_c, dtype=np.int32).tobytes()
+                            dev_lvl_c = core.wp_hip_graph_alloc_sideband(ctypes.c_void_p(parent_graph), ctypes.c_size_t(len(flat_lvl_c)))
+                            if dev_lvl_c and _hip_memcpy_h2d(int(dev_lvl_c), flat_lvl_c):
+                                args_lvl_c = _CaccTopoArgs(
+                                    nworld=nworld, ntopo=nlv_c, nbody=nbody, nv=nv,
+                                    flg_acc=1 if flg_acc else 0, has_world=1 if has_world else 0,
+                                    grav_len=int(w_grav.shape[0]) if has_world else 0, pad0=0,
+                                    topo_bodies=int(dev_lvl_c), body_parentid=int(bpar.data),
+                                    body_dofnum=int(bdnum.data), body_dofadr=int(bdadr.data),
+                                    qvel_in=int(qvel.data), qacc_in=int(qacc.data),
+                                    cdof_in=int(cdof.data), cdof_dot_in=int(cdofdot.data),
+                                    gravity_in=int(w_grav.data) if has_world else 0, cacc_out=int(cacc.data),
+                                    s0_qvel=int(qvel.strides[0]) // 4, s0_qacc=int(qacc.strides[0]) // 4,
+                                    s0_cdof=int(cdof.strides[0]) // 4, s0_cdofdot=int(cdofdot.strides[0]) // 4,
+                                    s0_cacc=int(cacc.strides[0]) // 4, pad1=0,
+                                )
+                                sz_lc = ctypes.sizeof(_CaccTopoArgs)
+                                hb_lc = core.wp_hip_graph_alloc_host_params(ctypes.c_void_p(parent_graph), ctypes.c_size_t(16 + sz_lc))
+                                if hb_lc:
+                                    aa_lc = int(hb_lc) + 16
+                                    ctypes.memmove(aa_lc, ctypes.byref(args_lvl_c), sz_lc)
+                                    ctypes.c_uint64.from_address(int(hb_lc)).value = aa_lc
+                                    if _set_kernel_node_info(core, node, fn_lvl_c, ((nworld + 3) // 4, 1, 1), (128, 1, 1), lvl_smem_c, int(hb_lc), ok_ret):
+                                        if has_world:
+                                            core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(w_info.node))
+                                            used_nodes.add(w_info.node)
+                                        used_nodes.add(node)
+                                        collapsed += 1
+                                        ca_lvl_done = True
+            if ca_lvl_done:
+                continue
+            wpw = 16 if (2 * 16 * (nv * 6 + nbody * 6 + nv) * 4 <= 32768) else 8
+            smem_bytes = 2 * wpw * (nv * 6 + nbody * 6 + nv) * 4
+            if smem_bytes > 32768:
+                continue
+            fn_ptr = _compile_cacc_topo(device, runtime, flg_acc, has_world, wpw)
             if not fn_ptr:
                 continue
             tbl_bytes = np.array(topo_bodies, dtype=np.int32).tobytes()
@@ -14873,8 +17588,7 @@ def _plan_pass22_shared_tree_collapse(
             arg_addr = int(host_buf) + 16
             ctypes.memmove(arg_addr, ctypes.byref(args_obj), args_size)
             ctypes.c_uint64.from_address(int(host_buf)).value = arg_addr
-            smem_bytes = 2 * 16 * (nv * 6 + nbody * 6 + nv) * 4
-            if _set_kernel_node_info(core, node, fn_ptr, ((nworld + 31) // 32, 1, 1), (64, 1, 1), smem_bytes, int(host_buf), ok_ret):
+            if _set_kernel_node_info(core, node, fn_ptr, ((nworld + 2 * wpw - 1) // (2 * wpw), 1, 1), (64, 1, 1), smem_bytes, int(host_buf), ok_ret):
                 if has_world:
                     core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(w_info.node))
                     used_nodes.add(w_info.node)
@@ -15097,22 +17811,7 @@ class _DerivSmoothVelArgs(ctypes.Structure):
     ]
 
 
-def _compile_fused_deriv_smooth_vel(device, runtime, small_coal: bool) -> int | None:
-    """Compile fused deriv_smooth_vel kernel (Mode A: 16-worlds/wave32 coalesced for nC<=64; Mode B: 1-block/world LDS)."""
-    key = (device.ordinal, small_coal)
-    cached = _FUSED_DERIV_SMOOTH_CACHE.get(key)
-    if cached is not None:
-        return cached[1]
-
-    import hashlib  # noqa: PLC0415
-    import warp as wp  # noqa: PLC0415
-
-    cache_dir = wp.config.kernel_cache_dir
-    if not cache_dir:
-        return None
-
-    kernel_name = f"hip_fused_deriv_smooth_vel_{'coal16' if small_coal else 'blk128'}"
-    header = """#include <hip/hip_runtime.h>
+_DERIV_SMOOTH_VEL_HEADER = """#include <hip/hip_runtime.h>
 #include <stdint.h>
 
 struct DerivSmoothVelArgs {
@@ -15226,6 +17925,24 @@ __device__ __forceinline__ float _compute_dof_damp_deriv(const DerivSmoothVelArg
     return damping + 2.0f * dp0 * v + 3.0f * dp1 * v * v;
 }
 """
+
+
+def _compile_fused_deriv_smooth_vel(device, runtime, small_coal: bool) -> int | None:
+    """Compile fused deriv_smooth_vel kernel (Mode A: 16-worlds/wave32 coalesced for nC<=64; Mode B: 1-block/world LDS)."""
+    key = (device.ordinal, small_coal)
+    cached = _FUSED_DERIV_SMOOTH_CACHE.get(key)
+    if cached is not None:
+        return cached[1]
+
+    import hashlib  # noqa: PLC0415
+    import warp as wp  # noqa: PLC0415
+
+    cache_dir = wp.config.kernel_cache_dir
+    if not cache_dir:
+        return None
+
+    kernel_name = f"hip_fused_deriv_smooth_vel_{'coal16' if small_coal else 'blk128'}"
+    header = _DERIV_SMOOTH_VEL_HEADER
     if small_coal:
         body = f"""
 // Mode A: 16 worlds per wave32, 4 waves = 64 worlds per 128-thread block, 100% coalesced M read & qDeriv write, 0 atomics
@@ -16403,6 +19120,1097 @@ extern "C" __launch_bounds__({blk_size}) __global__ void {kernel_name}(ComPosCam
     return fn_int
 
 
+_FUSED_KIN2_COMPOS_CACHE: dict[tuple, tuple[int, int]] = {}
+_FUSED_FULL_KIN_CACHE: dict[tuple, tuple[int, int]] = {}
+
+
+class _Kin2ComPosArgs(ctypes.Structure):
+    _fields_ = [
+        ("nworld", ctypes.c_int32), ("nbody", ctypes.c_int32), ("njnt", ctypes.c_int32),
+        ("ngeom", ctypes.c_int32), ("nsite", ctypes.c_int32), ("ncam", ctypes.c_int32), ("nlight", ctypes.c_int32),
+        ("jt_free", ctypes.c_int32), ("jt_ball", ctypes.c_int32), ("jt_slide", ctypes.c_int32), ("jt_hinge", ctypes.c_int32),
+        ("cl_track", ctypes.c_int32), ("cl_trackcom", ctypes.c_int32), ("cl_targetbody", ctypes.c_int32), ("cl_targetbodycom", ctypes.c_int32),
+        ("bipos_len", ctypes.c_int32), ("biquat_len", ctypes.c_int32),
+        ("gpos_len", ctypes.c_int32), ("gquat_len", ctypes.c_int32),
+        ("spos_len", ctypes.c_int32), ("squat_len", ctypes.c_int32),
+        ("bmass_len", ctypes.c_int32), ("bsmass_len", ctypes.c_int32), ("binert_len", ctypes.c_int32),
+        ("s0_bipos", ctypes.c_int32), ("s0_biquat", ctypes.c_int32),
+        ("s0_xpos", ctypes.c_int32), ("s0_xquat", ctypes.c_int32),
+        ("s0_xipos", ctypes.c_int32), ("s0_xiquat", ctypes.c_int32),
+        ("s0_gpos", ctypes.c_int32), ("s0_gquat", ctypes.c_int32),
+        ("s0_gxpos", ctypes.c_int32), ("s0_gxquat", ctypes.c_int32),
+        ("s0_spos", ctypes.c_int32), ("s0_squat", ctypes.c_int32),
+        ("s0_sxpos", ctypes.c_int32), ("s0_sxquat", ctypes.c_int32),
+        ("s0_bmass", ctypes.c_int32), ("s0_bsmass", ctypes.c_int32), ("s0_binert", ctypes.c_int32),
+        ("s0_scom", ctypes.c_int32), ("s0_cinert", ctypes.c_int32),
+        ("s0_xanc", ctypes.c_int32), ("s0_xax", ctypes.c_int32), ("s0_cdof", ctypes.c_int32),
+        ("cpos_len", ctypes.c_int32), ("cquat_len", ctypes.c_int32), ("cposcom0_len", ctypes.c_int32), ("cpos0_len", ctypes.c_int32), ("cmat0_len", ctypes.c_int32),
+        ("s0_cpos", ctypes.c_int32), ("s0_cquat", ctypes.c_int32), ("s0_cposcom0", ctypes.c_int32), ("s0_cpos0", ctypes.c_int32), ("s0_cmat0", ctypes.c_int32),
+        ("s0_cxpos", ctypes.c_int32), ("s0_cxmat", ctypes.c_int32),
+        ("lpos_len", ctypes.c_int32), ("ldir_len", ctypes.c_int32), ("lposcom0_len", ctypes.c_int32), ("lpos0_len", ctypes.c_int32), ("ldir0_len", ctypes.c_int32),
+        ("s0_lpos", ctypes.c_int32), ("s0_ldir", ctypes.c_int32), ("s0_lposcom0", ctypes.c_int32), ("s0_lpos0", ctypes.c_int32), ("s0_ldir0", ctypes.c_int32),
+        ("s0_lxpos", ctypes.c_int32), ("s0_lxdir", ctypes.c_int32),
+        # Pointers
+        ("body_ipos", ctypes.c_uint64), ("body_iquat", ctypes.c_uint64),
+        ("xpos_in", ctypes.c_uint64), ("xquat_in", ctypes.c_uint64),
+        ("xipos_out", ctypes.c_uint64), ("xiquat_out", ctypes.c_uint64),
+        ("body_rootid", ctypes.c_uint64), ("body_weldid", ctypes.c_uint64), ("body_mocapid", ctypes.c_uint64),
+        ("geom_bodyid", ctypes.c_uint64), ("geom_pos", ctypes.c_uint64), ("geom_quat", ctypes.c_uint64),
+        ("geom_xpos_out", ctypes.c_uint64), ("geom_xquat_out", ctypes.c_uint64),
+        ("site_bodyid", ctypes.c_uint64), ("site_pos", ctypes.c_uint64), ("site_quat", ctypes.c_uint64),
+        ("site_xpos_out", ctypes.c_uint64), ("site_xquat_out", ctypes.c_uint64),
+        ("body_mass", ctypes.c_uint64), ("body_subtreemass", ctypes.c_uint64), ("body_subtreenum", ctypes.c_uint64),
+        ("body_inertia", ctypes.c_uint64), ("subtree_com_out", ctypes.c_uint64), ("cinert_out", ctypes.c_uint64),
+        ("jnt_type", ctypes.c_uint64), ("jnt_dofadr", ctypes.c_uint64), ("jnt_bodyid", ctypes.c_uint64),
+        ("xanchor_in", ctypes.c_uint64), ("xaxis_in", ctypes.c_uint64), ("cdof_out", ctypes.c_uint64),
+        ("cam_mode", ctypes.c_uint64), ("cam_bodyid", ctypes.c_uint64), ("cam_targetbodyid", ctypes.c_uint64),
+        ("cam_pos", ctypes.c_uint64), ("cam_quat", ctypes.c_uint64), ("cam_poscom0", ctypes.c_uint64),
+        ("cam_pos0", ctypes.c_uint64), ("cam_mat0", ctypes.c_uint64), ("cam_xpos_out", ctypes.c_uint64), ("cam_xmat_out", ctypes.c_uint64),
+        ("light_mode", ctypes.c_uint64), ("light_bodyid", ctypes.c_uint64), ("light_targetbodyid", ctypes.c_uint64),
+        ("light_pos", ctypes.c_uint64), ("light_dir", ctypes.c_uint64), ("light_poscom0", ctypes.c_uint64),
+        ("light_pos0", ctypes.c_uint64), ("light_dir0", ctypes.c_uint64), ("light_xpos_out", ctypes.c_uint64), ("light_xdir_out", ctypes.c_uint64),
+    ]
+
+
+def _compile_fused_kin2_compos(device, runtime, has_site: bool, has_cam: bool, has_light: bool, lanes: int = 32) -> int | None:
+    key = (device.ordinal, has_site, has_cam, has_light, lanes)
+    cached = _FUSED_KIN2_COMPOS_CACHE.get(key)
+    if cached is not None:
+        return cached[1]
+
+    import hashlib  # noqa: PLC0415
+    import warp as wp  # noqa: PLC0415
+
+    cache_dir = wp.config.kernel_cache_dir
+    if not cache_dir:
+        return None
+
+    blk_sz = 64 if lanes == 16 else 128
+    wpb = blk_sz // lanes
+    shift = 4 if lanes == 16 else (5 if lanes == 32 else 6)
+    mask = lanes - 1
+    sync_stmt = "__builtin_amdgcn_wave_barrier();" if lanes <= 32 else "__syncthreads();"
+    kernel_name = f"hip_fused_kin2_compos_s{int(has_site)}_c{int(has_cam)}_l{int(has_light)}_w{lanes}_b{blk_sz}"
+    src = f"""#include <hip/hip_runtime.h>
+#include <stdint.h>
+
+struct Kin2ComPosArgs {{
+    int nworld, nbody, njnt, ngeom, nsite, ncam, nlight;
+    int jt_free, jt_ball, jt_slide, jt_hinge;
+    int cl_track, cl_trackcom, cl_targetbody, cl_targetbodycom;
+    int bipos_len, biquat_len, gpos_len, gquat_len, spos_len, squat_len;
+    int bmass_len, bsmass_len, binert_len;
+    int s0_bipos, s0_biquat, s0_xpos, s0_xquat, s0_xipos, s0_xiquat;
+    int s0_gpos, s0_gquat, s0_gxpos, s0_gxquat, s0_spos, s0_squat, s0_sxpos, s0_sxquat;
+    int s0_bmass, s0_bsmass, s0_binert, s0_scom, s0_cinert, s0_xanc, s0_xax, s0_cdof;
+    int cpos_len, cquat_len, cposcom0_len, cpos0_len, cmat0_len;
+    int s0_cpos, s0_cquat, s0_cposcom0, s0_cpos0, s0_cmat0, s0_cxpos, s0_cxmat;
+    int lpos_len, ldir_len, lposcom0_len, lpos0_len, ldir0_len;
+    int s0_lpos, s0_ldir, s0_lposcom0, s0_lpos0, s0_ldir0, s0_lxpos, s0_lxdir;
+    uint64_t body_ipos, body_iquat, xpos_in, xquat_in, xipos_out, xiquat_out;
+    uint64_t body_rootid, body_weldid, body_mocapid;
+    uint64_t geom_bodyid, geom_pos, geom_quat, geom_xpos_out, geom_xquat_out;
+    uint64_t site_bodyid, site_pos, site_quat, site_xpos_out, site_xquat_out;
+    uint64_t body_mass, body_subtreemass, body_subtreenum, body_inertia, subtree_com_out, cinert_out;
+    uint64_t jnt_type, jnt_dofadr, jnt_bodyid, xanchor_in, xaxis_in, cdof_out;
+    uint64_t cam_mode, cam_bodyid, cam_targetbodyid, cam_pos, cam_quat, cam_poscom0, cam_pos0, cam_mat0, cam_xpos_out, cam_xmat_out;
+    uint64_t light_mode, light_bodyid, light_targetbodyid, light_pos, light_dir, light_poscom0, light_pos0, light_dir0, light_xpos_out, light_xdir_out;
+}};
+
+__device__ __forceinline__ void _quat_to_mat33(float4 q, float m[9]) {{
+    const float w = q.x, x = q.y, y = q.z, z = q.w;
+    const float xx = x * x, yy = y * y, zz = z * z;
+    const float xy = x * y, xz = x * z, yz = y * z;
+    const float wx = w * x, wy = w * y, wz = w * z;
+    m[0] = 1.0f - 2.0f * (yy + zz); m[1] = 2.0f * (xy - wz); m[2] = 2.0f * (xz + wy);
+    m[3] = 2.0f * (xy + wz); m[4] = 1.0f - 2.0f * (xx + zz); m[5] = 2.0f * (yz - wx);
+    m[6] = 2.0f * (xz - wy); m[7] = 2.0f * (yz + wx); m[8] = 1.0f - 2.0f * (xx + yy);
+}}
+
+__device__ __forceinline__ void _rot_vec_q(float vx, float vy, float vz, float4 q, float& ox, float& oy, float& oz) {{
+    const float dot_uv = q.y * vx + q.z * vy + q.w * vz;
+    const float dot_uu = q.y * q.y + q.z * q.z + q.w * q.w;
+    const float s2_uu = q.x * q.x - dot_uu;
+    const float cx = q.z * vz - q.w * vy;
+    const float cy = q.w * vx - q.y * vz;
+    const float cz = q.y * vy - q.z * vx;
+    ox = 2.0f * (dot_uv * q.y + q.x * cx) + s2_uu * vx;
+    oy = 2.0f * (dot_uv * q.z + q.x * cy) + s2_uu * vy;
+    oz = 2.0f * (dot_uv * q.w + q.x * cz) + s2_uu * vz;
+}}
+
+__device__ __forceinline__ float4 _mul_q(float4 a, float4 b) {{
+    return make_float4(
+        a.x * b.x - a.y * b.y - a.z * b.z - a.w * b.w,
+        a.x * b.y + a.y * b.x + a.z * b.w - a.w * b.z,
+        a.x * b.z - a.y * b.w + a.z * b.x + a.w * b.y,
+        a.x * b.w + a.y * b.z - a.z * b.y + a.w * b.x
+    );
+}}
+
+__device__ __forceinline__ void _norm3(float& x, float& y, float& z) {{
+    const float l = sqrtf(x * x + y * y + z * z);
+    if (l < 1.0e-15f) {{ x = 1.0f; y = 0.0f; z = 0.0f; }}
+    else {{ const float inv = 1.0f / l; x *= inv; y *= inv; z *= inv; }}
+}}
+
+extern "C" __launch_bounds__({blk_sz}) __global__ void {kernel_name}(Kin2ComPosArgs a)
+{{
+    const int sub = static_cast<int>(threadIdx.x >> {shift});
+    const int tid = static_cast<int>(threadIdx.x & {mask}u);
+    const int w = static_cast<int>(blockIdx.x * {wpb}u + sub);
+    const bool valid_w = (w < a.nworld);
+    const int nbody = a.nbody;
+
+    extern __shared__ float smem[];
+    const int pos_f = (nbody * 3 + 3) & ~3;
+    const int per_w = (pos_f + nbody * 4 + nbody * 6 + ((nbody + 3) >> 2) + 3) & ~3;
+    float* __restrict__ s_xpos = smem + sub * per_w;
+    float4* __restrict__ s_xquat = reinterpret_cast<float4*>(s_xpos + pos_f);
+    float* __restrict__ s_xipos = reinterpret_cast<float*>(s_xquat + nbody);
+    float* __restrict__ s_scom = s_xipos + nbody * 3;
+    uint8_t* __restrict__ s_static = reinterpret_cast<uint8_t*>(s_scom + nbody * 3);
+
+    const int* __restrict__ body_rootid = reinterpret_cast<const int*>(a.body_rootid);
+    float4 xiq_reg = make_float4(1.0f, 0.0f, 0.0f, 0.0f);
+
+    // Phase 1: _compute_body_inertial_frames + populate LDS s_xpos, s_xquat, s_xipos, s_static
+    if (valid_w && tid < nbody) {{
+        const float* __restrict__ xpos_w = reinterpret_cast<const float*>(a.xpos_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_xpos);
+        const float4* __restrict__ xquat_w = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(a.xquat_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_xquat));
+        const float* __restrict__ bipos_w = reinterpret_cast<const float*>(a.body_ipos) + static_cast<size_t>((a.bipos_len > 1) ? (w % a.bipos_len) : 0) * static_cast<size_t>(a.s0_bipos);
+        const float4* __restrict__ biquat_w = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(a.body_iquat) + static_cast<size_t>((a.biquat_len > 1) ? (w % a.biquat_len) : 0) * static_cast<size_t>(a.s0_biquat));
+        const float px = xpos_w[tid * 3 + 0], py = xpos_w[tid * 3 + 1], pz = xpos_w[tid * 3 + 2];
+        const float4 xq = xquat_w[tid];
+        s_xpos[tid * 3 + 0] = px; s_xpos[tid * 3 + 1] = py; s_xpos[tid * 3 + 2] = pz;
+        s_xquat[tid] = xq;
+        s_static[tid] = (reinterpret_cast<const int*>(a.body_weldid)[tid] == 0 && reinterpret_cast<const int*>(a.body_mocapid)[body_rootid[tid]] == -1) ? 1u : 0u;
+        float rx, ry, rz;
+        _rot_vec_q(bipos_w[tid * 3 + 0], bipos_w[tid * 3 + 1], bipos_w[tid * 3 + 2], xq, rx, ry, rz);
+        const float ox = px + rx, oy = py + ry, oz = pz + rz;
+        xiq_reg = _mul_q(xq, biquat_w[tid]);
+        s_xipos[tid * 3 + 0] = ox; s_xipos[tid * 3 + 1] = oy; s_xipos[tid * 3 + 2] = oz;
+        float* __restrict__ xipos_w = reinterpret_cast<float*>(a.xipos_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_xipos);
+        float4* __restrict__ xiquat_w = reinterpret_cast<float4*>(reinterpret_cast<float*>(a.xiquat_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_xiquat));
+        xipos_w[tid * 3 + 0] = ox; xipos_w[tid * 3 + 1] = oy; xipos_w[tid * 3 + 2] = oz;
+        xiquat_w[tid] = xiq_reg;
+    }}
+    {sync_stmt}
+
+    // Phase 2: _subtree_com (bodyid > 0)
+    const float* __restrict__ bmass_w = valid_w ? (reinterpret_cast<const float*>(a.body_mass) + static_cast<size_t>((a.bmass_len > 1) ? (w % a.bmass_len) : 0) * static_cast<size_t>(a.s0_bmass)) : nullptr;
+    const float* __restrict__ bsmass_w = valid_w ? (reinterpret_cast<const float*>(a.body_subtreemass) + static_cast<size_t>((a.bsmass_len > 1) ? (w % a.bsmass_len) : 0) * static_cast<size_t>(a.s0_bsmass)) : nullptr;
+    const int* __restrict__ bsubnum = reinterpret_cast<const int*>(a.body_subtreenum);
+    float* __restrict__ scom_out_w = valid_w ? (reinterpret_cast<float*>(a.subtree_com_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_scom)) : nullptr;
+
+    if (valid_w && tid > 0 && tid < nbody) {{
+        float cx = 0.0f, cy = 0.0f, cz = 0.0f;
+        const int end = tid + bsubnum[tid];
+        for (int j = tid; j < end; ++j) {{
+            const float m = bmass_w[j];
+            cx += s_xipos[j * 3 + 0] * m;
+            cy += s_xipos[j * 3 + 1] * m;
+            cz += s_xipos[j * 3 + 2] * m;
+        }}
+        const float sm = bsmass_w[tid];
+        if (sm < 1.0e-15f) {{
+            cx = s_xipos[tid * 3 + 0]; cy = s_xipos[tid * 3 + 1]; cz = s_xipos[tid * 3 + 2];
+        }} else {{
+            const float inv = 1.0f / sm;
+            cx *= inv; cy *= inv; cz *= inv;
+        }}
+        s_scom[tid * 3 + 0] = cx; s_scom[tid * 3 + 1] = cy; s_scom[tid * 3 + 2] = cz;
+        scom_out_w[tid * 3 + 0] = cx; scom_out_w[tid * 3 + 1] = cy; scom_out_w[tid * 3 + 2] = cz;
+    }}
+    {sync_stmt}
+
+    // Phase 3: _subtree_com_world (bodyid == 0)
+    if (valid_w && tid == 0) {{
+        const float m0 = bmass_w[0];
+        float cx = s_xipos[0] * m0, cy = s_xipos[1] * m0, cz = s_xipos[2] * m0;
+        int rootid = 1;
+        while (rootid < nbody) {{
+            const float sm = bsmass_w[rootid];
+            cx += s_scom[rootid * 3 + 0] * sm;
+            cy += s_scom[rootid * 3 + 1] * sm;
+            cz += s_scom[rootid * 3 + 2] * sm;
+            const int sn = bsubnum[rootid];
+            if (sn <= 0) break;
+            rootid += sn;
+        }}
+        const float sm0 = bsmass_w[0];
+        if (sm0 < 1.0e-15f) {{ cx = s_xipos[0]; cy = s_xipos[1]; cz = s_xipos[2]; }}
+        else {{ const float inv = 1.0f / sm0; cx *= inv; cy *= inv; cz *= inv; }}
+        s_scom[0] = cx; s_scom[1] = cy; s_scom[2] = cz;
+        scom_out_w[0] = cx; scom_out_w[1] = cy; scom_out_w[2] = cz;
+    }}
+    {sync_stmt}
+    if (!valid_w) return;
+
+    // Phase 4: _cinert (using register xiq_reg & LDS s_xipos/s_scom)
+    if (tid < nbody) {{
+        float R[9];
+        _quat_to_mat33(xiq_reg, R);
+        const float* __restrict__ binert_w = reinterpret_cast<const float*>(a.body_inertia) + static_cast<size_t>((a.binert_len > 1) ? (w % a.binert_len) : 0) * static_cast<size_t>(a.s0_binert);
+        const float ix = binert_w[tid * 3 + 0], iy = binert_w[tid * 3 + 1], iz = binert_w[tid * 3 + 2];
+        const float mass = bmass_w[tid];
+        const int rid = body_rootid[tid];
+        const float dx = s_xipos[tid * 3 + 0] - s_scom[rid * 3 + 0];
+        const float dy = s_xipos[tid * 3 + 1] - s_scom[rid * 3 + 1];
+        const float dz = s_xipos[tid * 3 + 2] - s_scom[rid * 3 + 2];
+        const float r00 = R[0] * ix, r01 = R[1] * iy, r02 = R[2] * iz;
+        const float r10 = R[3] * ix, r11 = R[4] * iy, r12 = R[5] * iz;
+        const float r20 = R[6] * ix, r21 = R[7] * iy, r22 = R[8] * iz;
+        float* __restrict__ ci = reinterpret_cast<float*>(a.cinert_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cinert) + tid * 10;
+        ci[0] = (r00 * R[0] + r01 * R[1] + r02 * R[2]) + mass * (dy * dy + dz * dz);
+        ci[1] = (r10 * R[3] + r11 * R[4] + r12 * R[5]) + mass * (dx * dx + dz * dz);
+        ci[2] = (r20 * R[6] + r21 * R[7] + r22 * R[8]) + mass * (dx * dx + dy * dy);
+        ci[3] = (r00 * R[3] + r01 * R[4] + r02 * R[5]) - mass * dx * dy;
+        ci[4] = (r00 * R[6] + r01 * R[7] + r02 * R[8]) - mass * dx * dz;
+        ci[5] = (r10 * R[6] + r11 * R[7] + r12 * R[8]) - mass * dy * dz;
+        ci[6] = mass * dx; ci[7] = mass * dy; ci[8] = mass * dz; ci[9] = mass;
+    }}
+
+    // Phase 5: _cdof (using LDS s_xquat & s_scom)
+    if (tid < a.njnt) {{
+        const int bodyid = reinterpret_cast<const int*>(a.jnt_bodyid)[tid];
+        const int dofid = reinterpret_cast<const int*>(a.jnt_dofadr)[tid];
+        const int jt = reinterpret_cast<const int*>(a.jnt_type)[tid];
+        const int rid = body_rootid[bodyid];
+        const float* __restrict__ xanc_w = reinterpret_cast<const float*>(a.xanchor_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_xanc);
+        const float* __restrict__ xax_w = reinterpret_cast<const float*>(a.xaxis_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_xax);
+        const float ox = s_scom[rid * 3 + 0] - xanc_w[tid * 3 + 0];
+        const float oy = s_scom[rid * 3 + 1] - xanc_w[tid * 3 + 1];
+        const float oz = s_scom[rid * 3 + 2] - xanc_w[tid * 3 + 2];
+        float* __restrict__ cdof_w = reinterpret_cast<float*>(a.cdof_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cdof);
+        if (jt == a.jt_hinge) {{
+            const float ax = xax_w[tid * 3 + 0], ay = xax_w[tid * 3 + 1], az = xax_w[tid * 3 + 2];
+            float* __restrict__ d = cdof_w + dofid * 6;
+            d[0] = ax; d[1] = ay; d[2] = az;
+            d[3] = ay * oz - az * oy; d[4] = az * ox - ax * oz; d[5] = ax * oy - ay * ox;
+        }} else if (jt == a.jt_slide) {{
+            const float ax = xax_w[tid * 3 + 0], ay = xax_w[tid * 3 + 1], az = xax_w[tid * 3 + 2];
+            float* __restrict__ d = cdof_w + dofid * 6;
+            d[0] = 0.0f; d[1] = 0.0f; d[2] = 0.0f; d[3] = ax; d[4] = ay; d[5] = az;
+        }} else if (jt == a.jt_free || jt == a.jt_ball) {{
+            float R[9];
+            _quat_to_mat33(s_xquat[bodyid], R);
+            int base = dofid;
+            if (jt == a.jt_free) {{
+                float* __restrict__ d0 = cdof_w + (dofid + 0) * 6;
+                d0[0] = 0.0f; d0[1] = 0.0f; d0[2] = 0.0f; d0[3] = 1.0f; d0[4] = 0.0f; d0[5] = 0.0f;
+                float* __restrict__ d1 = cdof_w + (dofid + 1) * 6;
+                d1[0] = 0.0f; d1[1] = 0.0f; d1[2] = 0.0f; d1[3] = 0.0f; d1[4] = 1.0f; d1[5] = 0.0f;
+                float* __restrict__ d2 = cdof_w + (dofid + 2) * 6;
+                d2[0] = 0.0f; d2[1] = 0.0f; d2[2] = 0.0f; d2[3] = 0.0f; d2[4] = 0.0f; d2[5] = 1.0f;
+                base = dofid + 3;
+            }}
+            for (int c = 0; c < 3; ++c) {{
+                const float rx = R[0 * 3 + c], ry = R[1 * 3 + c], rz = R[2 * 3 + c];
+                float* __restrict__ dc = cdof_w + (base + c) * 6;
+                dc[0] = rx; dc[1] = ry; dc[2] = rz;
+                dc[3] = ry * oz - rz * oy; dc[4] = rz * ox - rx * oz; dc[5] = rx * oy - ry * ox;
+            }}
+        }}
+    }}
+
+    // Phase 6: _geom_local_to_global [+ _site_local_to_global] (using LDS s_xpos, s_xquat, s_static)
+    {{
+        const float* __restrict__ gpos_w = reinterpret_cast<const float*>(a.geom_pos) + static_cast<size_t>((a.gpos_len > 1) ? (w % a.gpos_len) : 0) * static_cast<size_t>(a.s0_gpos);
+        const float4* __restrict__ gquat_w = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(a.geom_quat) + static_cast<size_t>((a.gquat_len > 1) ? (w % a.gquat_len) : 0) * static_cast<size_t>(a.s0_gquat));
+        float* __restrict__ gxpos_w = reinterpret_cast<float*>(a.geom_xpos_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_gxpos);
+        float4* __restrict__ gxquat_w = reinterpret_cast<float4*>(reinterpret_cast<float*>(a.geom_xquat_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_gxquat));
+        const int* __restrict__ gbid = reinterpret_cast<const int*>(a.geom_bodyid);
+        for (int g = tid; g < a.ngeom; g += {lanes}) {{
+            const int b = gbid[g];
+            if (!s_static[b]) {{
+                const float4 xq = s_xquat[b];
+                float rx, ry, rz;
+                _rot_vec_q(gpos_w[g * 3 + 0], gpos_w[g * 3 + 1], gpos_w[g * 3 + 2], xq, rx, ry, rz);
+                gxpos_w[g * 3 + 0] = s_xpos[b * 3 + 0] + rx;
+                gxpos_w[g * 3 + 1] = s_xpos[b * 3 + 1] + ry;
+                gxpos_w[g * 3 + 2] = s_xpos[b * 3 + 2] + rz;
+                gxquat_w[g] = _mul_q(xq, gquat_w[g]);
+            }}
+        }}
+    }}
+
+    if constexpr ({1 if has_site else 0}) {{
+        const float* __restrict__ spos_w = reinterpret_cast<const float*>(a.site_pos) + static_cast<size_t>((a.spos_len > 1) ? (w % a.spos_len) : 0) * static_cast<size_t>(a.s0_spos);
+        const float4* __restrict__ squat_w = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(a.site_quat) + static_cast<size_t>((a.squat_len > 1) ? (w % a.squat_len) : 0) * static_cast<size_t>(a.s0_squat));
+        float* __restrict__ sxpos_w = reinterpret_cast<float*>(a.site_xpos_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_sxpos);
+        float4* __restrict__ sxquat_w = reinterpret_cast<float4*>(reinterpret_cast<float*>(a.site_xquat_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_sxquat));
+        const int* __restrict__ sbid = reinterpret_cast<const int*>(a.site_bodyid);
+        for (int s = tid; s < a.nsite; s += {lanes}) {{
+            const int b = sbid[s];
+            const float4 xq = s_xquat[b];
+            float rx, ry, rz;
+            _rot_vec_q(spos_w[s * 3 + 0], spos_w[s * 3 + 1], spos_w[s * 3 + 2], xq, rx, ry, rz);
+            sxpos_w[s * 3 + 0] = s_xpos[b * 3 + 0] + rx;
+            sxpos_w[s * 3 + 1] = s_xpos[b * 3 + 1] + ry;
+            sxpos_w[s * 3 + 2] = s_xpos[b * 3 + 2] + rz;
+            sxquat_w[s] = _mul_q(xq, squat_w[s]);
+        }}
+    }}
+
+    if constexpr ({1 if has_cam else 0}) {{
+        if (tid < a.ncam) {{
+            const int cmode = reinterpret_cast<const int*>(a.cam_mode)[tid];
+            const int bid = reinterpret_cast<const int*>(a.cam_bodyid)[tid];
+            const int tbid = reinterpret_cast<const int*>(a.cam_targetbodyid)[tid];
+            const float* __restrict__ cpos_w = reinterpret_cast<const float*>(a.cam_pos) + static_cast<size_t>((a.cpos_len > 1) ? (w % a.cpos_len) : 0) * static_cast<size_t>(a.s0_cpos);
+            const float4* __restrict__ cquat_w = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(a.cam_quat) + static_cast<size_t>((a.cquat_len > 1) ? (w % a.cquat_len) : 0) * static_cast<size_t>(a.s0_cquat));
+            float* __restrict__ cxpos_o = reinterpret_cast<float*>(a.cam_xpos_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cxpos) + tid * 3;
+            float* __restrict__ cxmat_o = reinterpret_cast<float*>(a.cam_xmat_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cxmat) + tid * 9;
+            const bool is_tgt = (cmode == a.cl_targetbody || cmode == a.cl_targetbodycom);
+            if ((is_tgt && tbid < 0) || (!is_tgt && cmode != a.cl_track && cmode != a.cl_trackcom)) {{
+                const float4 xq = s_xquat[bid];
+                float rx, ry, rz;
+                _rot_vec_q(cpos_w[tid * 3 + 0], cpos_w[tid * 3 + 1], cpos_w[tid * 3 + 2], xq, rx, ry, rz);
+                cxpos_o[0] = s_xpos[bid * 3 + 0] + rx; cxpos_o[1] = s_xpos[bid * 3 + 1] + ry; cxpos_o[2] = s_xpos[bid * 3 + 2] + rz;
+                float m[9];
+                _quat_to_mat33(_mul_q(xq, cquat_w[tid]), m);
+                for (int k = 0; k < 9; ++k) cxmat_o[k] = m[k];
+            }} else if (cmode == a.cl_track) {{
+                const float* __restrict__ cm0 = reinterpret_cast<const float*>(a.cam_mat0) + static_cast<size_t>((a.cmat0_len > 1) ? (w % a.cmat0_len) : 0) * static_cast<size_t>(a.s0_cmat0) + tid * 9;
+                const float* __restrict__ cp0 = reinterpret_cast<const float*>(a.cam_pos0) + static_cast<size_t>((a.cpos0_len > 1) ? (w % a.cpos0_len) : 0) * static_cast<size_t>(a.s0_cpos0) + tid * 3;
+                for (int k = 0; k < 9; ++k) cxmat_o[k] = cm0[k];
+                cxpos_o[0] = s_xpos[bid * 3 + 0] + cp0[0]; cxpos_o[1] = s_xpos[bid * 3 + 1] + cp0[1]; cxpos_o[2] = s_xpos[bid * 3 + 2] + cp0[2];
+            }} else if (cmode == a.cl_trackcom) {{
+                const float* __restrict__ cm0 = reinterpret_cast<const float*>(a.cam_mat0) + static_cast<size_t>((a.cmat0_len > 1) ? (w % a.cmat0_len) : 0) * static_cast<size_t>(a.s0_cmat0) + tid * 9;
+                const float* __restrict__ cpc0 = reinterpret_cast<const float*>(a.cam_poscom0) + static_cast<size_t>((a.cposcom0_len > 1) ? (w % a.cposcom0_len) : 0) * static_cast<size_t>(a.s0_cposcom0) + tid * 3;
+                for (int k = 0; k < 9; ++k) cxmat_o[k] = cm0[k];
+                cxpos_o[0] = s_scom[bid * 3 + 0] + cpc0[0]; cxpos_o[1] = s_scom[bid * 3 + 1] + cpc0[1]; cxpos_o[2] = s_scom[bid * 3 + 2] + cpc0[2];
+            }} else {{
+                const float4 xq = s_xquat[bid];
+                float rx, ry, rz;
+                _rot_vec_q(cpos_w[tid * 3 + 0], cpos_w[tid * 3 + 1], cpos_w[tid * 3 + 2], xq, rx, ry, rz);
+                const float cx = s_xpos[bid * 3 + 0] + rx, cy = s_xpos[bid * 3 + 1] + ry, cz = s_xpos[bid * 3 + 2] + rz;
+                cxpos_o[0] = cx; cxpos_o[1] = cy; cxpos_o[2] = cz;
+                const float* __restrict__ tp = (cmode == a.cl_targetbodycom) ? (s_scom + tbid * 3) : (s_xpos + tbid * 3);
+                float z0 = cx - tp[0], z1 = cy - tp[1], z2 = cz - tp[2];
+                _norm3(z0, z1, z2);
+                float x0 = -z1, x1 = z0, x2 = 0.0f;
+                _norm3(x0, x1, x2);
+                float y0 = z1 * x2 - z2 * x1, y1 = z2 * x0 - z0 * x2, y2 = z0 * x1 - z1 * x0;
+                _norm3(y0, y1, y2);
+                cxmat_o[0] = x0; cxmat_o[1] = y0; cxmat_o[2] = z0;
+                cxmat_o[3] = x1; cxmat_o[4] = y1; cxmat_o[5] = z1;
+                cxmat_o[6] = x2; cxmat_o[7] = y2; cxmat_o[8] = z2;
+            }}
+        }}
+    }}
+
+    if constexpr ({1 if has_light else 0}) {{
+        if (tid < a.nlight) {{
+            const int lmode = reinterpret_cast<const int*>(a.light_mode)[tid];
+            const int bid = reinterpret_cast<const int*>(a.light_bodyid)[tid];
+            const int tbid = reinterpret_cast<const int*>(a.light_targetbodyid)[tid];
+            const float* __restrict__ lpos_w = reinterpret_cast<const float*>(a.light_pos) + static_cast<size_t>((a.lpos_len > 1) ? (w % a.lpos_len) : 0) * static_cast<size_t>(a.s0_lpos);
+            const float* __restrict__ ldir_w = reinterpret_cast<const float*>(a.light_dir) + static_cast<size_t>((a.ldir_len > 1) ? (w % a.ldir_len) : 0) * static_cast<size_t>(a.s0_ldir);
+            float* __restrict__ lxpos_o = reinterpret_cast<float*>(a.light_xpos_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_lxpos) + tid * 3;
+            float* __restrict__ lxdir_o = reinterpret_cast<float*>(a.light_xdir_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_lxdir) + tid * 3;
+            const bool is_tgt = (lmode == a.cl_targetbody || lmode == a.cl_targetbodycom);
+            if (is_tgt && tbid < 0) {{
+                const float4 xq = s_xquat[bid];
+                float rx, ry, rz, dx, dy, dz;
+                _rot_vec_q(lpos_w[tid * 3 + 0], lpos_w[tid * 3 + 1], lpos_w[tid * 3 + 2], xq, rx, ry, rz);
+                _rot_vec_q(ldir_w[tid * 3 + 0], ldir_w[tid * 3 + 1], ldir_w[tid * 3 + 2], xq, dx, dy, dz);
+                lxpos_o[0] = s_xpos[bid * 3 + 0] + rx; lxpos_o[1] = s_xpos[bid * 3 + 1] + ry; lxpos_o[2] = s_xpos[bid * 3 + 2] + rz;
+                lxdir_o[0] = dx; lxdir_o[1] = dy; lxdir_o[2] = dz;
+            }} else {{
+                float dx, dy, dz;
+                if (lmode == a.cl_track) {{
+                    const float* __restrict__ ld0 = reinterpret_cast<const float*>(a.light_dir0) + static_cast<size_t>((a.ldir0_len > 1) ? (w % a.ldir0_len) : 0) * static_cast<size_t>(a.s0_ldir0) + tid * 3;
+                    const float* __restrict__ lp0 = reinterpret_cast<const float*>(a.light_pos0) + static_cast<size_t>((a.lpos0_len > 1) ? (w % a.lpos0_len) : 0) * static_cast<size_t>(a.s0_lpos0) + tid * 3;
+                    lxpos_o[0] = s_xpos[bid * 3 + 0] + lp0[0]; lxpos_o[1] = s_xpos[bid * 3 + 1] + lp0[1]; lxpos_o[2] = s_xpos[bid * 3 + 2] + lp0[2];
+                    dx = ld0[0]; dy = ld0[1]; dz = ld0[2];
+                }} else if (lmode == a.cl_trackcom) {{
+                    const float* __restrict__ ld0 = reinterpret_cast<const float*>(a.light_dir0) + static_cast<size_t>((a.ldir0_len > 1) ? (w % a.ldir0_len) : 0) * static_cast<size_t>(a.s0_ldir0) + tid * 3;
+                    const float* __restrict__ lpc0 = reinterpret_cast<const float*>(a.light_poscom0) + static_cast<size_t>((a.lposcom0_len > 1) ? (w % a.lposcom0_len) : 0) * static_cast<size_t>(a.s0_lposcom0) + tid * 3;
+                    lxpos_o[0] = s_scom[bid * 3 + 0] + lpc0[0]; lxpos_o[1] = s_scom[bid * 3 + 1] + lpc0[1]; lxpos_o[2] = s_scom[bid * 3 + 2] + lpc0[2];
+                    dx = ld0[0]; dy = ld0[1]; dz = ld0[2];
+                }} else if (is_tgt) {{
+                    const float4 xq = s_xquat[bid];
+                    float rx, ry, rz;
+                    _rot_vec_q(lpos_w[tid * 3 + 0], lpos_w[tid * 3 + 1], lpos_w[tid * 3 + 2], xq, rx, ry, rz);
+                    const float lx = s_xpos[bid * 3 + 0] + rx, ly = s_xpos[bid * 3 + 1] + ry, lz = s_xpos[bid * 3 + 2] + rz;
+                    lxpos_o[0] = lx; lxpos_o[1] = ly; lxpos_o[2] = lz;
+                    const float* __restrict__ tp = (lmode == a.cl_targetbodycom) ? (s_scom + tbid * 3) : (s_xpos + tbid * 3);
+                    dx = tp[0] - lx; dy = tp[1] - ly; dz = tp[2] - lz;
+                }} else {{
+                    const float4 xq = s_xquat[bid];
+                    float rx, ry, rz;
+                    _rot_vec_q(lpos_w[tid * 3 + 0], lpos_w[tid * 3 + 1], lpos_w[tid * 3 + 2], xq, rx, ry, rz);
+                    _rot_vec_q(ldir_w[tid * 3 + 0], ldir_w[tid * 3 + 1], ldir_w[tid * 3 + 2], xq, dx, dy, dz);
+                    lxpos_o[0] = s_xpos[bid * 3 + 0] + rx; lxpos_o[1] = s_xpos[bid * 3 + 1] + ry; lxpos_o[2] = s_xpos[bid * 3 + 2] + rz;
+                }}
+                _norm3(dx, dy, dz);
+                lxdir_o[0] = dx; lxdir_o[1] = dy; lxdir_o[2] = dz;
+            }}
+        }}
+    }}
+}}
+"""
+    h = hashlib.sha256(src.encode("utf-8")).hexdigest()[:16]
+    out_dir = os.path.join(cache_dir, f"hip_fused_kin2_compos_{h}")
+    os.makedirs(out_dir, exist_ok=True)
+    cu_path = os.path.join(out_dir, f"{kernel_name}.cu")
+    hsaco_path = os.path.join(out_dir, f"{kernel_name}.hsaco")
+
+    if not os.path.exists(hsaco_path):
+        tmp_cu = f"{cu_path}.tmp.{os.getpid()}"
+        with open(tmp_cu, "w", encoding="utf-8") as f:
+            f.write(src)
+        os.replace(tmp_cu, cu_path)
+        tmp_hsaco = f"{hsaco_path}.tmp.{os.getpid()}"
+        from warp._src import build as _wp_build  # noqa: PLC0415
+
+        try:
+            _wp_build.build_cuda(
+                cu_path, device.arch_str, tmp_hsaco, pch_dir=None, config="release",
+                optimization_level=3, verify_fp=False, fast_math=True, fuse_fp=True,
+                use_precompiled_headers=False,
+            )
+            os.replace(tmp_hsaco, hsaco_path)
+        except Exception:
+            if os.path.exists(tmp_hsaco):
+                try:
+                    os.remove(tmp_hsaco)
+                except OSError:
+                    pass
+            return None
+
+    mod = runtime.core.wp_cuda_load_module(device.context, hsaco_path.encode("utf-8"))
+    if not mod:
+        return None
+    fn = runtime.core.wp_cuda_get_kernel(device.context, mod, kernel_name.encode("utf-8"))
+    if not fn:
+        return None
+    fn_int = int(fn.value) if hasattr(fn, "value") else int(fn)
+    mod_int = int(mod.value) if hasattr(mod, "value") else int(mod)
+    _FUSED_KIN2_COMPOS_CACHE[key] = (mod_int, fn_int)
+    return fn_int
+
+
+class _FullKinArgs(ctypes.Structure):
+    _fields_ = [
+        ("nworld", ctypes.c_int32), ("nbody", ctypes.c_int32), ("njnt", ctypes.c_int32), ("ngeom", ctypes.c_int32),
+        ("nsite", ctypes.c_int32), ("ncam", ctypes.c_int32), ("nlight", ctypes.c_int32), ("nlevels", ctypes.c_int32),
+        ("jt_free", ctypes.c_int32), ("jt_ball", ctypes.c_int32), ("jt_slide", ctypes.c_int32), ("jt_hinge", ctypes.c_int32),
+        ("cl_track", ctypes.c_int32), ("cl_trackcom", ctypes.c_int32), ("cl_targetbody", ctypes.c_int32), ("cl_targetbodycom", ctypes.c_int32),
+        ("qpos0_len", ctypes.c_int32), ("bpos_len", ctypes.c_int32), ("bquat_len", ctypes.c_int32),
+        ("jpos_len", ctypes.c_int32), ("jaxis_len", ctypes.c_int32),
+        ("bipos_len", ctypes.c_int32), ("biquat_len", ctypes.c_int32), ("gpos_len", ctypes.c_int32),
+        ("gquat_len", ctypes.c_int32), ("spos_len", ctypes.c_int32), ("squat_len", ctypes.c_int32),
+        ("bmass_len", ctypes.c_int32), ("bsmass_len", ctypes.c_int32), ("binert_len", ctypes.c_int32),
+        ("s0_qpos0", ctypes.c_int32), ("s0_bpos", ctypes.c_int32), ("s0_bquat", ctypes.c_int32), ("s0_jpos", ctypes.c_int32),
+        ("s0_jaxis", ctypes.c_int32), ("s0_qpos", ctypes.c_int32), ("s0_mpos", ctypes.c_int32), ("s0_mquat", ctypes.c_int32),
+        ("s0_bipos", ctypes.c_int32), ("s0_biquat", ctypes.c_int32), ("s0_xpos", ctypes.c_int32), ("s0_xquat", ctypes.c_int32),
+        ("s0_xanc", ctypes.c_int32), ("s0_xax", ctypes.c_int32), ("s0_xipos", ctypes.c_int32), ("s0_xiquat", ctypes.c_int32),
+        ("s0_gpos", ctypes.c_int32), ("s0_gquat", ctypes.c_int32), ("s0_gxpos", ctypes.c_int32), ("s0_gxquat", ctypes.c_int32),
+        ("s0_spos", ctypes.c_int32), ("s0_squat", ctypes.c_int32), ("s0_sxpos", ctypes.c_int32), ("s0_sxquat", ctypes.c_int32),
+        ("s0_bmass", ctypes.c_int32), ("s0_bsmass", ctypes.c_int32), ("s0_binert", ctypes.c_int32),
+        ("s0_scom", ctypes.c_int32), ("s0_cinert", ctypes.c_int32), ("s0_cdof", ctypes.c_int32),
+        ("cpos_len", ctypes.c_int32), ("cquat_len", ctypes.c_int32), ("cposcom0_len", ctypes.c_int32), ("cpos0_len", ctypes.c_int32), ("cmat0_len", ctypes.c_int32),
+        ("s0_cpos", ctypes.c_int32), ("s0_cquat", ctypes.c_int32), ("s0_cposcom0", ctypes.c_int32), ("s0_cpos0", ctypes.c_int32),
+        ("s0_cmat0", ctypes.c_int32), ("s0_cxpos", ctypes.c_int32), ("s0_cxmat", ctypes.c_int32),
+        ("lpos_len", ctypes.c_int32), ("ldir_len", ctypes.c_int32), ("lposcom0_len", ctypes.c_int32), ("lpos0_len", ctypes.c_int32), ("ldir0_len", ctypes.c_int32),
+        ("s0_lpos", ctypes.c_int32), ("s0_ldir", ctypes.c_int32), ("s0_lposcom0", ctypes.c_int32), ("s0_lpos0", ctypes.c_int32),
+        ("s0_ldir0", ctypes.c_int32), ("s0_lxpos", ctypes.c_int32), ("s0_lxdir", ctypes.c_int32),
+        ("level_starts", ctypes.c_uint64), ("level_bodies", ctypes.c_uint64),
+        ("qpos0", ctypes.c_uint64), ("body_parentid", ctypes.c_uint64), ("body_mocapid", ctypes.c_uint64),
+        ("body_jntnum", ctypes.c_uint64), ("body_jntadr", ctypes.c_uint64), ("body_pos", ctypes.c_uint64), ("body_quat", ctypes.c_uint64),
+        ("jnt_type", ctypes.c_uint64), ("jnt_qposadr", ctypes.c_uint64), ("jnt_pos", ctypes.c_uint64), ("jnt_axis", ctypes.c_uint64),
+        ("qpos_in", ctypes.c_uint64), ("mocap_pos_in", ctypes.c_uint64), ("mocap_quat_in", ctypes.c_uint64),
+        ("body_ipos", ctypes.c_uint64), ("body_iquat", ctypes.c_uint64),
+        ("xpos_out", ctypes.c_uint64), ("xquat_out", ctypes.c_uint64), ("xanchor_out", ctypes.c_uint64), ("xaxis_out", ctypes.c_uint64),
+        ("xipos_out", ctypes.c_uint64), ("xiquat_out", ctypes.c_uint64),
+        ("body_rootid", ctypes.c_uint64), ("body_weldid", ctypes.c_uint64),
+        ("geom_bodyid", ctypes.c_uint64), ("geom_pos", ctypes.c_uint64), ("geom_quat", ctypes.c_uint64),
+        ("geom_xpos_out", ctypes.c_uint64), ("geom_xquat_out", ctypes.c_uint64),
+        ("site_bodyid", ctypes.c_uint64), ("site_pos", ctypes.c_uint64), ("site_quat", ctypes.c_uint64),
+        ("site_xpos_out", ctypes.c_uint64), ("site_xquat_out", ctypes.c_uint64),
+        ("body_mass", ctypes.c_uint64), ("body_subtreemass", ctypes.c_uint64), ("body_subtreenum", ctypes.c_uint64),
+        ("body_inertia", ctypes.c_uint64), ("subtree_com_out", ctypes.c_uint64), ("cinert_out", ctypes.c_uint64),
+        ("jnt_dofadr", ctypes.c_uint64), ("jnt_bodyid", ctypes.c_uint64), ("cdof_out", ctypes.c_uint64),
+        ("cam_mode", ctypes.c_uint64), ("cam_bodyid", ctypes.c_uint64), ("cam_targetbodyid", ctypes.c_uint64),
+        ("cam_pos", ctypes.c_uint64), ("cam_quat", ctypes.c_uint64), ("cam_poscom0", ctypes.c_uint64),
+        ("cam_pos0", ctypes.c_uint64), ("cam_mat0", ctypes.c_uint64), ("cam_xpos_out", ctypes.c_uint64), ("cam_xmat_out", ctypes.c_uint64),
+        ("light_mode", ctypes.c_uint64), ("light_bodyid", ctypes.c_uint64), ("light_targetbodyid", ctypes.c_uint64),
+        ("light_pos", ctypes.c_uint64), ("light_dir", ctypes.c_uint64), ("light_poscom0", ctypes.c_uint64),
+        ("light_pos0", ctypes.c_uint64), ("light_dir0", ctypes.c_uint64), ("light_xpos_out", ctypes.c_uint64), ("light_xdir_out", ctypes.c_uint64),
+    ]
+
+
+def _compile_fused_full_kinematics(device, runtime, has_site: bool, has_cam: bool, has_light: bool, lanes: int = 32) -> int | None:
+    key = (device.ordinal, has_site, has_cam, has_light, lanes)
+    cached = _FUSED_FULL_KIN_CACHE.get(key)
+    if cached is not None:
+        return cached[1]
+
+    import hashlib  # noqa: PLC0415
+    import warp as wp  # noqa: PLC0415
+
+    cache_dir = wp.config.kernel_cache_dir
+    if not cache_dir:
+        return None
+
+    blk_sz = 128
+    wpb = blk_sz // lanes
+    shift = 4 if lanes == 16 else 5
+    mask = lanes - 1
+    kernel_name = f"hip_fused_full_kin_s{int(has_site)}_c{int(has_cam)}_l{int(has_light)}_w{lanes}_b{blk_sz}"
+    src = f"""#include <hip/hip_runtime.h>
+#include <stdint.h>
+
+struct FullKinArgs {{
+    int nworld, nbody, njnt, ngeom, nsite, ncam, nlight, nlevels;
+    int jt_free, jt_ball, jt_slide, jt_hinge;
+    int cl_track, cl_trackcom, cl_targetbody, cl_targetbodycom;
+    int qpos0_len, bpos_len, bquat_len, jpos_len, jaxis_len;
+    int bipos_len, biquat_len, gpos_len, gquat_len, spos_len, squat_len;
+    int bmass_len, bsmass_len, binert_len;
+    int s0_qpos0, s0_bpos, s0_bquat, s0_jpos, s0_jaxis, s0_qpos, s0_mpos, s0_mquat;
+    int s0_bipos, s0_biquat, s0_xpos, s0_xquat, s0_xanc, s0_xax, s0_xipos, s0_xiquat;
+    int s0_gpos, s0_gquat, s0_gxpos, s0_gxquat, s0_spos, s0_squat, s0_sxpos, s0_sxquat;
+    int s0_bmass, s0_bsmass, s0_binert, s0_scom, s0_cinert, s0_cdof;
+    int cpos_len, cquat_len, cposcom0_len, cpos0_len, cmat0_len;
+    int s0_cpos, s0_cquat, s0_cposcom0, s0_cpos0, s0_cmat0, s0_cxpos, s0_cxmat;
+    int lpos_len, ldir_len, lposcom0_len, lpos0_len, ldir0_len;
+    int s0_lpos, s0_ldir, s0_lposcom0, s0_lpos0, s0_ldir0, s0_lxpos, s0_lxdir;
+    uint64_t level_starts, level_bodies;
+    uint64_t qpos0, body_parentid, body_mocapid, body_jntnum, body_jntadr, body_pos, body_quat;
+    uint64_t jnt_type, jnt_qposadr, jnt_pos, jnt_axis, qpos_in, mocap_pos_in, mocap_quat_in;
+    uint64_t body_ipos, body_iquat, xpos_out, xquat_out, xanchor_out, xaxis_out, xipos_out, xiquat_out;
+    uint64_t body_rootid, body_weldid, geom_bodyid, geom_pos, geom_quat, geom_xpos_out, geom_xquat_out;
+    uint64_t site_bodyid, site_pos, site_quat, site_xpos_out, site_xquat_out;
+    uint64_t body_mass, body_subtreemass, body_subtreenum, body_inertia, subtree_com_out, cinert_out;
+    uint64_t jnt_dofadr, jnt_bodyid, cdof_out;
+    uint64_t cam_mode, cam_bodyid, cam_targetbodyid, cam_pos, cam_quat, cam_poscom0, cam_pos0, cam_mat0, cam_xpos_out, cam_xmat_out;
+    uint64_t light_mode, light_bodyid, light_targetbodyid, light_pos, light_dir, light_poscom0, light_pos0, light_dir0, light_xpos_out, light_xdir_out;
+}};
+
+__device__ __forceinline__ float4 _norm_q(float4 q) {{
+    const float l2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+    if (l2 > 1.0e-30f) {{
+        const float inv = rsqrtf(l2);
+        return make_float4(q.x * inv, q.y * inv, q.z * inv, q.w * inv);
+    }}
+    return make_float4(1.0f, 0.0f, 0.0f, 0.0f);
+}}
+
+__device__ __forceinline__ void _quat_to_mat33(float4 q, float R[9]) {{
+    const float w = q.x, x = q.y, y = q.z, z = q.w;
+    const float xx = x * x, yy = y * y, zz = z * z;
+    const float xy = x * y, xz = x * z, yz = y * z;
+    const float wx = w * x, wy = w * y, wz = w * z;
+    R[0] = 1.0f - 2.0f * (yy + zz); R[1] = 2.0f * (xy - wz); R[2] = 2.0f * (xz + wy);
+    R[3] = 2.0f * (xy + wz); R[4] = 1.0f - 2.0f * (xx + zz); R[5] = 2.0f * (yz - wx);
+    R[6] = 2.0f * (xz - wy); R[7] = 2.0f * (yz + wx); R[8] = 1.0f - 2.0f * (xx + yy);
+}}
+
+__device__ __forceinline__ void _rot_vec_q(float vx, float vy, float vz, float4 q, float& ox, float& oy, float& oz) {{
+    const float dot_uv = q.y * vx + q.z * vy + q.w * vz;
+    const float s2_uu = q.x * q.x - (q.y * q.y + q.z * q.z + q.w * q.w);
+    const float cx = q.z * vz - q.w * vy;
+    const float cy = q.w * vx - q.y * vz;
+    const float cz = q.y * vy - q.z * vx;
+    ox = 2.0f * (dot_uv * q.y + q.x * cx) + s2_uu * vx;
+    oy = 2.0f * (dot_uv * q.z + q.x * cy) + s2_uu * vy;
+    oz = 2.0f * (dot_uv * q.w + q.x * cz) + s2_uu * vz;
+}}
+
+__device__ __forceinline__ float4 _mul_q(float4 a, float4 b) {{
+    return make_float4(
+        a.x * b.x - a.y * b.y - a.z * b.z - a.w * b.w,
+        a.x * b.y + a.y * b.x + a.z * b.w - a.w * b.z,
+        a.x * b.z - a.y * b.w + a.z * b.x + a.w * b.y,
+        a.x * b.w + a.y * b.z - a.z * b.y + a.w * b.x
+    );
+}}
+
+__device__ __forceinline__ void _norm3(float& x, float& y, float& z) {{
+    const float l2 = x * x + y * y + z * z;
+    if (l2 < 1.0e-30f) {{ x = 1.0f; y = 0.0f; z = 0.0f; }}
+    else {{ const float inv = rsqrtf(l2); x *= inv; y *= inv; z *= inv; }}
+}}
+
+extern "C" __launch_bounds__({blk_sz}) __global__ void {kernel_name}(FullKinArgs a)
+{{
+    const int sub = static_cast<int>(threadIdx.x >> {shift});
+    const int tid = static_cast<int>(threadIdx.x & {mask}u);
+    const int w = static_cast<int>(blockIdx.x * {wpb}u + sub);
+    if (w >= a.nworld) return;
+    const int nbody = a.nbody;
+    const int njnt = a.njnt;
+
+    extern __shared__ float smem[];
+    const int pos_f = (nbody * 3 + 3) & ~3;
+    const int jnt_f = (njnt * 3 + 3) & ~3;
+    const int trig_f = ({32 if lanes == 16 else 0});
+    const int per_w = (pos_f + nbody * 4 + nbody * 6 + jnt_f * 2 + trig_f + ((nbody + 3) >> 2) + 3) & ~3;
+    float* __restrict__ s_xpos = smem + sub * per_w;
+    float4* __restrict__ s_xquat = reinterpret_cast<float4*>(s_xpos + pos_f);
+    float* __restrict__ s_xipos = reinterpret_cast<float*>(s_xquat + nbody);
+    float* __restrict__ s_scom = s_xipos + nbody * 3;
+    float* __restrict__ s_xanc = s_scom + nbody * 3;
+    float* __restrict__ s_xax = s_xanc + jnt_f;
+    float* __restrict__ s_sin = s_xax + jnt_f;
+    float* __restrict__ s_cos = s_sin + ({16 if lanes == 16 else 0});
+    uint8_t* __restrict__ s_static = reinterpret_cast<uint8_t*>(s_xax + jnt_f + trig_f);
+
+    float* __restrict__ xpos_w = reinterpret_cast<float*>(a.xpos_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_xpos);
+    float4* __restrict__ xquat_w = reinterpret_cast<float4*>(reinterpret_cast<float*>(a.xquat_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_xquat));
+    float* __restrict__ xanc_w = reinterpret_cast<float*>(a.xanchor_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_xanc);
+    float* __restrict__ xax_w = reinterpret_cast<float*>(a.xaxis_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_xax);
+
+    // Phase 0: Level-parallel kinematics1 in wave32 LDS
+    if (tid == 0) {{
+        s_xpos[0] = xpos_w[0]; s_xpos[1] = xpos_w[1]; s_xpos[2] = xpos_w[2];
+        s_xquat[0] = xquat_w[0];
+    }}
+    __builtin_amdgcn_wave_barrier();
+
+    const int* __restrict__ level_starts = reinterpret_cast<const int*>(a.level_starts);
+    const int* __restrict__ level_bodies = reinterpret_cast<const int*>(a.level_bodies);
+    const int* __restrict__ body_parentid = reinterpret_cast<const int*>(a.body_parentid);
+    const int* __restrict__ body_mocapid = reinterpret_cast<const int*>(a.body_mocapid);
+    const int* __restrict__ body_jntnum = reinterpret_cast<const int*>(a.body_jntnum);
+    const int* __restrict__ body_jntadr = reinterpret_cast<const int*>(a.body_jntadr);
+    const int* __restrict__ jnt_type = reinterpret_cast<const int*>(a.jnt_type);
+    const int* __restrict__ jnt_qposadr = reinterpret_cast<const int*>(a.jnt_qposadr);
+
+    const float* __restrict__ qpos0_w = reinterpret_cast<const float*>(a.qpos0) + static_cast<size_t>((a.qpos0_len > 1) ? (w % a.qpos0_len) : 0) * static_cast<size_t>(a.s0_qpos0);
+    const float* __restrict__ bpos_w = reinterpret_cast<const float*>(a.body_pos) + static_cast<size_t>((a.bpos_len > 1) ? (w % a.bpos_len) : 0) * static_cast<size_t>(a.s0_bpos);
+    const float4* __restrict__ bquat_w = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(a.body_quat) + static_cast<size_t>((a.bquat_len > 1) ? (w % a.bquat_len) : 0) * static_cast<size_t>(a.s0_bquat));
+    const float* __restrict__ jpos_w = reinterpret_cast<const float*>(a.jnt_pos) + static_cast<size_t>((a.jpos_len > 1) ? (w % a.jpos_len) : 0) * static_cast<size_t>(a.s0_jpos);
+    const float* __restrict__ jaxis_w = reinterpret_cast<const float*>(a.jnt_axis) + static_cast<size_t>((a.jaxis_len > 1) ? (w % a.jaxis_len) : 0) * static_cast<size_t>(a.s0_jaxis);
+    const float* __restrict__ qpos_w = reinterpret_cast<const float*>(a.qpos_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qpos);
+    const float* __restrict__ mpos_w = reinterpret_cast<const float*>(a.mocap_pos_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_mpos);
+    const float4* __restrict__ mquat_w = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(a.mocap_quat_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_mquat));
+
+    if constexpr ({1 if lanes == 16 else 0}) {{
+        if (tid < njnt && jnt_type[tid] == a.jt_hinge) {{
+            const int qadr = jnt_qposadr[tid];
+            const float half = (qpos_w[qadr] - qpos0_w[qadr]) * 0.5f;
+            sincosf(half, &s_sin[tid], &s_cos[tid]);
+        }}
+        __builtin_amdgcn_wave_barrier();
+    }}
+
+    for (int d = 0; d < a.nlevels; ++d) {{
+        const int st = level_starts[d];
+        const int en = level_starts[d + 1];
+        const int idx = st + tid;
+        if (idx < en) {{
+            const int bodyid = level_bodies[idx];
+            const int pid = body_parentid[bodyid];
+            int jntadr = body_jntadr[bodyid];
+            const int jntnum = body_jntnum[bodyid];
+
+            if (jntnum == 1 && jnt_type[jntadr] == a.jt_free) {{
+                const int qadr = jnt_qposadr[jntadr];
+                const float px = qpos_w[qadr + 0];
+                const float py = qpos_w[qadr + 1];
+                const float pz = qpos_w[qadr + 2];
+                const float4 xq = _norm_q(make_float4(qpos_w[qadr + 3], qpos_w[qadr + 4], qpos_w[qadr + 5], qpos_w[qadr + 6]));
+                s_xpos[bodyid * 3 + 0] = px; s_xpos[bodyid * 3 + 1] = py; s_xpos[bodyid * 3 + 2] = pz;
+                s_xquat[bodyid] = xq;
+                s_xanc[jntadr * 3 + 0] = px; s_xanc[jntadr * 3 + 1] = py; s_xanc[jntadr * 3 + 2] = pz;
+                s_xax[jntadr * 3 + 0] = jaxis_w[jntadr * 3 + 0];
+                s_xax[jntadr * 3 + 1] = jaxis_w[jntadr * 3 + 1];
+                s_xax[jntadr * 3 + 2] = jaxis_w[jntadr * 3 + 2];
+            }} else {{
+                const int mocapid = body_mocapid[bodyid];
+                float px, py, pz;
+                float4 xq;
+                if (mocapid >= 0) {{
+                    px = mpos_w[mocapid * 3 + 0]; py = mpos_w[mocapid * 3 + 1]; pz = mpos_w[mocapid * 3 + 2];
+                    xq = mquat_w[mocapid];
+                }} else {{
+                    px = bpos_w[bodyid * 3 + 0]; py = bpos_w[bodyid * 3 + 1]; pz = bpos_w[bodyid * 3 + 2];
+                    xq = bquat_w[bodyid];
+                }}
+                if (pid >= 0) {{
+                    const float4 pq = s_xquat[pid];
+                    float rx, ry, rz;
+                    _rot_vec_q(px, py, pz, pq, rx, ry, rz);
+                    px = rx + s_xpos[pid * 3 + 0];
+                    py = ry + s_xpos[pid * 3 + 1];
+                    pz = rz + s_xpos[pid * 3 + 2];
+                    xq = _mul_q(pq, xq);
+                }}
+                for (int j = 0; j < jntnum; ++j) {{
+                    const int qadr = jnt_qposadr[jntadr];
+                    const int jt = jnt_type[jntadr];
+                    const float jpx = jpos_w[jntadr * 3 + 0], jpy = jpos_w[jntadr * 3 + 1], jpz = jpos_w[jntadr * 3 + 2];
+                    const float jax = jaxis_w[jntadr * 3 + 0], jay = jaxis_w[jntadr * 3 + 1], jaz = jaxis_w[jntadr * 3 + 2];
+                    float rx, ry, rz;
+                    _rot_vec_q(jpx, jpy, jpz, xq, rx, ry, rz);
+                    const float xanc_x = rx + px, xanc_y = ry + py, xanc_z = rz + pz;
+                    float xax_x, xax_y, xax_z;
+                    _rot_vec_q(jax, jay, jaz, xq, xax_x, xax_y, xax_z);
+                    if (jt == a.jt_ball) {{
+                        const float4 qloc = _norm_q(make_float4(qpos_w[qadr + 0], qpos_w[qadr + 1], qpos_w[qadr + 2], qpos_w[qadr + 3]));
+                        xq = _mul_q(xq, qloc);
+                        float ox, oy, oz;
+                        _rot_vec_q(jpx, jpy, jpz, xq, ox, oy, oz);
+                        px = xanc_x - ox; py = xanc_y - oy; pz = xanc_z - oz;
+                    }} else if (jt == a.jt_slide) {{
+                        const float dd = qpos_w[qadr] - qpos0_w[qadr];
+                        px += xax_x * dd; py += xax_y * dd; pz += xax_z * dd;
+                    }} else if (jt == a.jt_hinge) {{
+                        float s, c;
+                        if constexpr ({1 if lanes == 16 else 0}) {{
+                            s = s_sin[jntadr]; c = s_cos[jntadr];
+                        }} else {{
+                            const float half = (qpos_w[qadr] - qpos0_w[qadr]) * 0.5f;
+                            s = sinf(half); c = cosf(half);
+                        }}
+                        const float4 qloc = make_float4(c, jax * s, jay * s, jaz * s);
+                        xq = _mul_q(xq, qloc);
+                        float ox, oy, oz;
+                        _rot_vec_q(jpx, jpy, jpz, xq, ox, oy, oz);
+                        px = xanc_x - ox; py = xanc_y - oy; pz = xanc_z - oz;
+                    }}
+                    s_xanc[jntadr * 3 + 0] = xanc_x; s_xanc[jntadr * 3 + 1] = xanc_y; s_xanc[jntadr * 3 + 2] = xanc_z;
+                    s_xax[jntadr * 3 + 0] = xax_x; s_xax[jntadr * 3 + 1] = xax_y; s_xax[jntadr * 3 + 2] = xax_z;
+                    ++jntadr;
+                }}
+                xq = _norm_q(xq);
+                s_xpos[bodyid * 3 + 0] = px; s_xpos[bodyid * 3 + 1] = py; s_xpos[bodyid * 3 + 2] = pz;
+                s_xquat[bodyid] = xq;
+            }}
+        }}
+        __builtin_amdgcn_wave_barrier();
+    }}
+
+    // Phase 1: Write xpos/xquat/xanc/xax to DRAM + _compute_body_inertial_frames from LDS
+    const int* __restrict__ body_rootid = reinterpret_cast<const int*>(a.body_rootid);
+    float4 xiq_reg = make_float4(1.0f, 0.0f, 0.0f, 0.0f);
+    if (tid < nbody) {{
+        const float px = s_xpos[tid * 3 + 0], py = s_xpos[tid * 3 + 1], pz = s_xpos[tid * 3 + 2];
+        const float4 xq = s_xquat[tid];
+        if (tid > 0) {{
+            xpos_w[tid * 3 + 0] = px; xpos_w[tid * 3 + 1] = py; xpos_w[tid * 3 + 2] = pz;
+            xquat_w[tid] = xq;
+        }}
+        s_static[tid] = (reinterpret_cast<const int*>(a.body_weldid)[tid] == 0 && body_mocapid[body_rootid[tid]] == -1) ? 1u : 0u;
+        const float* __restrict__ bipos_w = reinterpret_cast<const float*>(a.body_ipos) + static_cast<size_t>((a.bipos_len > 1) ? (w % a.bipos_len) : 0) * static_cast<size_t>(a.s0_bipos);
+        const float4* __restrict__ biquat_w = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(a.body_iquat) + static_cast<size_t>((a.biquat_len > 1) ? (w % a.biquat_len) : 0) * static_cast<size_t>(a.s0_biquat));
+        float rx, ry, rz;
+        _rot_vec_q(bipos_w[tid * 3 + 0], bipos_w[tid * 3 + 1], bipos_w[tid * 3 + 2], xq, rx, ry, rz);
+        const float ox = px + rx, oy = py + ry, oz = pz + rz;
+        xiq_reg = _mul_q(xq, biquat_w[tid]);
+        s_xipos[tid * 3 + 0] = ox; s_xipos[tid * 3 + 1] = oy; s_xipos[tid * 3 + 2] = oz;
+        float* __restrict__ xipos_w = reinterpret_cast<float*>(a.xipos_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_xipos);
+        float4* __restrict__ xiquat_w = reinterpret_cast<float4*>(reinterpret_cast<float*>(a.xiquat_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_xiquat));
+        xipos_w[tid * 3 + 0] = ox; xipos_w[tid * 3 + 1] = oy; xipos_w[tid * 3 + 2] = oz;
+        xiquat_w[tid] = xiq_reg;
+    }}
+    if (tid < njnt) {{
+        xanc_w[tid * 3 + 0] = s_xanc[tid * 3 + 0]; xanc_w[tid * 3 + 1] = s_xanc[tid * 3 + 1]; xanc_w[tid * 3 + 2] = s_xanc[tid * 3 + 2];
+        xax_w[tid * 3 + 0] = s_xax[tid * 3 + 0]; xax_w[tid * 3 + 1] = s_xax[tid * 3 + 1]; xax_w[tid * 3 + 2] = s_xax[tid * 3 + 2];
+    }}
+    __builtin_amdgcn_wave_barrier();
+
+    // Phase 2: _subtree_com (bodyid > 0)
+    const float* __restrict__ bmass_w = reinterpret_cast<const float*>(a.body_mass) + static_cast<size_t>((a.bmass_len > 1) ? (w % a.bmass_len) : 0) * static_cast<size_t>(a.s0_bmass);
+    const float* __restrict__ bsmass_w = reinterpret_cast<const float*>(a.body_subtreemass) + static_cast<size_t>((a.bsmass_len > 1) ? (w % a.bsmass_len) : 0) * static_cast<size_t>(a.s0_bsmass);
+    const int* __restrict__ bsubnum = reinterpret_cast<const int*>(a.body_subtreenum);
+    float* __restrict__ scom_out_w = reinterpret_cast<float*>(a.subtree_com_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_scom);
+
+    if (tid > 0 && tid < nbody) {{
+        float cx = 0.0f, cy = 0.0f, cz = 0.0f;
+        const int end = tid + bsubnum[tid];
+        for (int j = tid; j < end; ++j) {{
+            const float m = bmass_w[j];
+            cx += s_xipos[j * 3 + 0] * m;
+            cy += s_xipos[j * 3 + 1] * m;
+            cz += s_xipos[j * 3 + 2] * m;
+        }}
+        const float sm = bsmass_w[tid];
+        if (sm < 1.0e-15f) {{
+            cx = s_xipos[tid * 3 + 0]; cy = s_xipos[tid * 3 + 1]; cz = s_xipos[tid * 3 + 2];
+        }} else {{
+            const float inv = 1.0f / sm;
+            cx *= inv; cy *= inv; cz *= inv;
+        }}
+        s_scom[tid * 3 + 0] = cx; s_scom[tid * 3 + 1] = cy; s_scom[tid * 3 + 2] = cz;
+        scom_out_w[tid * 3 + 0] = cx; scom_out_w[tid * 3 + 1] = cy; scom_out_w[tid * 3 + 2] = cz;
+    }}
+    __builtin_amdgcn_wave_barrier();
+
+    // Phase 3: _subtree_com_world (bodyid == 0)
+    if (tid == 0) {{
+        const float m0 = bmass_w[0];
+        float cx = s_xipos[0] * m0, cy = s_xipos[1] * m0, cz = s_xipos[2] * m0;
+        int rootid = 1;
+        while (rootid < nbody) {{
+            const float sm = bsmass_w[rootid];
+            cx += s_scom[rootid * 3 + 0] * sm;
+            cy += s_scom[rootid * 3 + 1] * sm;
+            cz += s_scom[rootid * 3 + 2] * sm;
+            const int sn = bsubnum[rootid];
+            if (sn <= 0) break;
+            rootid += sn;
+        }}
+        const float sm0 = bsmass_w[0];
+        if (sm0 < 1.0e-15f) {{ cx = s_xipos[0]; cy = s_xipos[1]; cz = s_xipos[2]; }}
+        else {{ const float inv = 1.0f / sm0; cx *= inv; cy *= inv; cz *= inv; }}
+        s_scom[0] = cx; s_scom[1] = cy; s_scom[2] = cz;
+        scom_out_w[0] = cx; scom_out_w[1] = cy; scom_out_w[2] = cz;
+    }}
+    __builtin_amdgcn_wave_barrier();
+
+    // Phase 4: _cinert
+    if (tid < nbody) {{
+        float R[9];
+        _quat_to_mat33(xiq_reg, R);
+        const float* __restrict__ binert_w = reinterpret_cast<const float*>(a.body_inertia) + static_cast<size_t>((a.binert_len > 1) ? (w % a.binert_len) : 0) * static_cast<size_t>(a.s0_binert);
+        const float ix = binert_w[tid * 3 + 0], iy = binert_w[tid * 3 + 1], iz = binert_w[tid * 3 + 2];
+        const float mass = bmass_w[tid];
+        const int rid = body_rootid[tid];
+        const float dx = s_xipos[tid * 3 + 0] - s_scom[rid * 3 + 0];
+        const float dy = s_xipos[tid * 3 + 1] - s_scom[rid * 3 + 1];
+        const float dz = s_xipos[tid * 3 + 2] - s_scom[rid * 3 + 2];
+        const float r00 = R[0] * ix, r01 = R[1] * iy, r02 = R[2] * iz;
+        const float r10 = R[3] * ix, r11 = R[4] * iy, r12 = R[5] * iz;
+        const float r20 = R[6] * ix, r21 = R[7] * iy, r22 = R[8] * iz;
+        float* __restrict__ ci = reinterpret_cast<float*>(a.cinert_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cinert) + tid * 10;
+        ci[0] = (r00 * R[0] + r01 * R[1] + r02 * R[2]) + mass * (dy * dy + dz * dz);
+        ci[1] = (r10 * R[3] + r11 * R[4] + r12 * R[5]) + mass * (dx * dx + dz * dz);
+        ci[2] = (r20 * R[6] + r21 * R[7] + r22 * R[8]) + mass * (dx * dx + dy * dy);
+        ci[3] = (r00 * R[3] + r01 * R[4] + r02 * R[5]) - mass * dx * dy;
+        ci[4] = (r00 * R[6] + r01 * R[7] + r02 * R[8]) - mass * dx * dz;
+        ci[5] = (r10 * R[6] + r11 * R[7] + r12 * R[8]) - mass * dy * dz;
+        ci[6] = mass * dx; ci[7] = mass * dy; ci[8] = mass * dz; ci[9] = mass;
+    }}
+
+    // Phase 5: _cdof (directly from LDS s_xanc, s_xax, s_xquat, s_scom!)
+    if (tid < njnt) {{
+        const int bodyid = reinterpret_cast<const int*>(a.jnt_bodyid)[tid];
+        const int dofid = reinterpret_cast<const int*>(a.jnt_dofadr)[tid];
+        const int jt = jnt_type[tid];
+        const int rid = body_rootid[bodyid];
+        const float ox = s_scom[rid * 3 + 0] - s_xanc[tid * 3 + 0];
+        const float oy = s_scom[rid * 3 + 1] - s_xanc[tid * 3 + 1];
+        const float oz = s_scom[rid * 3 + 2] - s_xanc[tid * 3 + 2];
+        float* __restrict__ cdof_w = reinterpret_cast<float*>(a.cdof_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cdof);
+        if (jt == a.jt_hinge) {{
+            const float ax = s_xax[tid * 3 + 0], ay = s_xax[tid * 3 + 1], az = s_xax[tid * 3 + 2];
+            float* __restrict__ d = cdof_w + dofid * 6;
+            d[0] = ax; d[1] = ay; d[2] = az;
+            d[3] = ay * oz - az * oy; d[4] = az * ox - ax * oz; d[5] = ax * oy - ay * ox;
+        }} else if (jt == a.jt_slide) {{
+            const float ax = s_xax[tid * 3 + 0], ay = s_xax[tid * 3 + 1], az = s_xax[tid * 3 + 2];
+            float* __restrict__ d = cdof_w + dofid * 6;
+            d[0] = 0.0f; d[1] = 0.0f; d[2] = 0.0f; d[3] = ax; d[4] = ay; d[5] = az;
+        }} else if (jt == a.jt_free || jt == a.jt_ball) {{
+            float R[9];
+            _quat_to_mat33(s_xquat[bodyid], R);
+            int base = dofid;
+            if (jt == a.jt_free) {{
+                float* __restrict__ d0 = cdof_w + (base + 0) * 6;
+                d0[0] = 0.0f; d0[1] = 0.0f; d0[2] = 0.0f; d0[3] = 1.0f; d0[4] = 0.0f; d0[5] = 0.0f;
+                float* __restrict__ d1 = cdof_w + (base + 1) * 6;
+                d1[0] = 0.0f; d1[1] = 0.0f; d1[2] = 0.0f; d1[3] = 0.0f; d1[4] = 1.0f; d1[5] = 0.0f;
+                float* __restrict__ d2 = cdof_w + (base + 2) * 6;
+                d2[0] = 0.0f; d2[1] = 0.0f; d2[2] = 0.0f; d2[3] = 0.0f; d2[4] = 0.0f; d2[5] = 1.0f;
+                base += 3;
+            }}
+            #pragma unroll
+            for (int k = 0; k < 3; ++k) {{
+                const float ax = R[k], ay = R[3 + k], az = R[6 + k];
+                float* __restrict__ dk = cdof_w + (base + k) * 6;
+                dk[0] = ax; dk[1] = ay; dk[2] = az;
+                dk[3] = ay * oz - az * oy; dk[4] = az * ox - ax * oz; dk[5] = ax * oy - ay * ox;
+            }}
+        }}
+    }}
+
+    // Phase 6: _geom_local_to_global [+ _site_local_to_global]
+    {{
+        const float* __restrict__ gpos_w = reinterpret_cast<const float*>(a.geom_pos) + static_cast<size_t>((a.gpos_len > 1) ? (w % a.gpos_len) : 0) * static_cast<size_t>(a.s0_gpos);
+        const float4* __restrict__ gquat_w = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(a.geom_quat) + static_cast<size_t>((a.gquat_len > 1) ? (w % a.gquat_len) : 0) * static_cast<size_t>(a.s0_gquat));
+        float* __restrict__ gxpos_w = reinterpret_cast<float*>(a.geom_xpos_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_gxpos);
+        float4* __restrict__ gxquat_w = reinterpret_cast<float4*>(reinterpret_cast<float*>(a.geom_xquat_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_gxquat));
+        const int* __restrict__ gbid = reinterpret_cast<const int*>(a.geom_bodyid);
+        for (int g = tid; g < a.ngeom; g += {lanes}) {{
+            const int b = gbid[g];
+            if (!s_static[b]) {{
+                const float4 xq = s_xquat[b];
+                float rx, ry, rz;
+                _rot_vec_q(gpos_w[g * 3 + 0], gpos_w[g * 3 + 1], gpos_w[g * 3 + 2], xq, rx, ry, rz);
+                gxpos_w[g * 3 + 0] = s_xpos[b * 3 + 0] + rx;
+                gxpos_w[g * 3 + 1] = s_xpos[b * 3 + 1] + ry;
+                gxpos_w[g * 3 + 2] = s_xpos[b * 3 + 2] + rz;
+                gxquat_w[g] = _mul_q(xq, gquat_w[g]);
+            }}
+        }}
+    }}
+
+    if constexpr ({1 if has_site else 0}) {{
+        const float* __restrict__ spos_w = reinterpret_cast<const float*>(a.site_pos) + static_cast<size_t>((a.spos_len > 1) ? (w % a.spos_len) : 0) * static_cast<size_t>(a.s0_spos);
+        const float4* __restrict__ squat_w = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(a.site_quat) + static_cast<size_t>((a.squat_len > 1) ? (w % a.squat_len) : 0) * static_cast<size_t>(a.s0_squat));
+        float* __restrict__ sxpos_w = reinterpret_cast<float*>(a.site_xpos_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_sxpos);
+        float4* __restrict__ sxquat_w = reinterpret_cast<float4*>(reinterpret_cast<float*>(a.site_xquat_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_sxquat));
+        const int* __restrict__ sbid = reinterpret_cast<const int*>(a.site_bodyid);
+        for (int s = tid; s < a.nsite; s += {lanes}) {{
+            const int b = sbid[s];
+            const float4 xq = s_xquat[b];
+            float rx, ry, rz;
+            _rot_vec_q(spos_w[s * 3 + 0], spos_w[s * 3 + 1], spos_w[s * 3 + 2], xq, rx, ry, rz);
+            sxpos_w[s * 3 + 0] = s_xpos[b * 3 + 0] + rx;
+            sxpos_w[s * 3 + 1] = s_xpos[b * 3 + 1] + ry;
+            sxpos_w[s * 3 + 2] = s_xpos[b * 3 + 2] + rz;
+            sxquat_w[s] = _mul_q(xq, squat_w[s]);
+        }}
+    }}
+
+    if constexpr ({1 if has_cam else 0}) {{
+        if (tid < a.ncam) {{
+            const int cmode = reinterpret_cast<const int*>(a.cam_mode)[tid];
+            const int bid = reinterpret_cast<const int*>(a.cam_bodyid)[tid];
+            const int tbid = reinterpret_cast<const int*>(a.cam_targetbodyid)[tid];
+            const float* __restrict__ cpos_w = reinterpret_cast<const float*>(a.cam_pos) + static_cast<size_t>((a.cpos_len > 1) ? (w % a.cpos_len) : 0) * static_cast<size_t>(a.s0_cpos);
+            const float4* __restrict__ cquat_w = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(a.cam_quat) + static_cast<size_t>((a.cquat_len > 1) ? (w % a.cquat_len) : 0) * static_cast<size_t>(a.s0_cquat));
+            float* __restrict__ cxpos_o = reinterpret_cast<float*>(a.cam_xpos_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cxpos) + tid * 3;
+            float* __restrict__ cxmat_o = reinterpret_cast<float*>(a.cam_xmat_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cxmat) + tid * 9;
+            const bool is_tgt = (cmode == a.cl_targetbody || cmode == a.cl_targetbodycom);
+            if ((is_tgt && tbid < 0) || (!is_tgt && cmode != a.cl_track && cmode != a.cl_trackcom)) {{
+                const float4 xq = s_xquat[bid];
+                float rx, ry, rz;
+                _rot_vec_q(cpos_w[tid * 3 + 0], cpos_w[tid * 3 + 1], cpos_w[tid * 3 + 2], xq, rx, ry, rz);
+                cxpos_o[0] = s_xpos[bid * 3 + 0] + rx; cxpos_o[1] = s_xpos[bid * 3 + 1] + ry; cxpos_o[2] = s_xpos[bid * 3 + 2] + rz;
+                float R[9];
+                _quat_to_mat33(_mul_q(xq, cquat_w[tid]), R);
+                #pragma unroll
+                for (int k = 0; k < 9; ++k) cxmat_o[k] = R[k];
+            }} else if (cmode == a.cl_track || cmode == a.cl_trackcom) {{
+                const float* __restrict__ cm0 = reinterpret_cast<const float*>(a.cam_mat0) + static_cast<size_t>((a.cmat0_len > 1) ? (w % a.cmat0_len) : 0) * static_cast<size_t>(a.s0_cmat0) + tid * 9;
+                if (cmode == a.cl_track) {{
+                    const float* __restrict__ cp0 = reinterpret_cast<const float*>(a.cam_pos0) + static_cast<size_t>((a.cpos0_len > 1) ? (w % a.cpos0_len) : 0) * static_cast<size_t>(a.s0_cpos0) + tid * 3;
+                    cxpos_o[0] = s_xpos[bid * 3 + 0] + cp0[0]; cxpos_o[1] = s_xpos[bid * 3 + 1] + cp0[1]; cxpos_o[2] = s_xpos[bid * 3 + 2] + cp0[2];
+                }} else {{
+                    const float* __restrict__ cpc0 = reinterpret_cast<const float*>(a.cam_poscom0) + static_cast<size_t>((a.cposcom0_len > 1) ? (w % a.cposcom0_len) : 0) * static_cast<size_t>(a.s0_cposcom0) + tid * 3;
+                    cxpos_o[0] = s_scom[bid * 3 + 0] + cpc0[0]; cxpos_o[1] = s_scom[bid * 3 + 1] + cpc0[1]; cxpos_o[2] = s_scom[bid * 3 + 2] + cpc0[2];
+                }}
+                #pragma unroll
+                for (int k = 0; k < 9; ++k) cxmat_o[k] = cm0[k];
+            }} else {{
+                const float4 xq = s_xquat[bid];
+                float rx, ry, rz;
+                _rot_vec_q(cpos_w[tid * 3 + 0], cpos_w[tid * 3 + 1], cpos_w[tid * 3 + 2], xq, rx, ry, rz);
+                const float cx = s_xpos[bid * 3 + 0] + rx, cy = s_xpos[bid * 3 + 1] + ry, cz = s_xpos[bid * 3 + 2] + rz;
+                cxpos_o[0] = cx; cxpos_o[1] = cy; cxpos_o[2] = cz;
+                const float* __restrict__ tp = (cmode == a.cl_targetbodycom) ? (s_scom + tbid * 3) : (s_xpos + tbid * 3);
+                float z0 = cx - tp[0], z1 = cy - tp[1], z2 = cz - tp[2];
+                _norm3(z0, z1, z2);
+                float x0 = -z1, x1 = z0, x2 = 0.0f;
+                _norm3(x0, x1, x2);
+                float y0 = z1 * x2 - z2 * x1, y1 = z2 * x0 - z0 * x2, y2 = z0 * x1 - z1 * x0;
+                _norm3(y0, y1, y2);
+                cxmat_o[0] = x0; cxmat_o[1] = y0; cxmat_o[2] = z0;
+                cxmat_o[3] = x1; cxmat_o[4] = y1; cxmat_o[5] = z1;
+                cxmat_o[6] = x2; cxmat_o[7] = y2; cxmat_o[8] = z2;
+            }}
+        }}
+    }}
+
+    if constexpr ({1 if has_light else 0}) {{
+        if (tid < a.nlight) {{
+            const int lmode = reinterpret_cast<const int*>(a.light_mode)[tid];
+            const int bid = reinterpret_cast<const int*>(a.light_bodyid)[tid];
+            const int tbid = reinterpret_cast<const int*>(a.light_targetbodyid)[tid];
+            const float* __restrict__ lpos_w = reinterpret_cast<const float*>(a.light_pos) + static_cast<size_t>((a.lpos_len > 1) ? (w % a.lpos_len) : 0) * static_cast<size_t>(a.s0_lpos);
+            const float* __restrict__ ldir_w = reinterpret_cast<const float*>(a.light_dir) + static_cast<size_t>((a.ldir_len > 1) ? (w % a.ldir_len) : 0) * static_cast<size_t>(a.s0_ldir);
+            float* __restrict__ lxpos_o = reinterpret_cast<float*>(a.light_xpos_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_lxpos) + tid * 3;
+            float* __restrict__ lxdir_o = reinterpret_cast<float*>(a.light_xdir_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_lxdir) + tid * 3;
+            const bool is_tgt = (lmode == a.cl_targetbody || lmode == a.cl_targetbodycom);
+            if (is_tgt && tbid < 0) {{
+                const float4 xq = s_xquat[bid];
+                float rx, ry, rz, dx, dy, dz;
+                _rot_vec_q(lpos_w[tid * 3 + 0], lpos_w[tid * 3 + 1], lpos_w[tid * 3 + 2], xq, rx, ry, rz);
+                _rot_vec_q(ldir_w[tid * 3 + 0], ldir_w[tid * 3 + 1], ldir_w[tid * 3 + 2], xq, dx, dy, dz);
+                lxpos_o[0] = s_xpos[bid * 3 + 0] + rx; lxpos_o[1] = s_xpos[bid * 3 + 1] + ry; lxpos_o[2] = s_xpos[bid * 3 + 2] + rz;
+                lxdir_o[0] = dx; lxdir_o[1] = dy; lxdir_o[2] = dz;
+            }} else {{
+                float dx, dy, dz;
+                if (lmode == a.cl_track) {{
+                    const float* __restrict__ ld0 = reinterpret_cast<const float*>(a.light_dir0) + static_cast<size_t>((a.ldir0_len > 1) ? (w % a.ldir0_len) : 0) * static_cast<size_t>(a.s0_ldir0) + tid * 3;
+                    const float* __restrict__ lp0 = reinterpret_cast<const float*>(a.light_pos0) + static_cast<size_t>((a.lpos0_len > 1) ? (w % a.lpos0_len) : 0) * static_cast<size_t>(a.s0_lpos0) + tid * 3;
+                    lxpos_o[0] = s_xpos[bid * 3 + 0] + lp0[0]; lxpos_o[1] = s_xpos[bid * 3 + 1] + lp0[1]; lxpos_o[2] = s_xpos[bid * 3 + 2] + lp0[2];
+                    dx = ld0[0]; dy = ld0[1]; dz = ld0[2];
+                }} else if (lmode == a.cl_trackcom) {{
+                    const float* __restrict__ ld0 = reinterpret_cast<const float*>(a.light_dir0) + static_cast<size_t>((a.ldir0_len > 1) ? (w % a.ldir0_len) : 0) * static_cast<size_t>(a.s0_ldir0) + tid * 3;
+                    const float* __restrict__ lpc0 = reinterpret_cast<const float*>(a.light_poscom0) + static_cast<size_t>((a.lposcom0_len > 1) ? (w % a.lposcom0_len) : 0) * static_cast<size_t>(a.s0_lposcom0) + tid * 3;
+                    lxpos_o[0] = s_scom[bid * 3 + 0] + lpc0[0]; lxpos_o[1] = s_scom[bid * 3 + 1] + lpc0[1]; lxpos_o[2] = s_scom[bid * 3 + 2] + lpc0[2];
+                    dx = ld0[0]; dy = ld0[1]; dz = ld0[2];
+                }} else if (is_tgt) {{
+                    const float4 xq = s_xquat[bid];
+                    float rx, ry, rz;
+                    _rot_vec_q(lpos_w[tid * 3 + 0], lpos_w[tid * 3 + 1], lpos_w[tid * 3 + 2], xq, rx, ry, rz);
+                    const float lx = s_xpos[bid * 3 + 0] + rx, ly = s_xpos[bid * 3 + 1] + ry, lz = s_xpos[bid * 3 + 2] + rz;
+                    lxpos_o[0] = lx; lxpos_o[1] = ly; lxpos_o[2] = lz;
+                    const float* __restrict__ tp = (lmode == a.cl_targetbodycom) ? (s_scom + tbid * 3) : (s_xpos + tbid * 3);
+                    dx = tp[0] - lx; dy = tp[1] - ly; dz = tp[2] - lz;
+                }} else {{
+                    const float4 xq = s_xquat[bid];
+                    float rx, ry, rz;
+                    _rot_vec_q(lpos_w[tid * 3 + 0], lpos_w[tid * 3 + 1], lpos_w[tid * 3 + 2], xq, rx, ry, rz);
+                    _rot_vec_q(ldir_w[tid * 3 + 0], ldir_w[tid * 3 + 1], ldir_w[tid * 3 + 2], xq, dx, dy, dz);
+                    lxpos_o[0] = s_xpos[bid * 3 + 0] + rx; lxpos_o[1] = s_xpos[bid * 3 + 1] + ry; lxpos_o[2] = s_xpos[bid * 3 + 2] + rz;
+                }}
+                _norm3(dx, dy, dz);
+                lxdir_o[0] = dx; lxdir_o[1] = dy; lxdir_o[2] = dz;
+            }}
+        }}
+    }}
+}}
+"""
+    h = hashlib.sha256((device.arch_str + "\n" + src).encode("utf-8")).hexdigest()[:16]
+    out_dir = os.path.join(cache_dir, f"hip_full_kin_{h}")
+    os.makedirs(out_dir, exist_ok=True)
+    cu_path = os.path.join(out_dir, f"{kernel_name}.cu")
+    hsaco_path = os.path.join(out_dir, f"{kernel_name}.hsaco")
+
+    if not os.path.exists(hsaco_path):
+        tmp_cu = f"{cu_path}.tmp.{os.getpid()}"
+        with open(tmp_cu, "w", encoding="utf-8") as f:
+            f.write(src)
+        os.replace(tmp_cu, cu_path)
+        tmp_hsaco = f"{hsaco_path}.tmp.{os.getpid()}"
+        from warp._src import build as _wp_build  # noqa: PLC0415
+
+        try:
+            _wp_build.build_cuda(
+                cu_path, device.arch_str, tmp_hsaco, pch_dir=None, config="release",
+                optimization_level=3, verify_fp=False, fast_math=True, fuse_fp=True,
+                use_precompiled_headers=False,
+            )
+            os.replace(tmp_hsaco, hsaco_path)
+        except Exception:
+            if os.path.exists(tmp_hsaco):
+                try:
+                    os.remove(tmp_hsaco)
+                except OSError:
+                    pass
+            return None
+
+    mod = runtime.core.wp_cuda_load_module(device.context, hsaco_path.encode("utf-8"))
+    if not mod:
+        return None
+    fn = runtime.core.wp_cuda_get_kernel(device.context, mod, kernel_name.encode("utf-8"))
+    if not fn:
+        return None
+    fn_int = int(fn.value) if hasattr(fn, "value") else int(fn)
+    mod_int = int(mod.value) if hasattr(mod, "value") else int(mod)
+    _FUSED_FULL_KIN_CACHE[key] = (mod_int, fn_int)
+    return fn_int
+
+
 def _plan_pass24_compos_camlight_fusion(
     core,
     device,
@@ -16568,6 +20376,373 @@ def _plan_pass24_compos_camlight_fusion(
                 )
 
         max_dim = max(nbody, njnt, ncam, nlight)
+
+        # Pass 24b: optionally fuse immediately preceding kinematics2 (_compute_body_inertial_frames -> _geom_l2g [-> _site_l2g])
+        if (
+            max_dim <= 64
+            and _KIN2_BODY_REGISTRY
+            and _KIN2_GEOM_REGISTRY
+            and os.environ.get("WARP_HIP_KIN2_COMPOS_FUSION", "1") != "0"
+        ):
+            def _prev_kernel(node: int) -> _KernelNodeInfo | None:
+                cur = node
+                visited = {cur}
+                for _ in range(10):
+                    preds = p_rev.get(cur, ())
+                    if len(preds) != 1:
+                        return None
+                    prv = preds[0]
+                    if prv in visited or len(p_fwd.get(prv, ())) != 1:
+                        return None
+                    visited.add(prv)
+                    if prv in p_kernels:
+                        return p_kernels[prv]
+                    if int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(prv))) in _TR:
+                        cur = prv
+                        continue
+                    return None
+                return None
+
+            k_p1 = _prev_kernel(sc_node)
+            s_info: _KernelNodeInfo | None = None
+            g_info: _KernelNodeInfo | None = None
+            b_info: _KernelNodeInfo | None = None
+            if k_p1 is not None and k_p1.node not in used_nodes:
+                if k_p1.func in _KIN2_SITE_REGISTRY:
+                    s_info = k_p1
+                    k_p2 = _prev_kernel(s_info.node)
+                    if k_p2 is not None and k_p2.node not in used_nodes and k_p2.func in _KIN2_GEOM_REGISTRY:
+                        g_info = k_p2
+                elif k_p1.func in _KIN2_GEOM_REGISTRY:
+                    g_info = k_p1
+                if g_info is not None:
+                    k_p3 = _prev_kernel(g_info.node)
+                    if k_p3 is not None and k_p3.node not in used_nodes and k_p3.func in _KIN2_BODY_REGISTRY:
+                        b_info = k_p3
+
+            if b_info is not None and g_info is not None:
+                bb = _read_launch_bounds(b_info.kernel_params, 2)
+                gb = _read_launch_bounds(g_info.kernel_params, 2)
+                sb = _read_launch_bounds(s_info.kernel_params, 2) if s_info is not None else None
+                b_ds = [_rd(b_info, i) for i in range(6)]
+                g_ds = [_rd(g_info, i) for i in range(10)]
+                s_ds = ([_rd(s_info, i) for i in range(7)] if s_info is not None else None)
+                kin_ok = (
+                    bb is not None and gb is not None
+                    and int(bb.shape[0]) == nworld and int(bb.shape[1]) == nbody
+                    and int(gb.shape[0]) == nworld and int(gb.shape[1]) > 0
+                    and all(d is not None and d.data for d in (*b_ds, *g_ds))
+                    and b_ds[4].data == xipos.data and b_ds[5].data == xiquat.data
+                    and b_ds[3].data == xquat.data and g_ds[6].data == b_ds[2].data and g_ds[7].data == xquat.data
+                    and g_ds[0].data == c_broot.data
+                    and (xpos_d is None or xpos_d.data == b_ds[2].data)
+                    and all(d.strides[1] == 12 for d in (b_ds[0], b_ds[2], g_ds[4], g_ds[8]))
+                    and all(d.strides[1] == 16 and (int(d.strides[0]) % 16) == 0 for d in (b_ds[1], g_ds[5], g_ds[9]))
+                    and all(d.strides[0] == 4 for d in (g_ds[0], g_ds[1], g_ds[2], g_ds[3]))
+                )
+                nsite_k = 0
+                if kin_ok and s_info is not None:
+                    if (
+                        sb is not None and int(sb.shape[0]) == nworld and int(sb.shape[1]) > 0
+                        and s_ds is not None and all(d is not None and d.data for d in s_ds)
+                        and s_ds[3].data == b_ds[2].data and s_ds[4].data == xquat.data
+                        and s_ds[0].strides[0] == 4
+                        and all(d.strides[1] == 12 for d in (s_ds[1], s_ds[5]))
+                        and all(d.strides[1] == 16 and (int(d.strides[0]) % 16) == 0 for d in (s_ds[2], s_ds[6]))
+                    ):
+                        nsite_k = int(sb.shape[1])
+                    else:
+                        kin_ok = False
+                if kin_ok:
+                    # Pass 24c: optionally fuse immediately preceding _kinematics_branch (kin1 + kin2 + com_pos + camlight)
+                    fk_done = False
+                    if (
+                        max_dim <= 32
+                        and nworld >= 256
+                        and _KIN_BRANCH_REGISTRY
+                        and os.environ.get("WARP_HIP_FULL_KINEMATICS_FUSION", "1") != "0"
+                    ):
+                        k1_info = _prev_kernel(b_info.node)
+                        if k1_info is not None and k1_info.node not in used_nodes and k1_info.func in _KIN_BRANCH_REGISTRY:
+                            km1 = _KIN_BRANCH_REGISTRY[k1_info.func]
+                            kb1 = _read_launch_bounds(k1_info.kernel_params, 2)
+                            k1_ds = [_rd(k1_info, i) for i in range(20)]
+                            if (
+                                kb1 is not None
+                                and int(kb1.shape[0]) == nworld
+                                and 1 <= int(kb1.shape[1]) <= 64
+                                and all(d is not None and (idx in (14, 15) or d.data) for idx, d in enumerate(k1_ds))
+                            ):
+                                (
+                                    k_qpos0, k_bpar, k_bmoc, k_bjnum, k_bjadr, k_bpos, k_bquat, k_jtype, k_jqadr,
+                                    k_jpos, k_jaxis, k_bbr, k_bbst, k_qpos, k_mpos, k_mquat, k_xpos, k_xquat, k_xanc, k_xax,
+                                ) = k1_ds
+                                nbranch1 = int(kb1.shape[1])
+                                if (
+                                    k_xpos.data == b_ds[2].data
+                                    and k_xquat.data == xquat.data
+                                    and k_xanc.data == xanc.data
+                                    and k_xax.data == xax.data
+                                    and k_jtype.data == jtype.data
+                                    and k_bmoc.data == g_ds[2].data
+                                    and all(d.strides[0] == 4 for d in (k_bpar, k_bmoc, k_bjnum, k_bjadr, k_jtype, k_jqadr, k_bbst, k_bbr))
+                                    and all(d.strides[1] == 4 for d in (k_qpos0, k_qpos))
+                                    and all(d.strides[1] == 12 for d in (k_bpos, k_jpos, k_jaxis, k_xpos, k_xanc, k_xax))
+                                    and (not k_mpos.data or k_mpos.strides[1] == 12)
+                                    and all(d.strides[1] == 16 and (int(d.strides[0]) % 16) == 0 for d in (k_bquat, k_xquat))
+                                    and (not k_mquat.data or (k_mquat.strides[1] == 16 and (int(k_mquat.strides[0]) % 16) == 0))
+                                    and int(k_bbst.shape[0]) >= nbranch1 + 1
+                                ):
+                                    import struct as _st24  # noqa: PLC0415
+                                    import numpy as _np24  # noqa: PLC0415
+
+                                    raw_st = _hip_memcpy_d2h(int(k_bbst.data), (nbranch1 + 1) * 4)
+                                    if raw_st is not None and len(raw_st) == (nbranch1 + 1) * 4:
+                                        starts = _st24.unpack(f"<{nbranch1 + 1}i", raw_st)
+                                        tot_br = starts[nbranch1]
+                                        if 0 < tot_br <= int(k_bbr.shape[0]) and tot_br <= 2048:
+                                            raw_br = _hip_memcpy_d2h(int(k_bbr.data), tot_br * 4)
+                                            if raw_br is not None and len(raw_br) == tot_br * 4:
+                                                branches = _st24.unpack(f"<{tot_br}i", raw_br)
+                                                parent_map: dict[int, int] = {}
+                                                topo_order: list[int] = []
+                                                topo_ok = True
+                                                for b_i in range(nbranch1):
+                                                    st_i, en_i = starts[b_i], starts[b_i + 1]
+                                                    if st_i < 0 or en_i < st_i or en_i > tot_br:
+                                                        topo_ok = False
+                                                        break
+                                                    for k_i in range(st_i, en_i):
+                                                        bid = branches[k_i]
+                                                        if bid <= 0 or bid >= nbody:
+                                                            topo_ok = False
+                                                            break
+                                                        par = 0 if k_i == st_i else branches[k_i - 1]
+                                                        if bid in parent_map:
+                                                            if parent_map[bid] != par:
+                                                                topo_ok = False
+                                                                break
+                                                        else:
+                                                            parent_map[bid] = par
+                                                            topo_order.append(bid)
+                                                    if not topo_ok:
+                                                        break
+                                                if topo_ok and len(topo_order) == nbody - 1:
+                                                    depth_map = {0: 0}
+                                                    levels_dict: dict[int, list[int]] = {}
+                                                    for bid in topo_order:
+                                                        d_b = depth_map[parent_map[bid]] + 1
+                                                        depth_map[bid] = d_b
+                                                        levels_dict.setdefault(d_b, []).append(bid)
+                                                    nlevels = max(levels_dict.keys())
+                                                    l_starts = [0]
+                                                    l_bodies: list[int] = []
+                                                    for d_i in range(1, nlevels + 1):
+                                                        l_bodies.extend(levels_dict.get(d_i, ()))
+                                                        l_starts.append(len(l_bodies))
+                                                    max_lw = max(l_starts[i + 1] - l_starts[i] for i in range(nlevels))
+                                                    fk_lanes = 0
+                                                    if (
+                                                        nbody >= 24
+                                                        and (2 * 16 * (nbody * 7 + njnt * 6) * 4 > 32768)
+                                                        and 2 * (nbody - 1) >= 5 * nlevels
+                                                        and max_lw <= 32
+                                                    ):
+                                                        fk_lanes = 32
+                                                    elif (
+                                                        nbody <= 16
+                                                        and njnt <= 16
+                                                        and max_lw <= 16
+                                                        and int(gb.shape[1]) + nsite_k <= 64
+                                                        and os.environ.get("WARP_HIP_FULL_KIN16_FUSION", "1") != "0"
+                                                    ):
+                                                        fk_lanes = 16
+                                                    if fk_lanes > 0:
+                                                        fn_fk = _compile_fused_full_kinematics(
+                                                            device, runtime, s_info is not None, cam_info is not None, light_info is not None, lanes=fk_lanes
+                                                        )
+                                                        if fn_fk:
+                                                            tbl = _np24.array(l_starts + l_bodies, dtype=_np24.int32).tobytes()
+                                                            dev_tbl = core.wp_hip_graph_alloc_sideband(
+                                                                ctypes.c_void_p(parent_graph), ctypes.c_size_t(len(tbl))
+                                                            )
+                                                            if dev_tbl and _hip_memcpy_h2d(int(dev_tbl), tbl):
+                                                                cdm = _CDOF_REGISTRY[cd_info.func]
+                                                                fk_args = _FullKinArgs(
+                                                                    nworld=nworld, nbody=nbody, njnt=njnt, ngeom=int(gb.shape[1]),
+                                                                    nsite=nsite_k, ncam=ncam, nlight=nlight, nlevels=nlevels,
+                                                                    jt_free=km1["jt_free"], jt_ball=km1["jt_ball"], jt_slide=km1["jt_slide"], jt_hinge=km1["jt_hinge"],
+                                                                    cl_track=cl_track, cl_trackcom=cl_trackcom, cl_targetbody=cl_targetbody, cl_targetbodycom=cl_targetbodycom,
+                                                                    qpos0_len=int(k_qpos0.shape[0]), bpos_len=int(k_bpos.shape[0]), bquat_len=int(k_bquat.shape[0]),
+                                                                    jpos_len=int(k_jpos.shape[0]), jaxis_len=int(k_jaxis.shape[0]),
+                                                                    bipos_len=int(b_ds[0].shape[0]), biquat_len=int(b_ds[1].shape[0]),
+                                                                    gpos_len=int(g_ds[4].shape[0]), gquat_len=int(g_ds[5].shape[0]),
+                                                                    spos_len=int(s_ds[1].shape[0]) if s_ds else 0, squat_len=int(s_ds[2].shape[0]) if s_ds else 0,
+                                                                    bmass_len=int(bmass.shape[0]), bsmass_len=int(bsmass.shape[0]), binert_len=int(binert.shape[0]),
+                                                                    s0_qpos0=int(k_qpos0.strides[0]) // 4, s0_bpos=int(k_bpos.strides[0]) // 4,
+                                                                    s0_bquat=int(k_bquat.strides[0]) // 4, s0_jpos=int(k_jpos.strides[0]) // 4,
+                                                                    s0_jaxis=int(k_jaxis.strides[0]) // 4, s0_qpos=int(k_qpos.strides[0]) // 4,
+                                                                    s0_mpos=int(k_mpos.strides[0]) // 4, s0_mquat=int(k_mquat.strides[0]) // 4,
+                                                                    s0_bipos=int(b_ds[0].strides[0]) // 4, s0_biquat=int(b_ds[1].strides[0]) // 4,
+                                                                    s0_xpos=int(k_xpos.strides[0]) // 4, s0_xquat=int(k_xquat.strides[0]) // 4,
+                                                                    s0_xanc=int(k_xanc.strides[0]) // 4, s0_xax=int(k_xax.strides[0]) // 4,
+                                                                    s0_xipos=int(xipos.strides[0]) // 4, s0_xiquat=int(xiquat.strides[0]) // 4,
+                                                                    s0_gpos=int(g_ds[4].strides[0]) // 4, s0_gquat=int(g_ds[5].strides[0]) // 4,
+                                                                    s0_gxpos=int(g_ds[8].strides[0]) // 4, s0_gxquat=int(g_ds[9].strides[0]) // 4,
+                                                                    s0_spos=(int(s_ds[1].strides[0]) // 4) if s_ds else 0, s0_squat=(int(s_ds[2].strides[0]) // 4) if s_ds else 0,
+                                                                    s0_sxpos=(int(s_ds[5].strides[0]) // 4) if s_ds else 0, s0_sxquat=(int(s_ds[6].strides[0]) // 4) if s_ds else 0,
+                                                                    s0_bmass=int(bmass.strides[0]) // 4, s0_bsmass=int(bsmass.strides[0]) // 4, s0_binert=int(binert.strides[0]) // 4,
+                                                                    s0_scom=int(scom.strides[0]) // 4, s0_cinert=int(cinert.strides[0]) // 4, s0_cdof=int(cdof.strides[0]) // 4,
+                                                                    cpos_len=int(cam_ds[3].shape[0]) if cam_ds else 0, cquat_len=int(cam_ds[4].shape[0]) if cam_ds else 0,
+                                                                    cposcom0_len=int(cam_ds[5].shape[0]) if cam_ds else 0, cpos0_len=int(cam_ds[6].shape[0]) if cam_ds else 0, cmat0_len=int(cam_ds[7].shape[0]) if cam_ds else 0,
+                                                                    s0_cpos=(int(cam_ds[3].strides[0]) // 4) if cam_ds else 0, s0_cquat=(int(cam_ds[4].strides[0]) // 4) if cam_ds else 0,
+                                                                    s0_cposcom0=(int(cam_ds[5].strides[0]) // 4) if cam_ds else 0, s0_cpos0=(int(cam_ds[6].strides[0]) // 4) if cam_ds else 0,
+                                                                    s0_cmat0=(int(cam_ds[7].strides[0]) // 4) if cam_ds else 0, s0_cxpos=(int(cam_ds[11].strides[0]) // 4) if cam_ds else 0, s0_cxmat=(int(cam_ds[12].strides[0]) // 4) if cam_ds else 0,
+                                                                    lpos_len=int(light_ds[3].shape[0]) if light_ds else 0, ldir_len=int(light_ds[4].shape[0]) if light_ds else 0,
+                                                                    lposcom0_len=int(light_ds[5].shape[0]) if light_ds else 0, lpos0_len=int(light_ds[6].shape[0]) if light_ds else 0, ldir0_len=int(light_ds[7].shape[0]) if light_ds else 0,
+                                                                    s0_lpos=(int(light_ds[3].strides[0]) // 4) if light_ds else 0, s0_ldir=(int(light_ds[4].strides[0]) // 4) if light_ds else 0,
+                                                                    s0_lposcom0=(int(light_ds[5].strides[0]) // 4) if light_ds else 0, s0_lpos0=(int(light_ds[6].strides[0]) // 4) if light_ds else 0,
+                                                                    s0_ldir0=(int(light_ds[7].strides[0]) // 4) if light_ds else 0, s0_lxpos=(int(light_ds[11].strides[0]) // 4) if light_ds else 0, s0_lxdir=(int(light_ds[12].strides[0]) // 4) if light_ds else 0,
+                                                                    level_starts=int(dev_tbl), level_bodies=int(dev_tbl) + len(l_starts) * 4,
+                                                                    qpos0=int(k_qpos0.data), body_parentid=int(k_bpar.data), body_mocapid=int(k_bmoc.data),
+                                                                    body_jntnum=int(k_bjnum.data), body_jntadr=int(k_bjadr.data), body_pos=int(k_bpos.data), body_quat=int(k_bquat.data),
+                                                                    jnt_type=int(k_jtype.data), jnt_qposadr=int(k_jqadr.data), jnt_pos=int(k_jpos.data), jnt_axis=int(k_jaxis.data),
+                                                                    qpos_in=int(k_qpos.data), mocap_pos_in=int(k_mpos.data), mocap_quat_in=int(k_mquat.data),
+                                                                    body_ipos=int(b_ds[0].data), body_iquat=int(b_ds[1].data),
+                                                                    xpos_out=int(k_xpos.data), xquat_out=int(k_xquat.data), xanchor_out=int(k_xanc.data), xaxis_out=int(k_xax.data),
+                                                                    xipos_out=int(xipos.data), xiquat_out=int(xiquat.data),
+                                                                    body_rootid=int(c_broot.data), body_weldid=int(g_ds[1].data),
+                                                                    geom_bodyid=int(g_ds[3].data), geom_pos=int(g_ds[4].data), geom_quat=int(g_ds[5].data),
+                                                                    geom_xpos_out=int(g_ds[8].data), geom_xquat_out=int(g_ds[9].data),
+                                                                    site_bodyid=int(s_ds[0].data) if s_ds else 0, site_pos=int(s_ds[1].data) if s_ds else 0, site_quat=int(s_ds[2].data) if s_ds else 0,
+                                                                    site_xpos_out=int(s_ds[5].data) if s_ds else 0, site_xquat_out=int(s_ds[6].data) if s_ds else 0,
+                                                                    body_mass=int(bmass.data), body_subtreemass=int(bsmass.data), body_subtreenum=int(bsubnum.data),
+                                                                    body_inertia=int(binert.data), subtree_com_out=int(scom.data), cinert_out=int(cinert.data),
+                                                                    jnt_dofadr=int(jdofadr.data), jnt_bodyid=int(jbodyid.data), cdof_out=int(cdof.data),
+                                                                    cam_mode=int(cam_ds[0].data) if cam_ds else 0, cam_bodyid=int(cam_ds[1].data) if cam_ds else 0, cam_targetbodyid=int(cam_ds[2].data) if cam_ds else 0,
+                                                                    cam_pos=int(cam_ds[3].data) if cam_ds else 0, cam_quat=int(cam_ds[4].data) if cam_ds else 0, cam_poscom0=int(cam_ds[5].data) if cam_ds else 0,
+                                                                    cam_pos0=int(cam_ds[6].data) if cam_ds else 0, cam_mat0=int(cam_ds[7].data) if cam_ds else 0,
+                                                                    cam_xpos_out=int(cam_ds[11].data) if cam_ds else 0, cam_xmat_out=int(cam_ds[12].data) if cam_ds else 0,
+                                                                    light_mode=int(light_ds[0].data) if light_ds else 0, light_bodyid=int(light_ds[1].data) if light_ds else 0, light_targetbodyid=int(light_ds[2].data) if light_ds else 0,
+                                                                    light_pos=int(light_ds[3].data) if light_ds else 0, light_dir=int(light_ds[4].data) if light_ds else 0, light_poscom0=int(light_ds[5].data) if light_ds else 0,
+                                                                    light_pos0=int(light_ds[6].data) if light_ds else 0, light_dir0=int(light_ds[7].data) if light_ds else 0,
+                                                                    light_xpos_out=int(light_ds[11].data) if light_ds else 0, light_xdir_out=int(light_ds[12].data) if light_ds else 0,
+                                                                )
+                                                                fk_sz = ctypes.sizeof(_FullKinArgs)
+                                                                fk_buf = core.wp_hip_graph_alloc_host_params(
+                                                                    ctypes.c_void_p(parent_graph), ctypes.c_size_t(16 + fk_sz)
+                                                                )
+                                                                if fk_buf:
+                                                                    fk_addr = int(fk_buf) + 16
+                                                                    ctypes.memmove(fk_addr, ctypes.byref(fk_args), fk_sz)
+                                                                    ctypes.c_uint64.from_address(int(fk_buf)).value = fk_addr
+                                                                    pos_f = (nbody * 3 + 3) & ~3
+                                                                    jnt_f = (njnt * 3 + 3) & ~3
+                                                                    trig_f = 32 if fk_lanes == 16 else 0
+                                                                    fk_wpb = 128 // fk_lanes
+                                                                    per_w = (pos_f + nbody * 4 + nbody * 6 + jnt_f * 2 + trig_f + ((nbody + 3) >> 2) + 3) & ~3
+                                                                    fk_smem = fk_wpb * per_w * 4
+                                                                    fk_grid = ((nworld + fk_wpb - 1) // fk_wpb, 1, 1)
+                                                                    if _set_kernel_node_info(
+                                                                        core, k1_info.node, fn_fk, fk_grid, (128, 1, 1), fk_smem, int(fk_buf), ok_ret
+                                                                    ):
+                                                                        to_rm = [b_info.node, g_info.node, sc_node, scw_info.node, ci_info.node, cd_info.node]
+                                                                        if s_info is not None:
+                                                                            to_rm.append(s_info.node)
+                                                                        if cam_info is not None:
+                                                                            to_rm.append(cam_info.node)
+                                                                        if light_info is not None:
+                                                                            to_rm.append(light_info.node)
+                                                                        for rn in to_rm:
+                                                                            core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(rn))
+                                                                            used_nodes.add(rn)
+                                                                        used_nodes.add(k1_info.node)
+                                                                        fused += 1
+                                                                        fk_done = True
+                    if fk_done:
+                        continue
+                    if int(gb.shape[1]) + nsite_k > 256:
+                        pass
+                    else:
+                        k2c_lanes = 16 if max_dim <= 16 else (32 if max_dim <= 32 else 64)
+                        k2c_blk = 64 if k2c_lanes == 16 else 128
+                        k2c_wpb = k2c_blk // k2c_lanes
+                        fn_k2c = _compile_fused_kin2_compos(device, runtime, s_info is not None, cam_info is not None, light_info is not None, k2c_lanes)
+                        if fn_k2c:
+                            cdm = _CDOF_REGISTRY[cd_info.func]
+                            k_args = _Kin2ComPosArgs(
+                                nworld=nworld, nbody=nbody, njnt=njnt, ngeom=int(gb.shape[1]), nsite=nsite_k, ncam=ncam, nlight=nlight,
+                                jt_free=cdm["jt_free"], jt_ball=cdm["jt_ball"], jt_slide=cdm["jt_slide"], jt_hinge=cdm["jt_hinge"],
+                                cl_track=cl_track, cl_trackcom=cl_trackcom, cl_targetbody=cl_targetbody, cl_targetbodycom=cl_targetbodycom,
+                                bipos_len=int(b_ds[0].shape[0]), biquat_len=int(b_ds[1].shape[0]),
+                                gpos_len=int(g_ds[4].shape[0]), gquat_len=int(g_ds[5].shape[0]),
+                                spos_len=int(s_ds[1].shape[0]) if s_ds else 0, squat_len=int(s_ds[2].shape[0]) if s_ds else 0,
+                                bmass_len=int(bmass.shape[0]), bsmass_len=int(bsmass.shape[0]), binert_len=int(binert.shape[0]),
+                                s0_bipos=int(b_ds[0].strides[0]) // 4, s0_biquat=int(b_ds[1].strides[0]) // 4,
+                                s0_xpos=int(b_ds[2].strides[0]) // 4, s0_xquat=int(xquat.strides[0]) // 4,
+                                s0_xipos=int(xipos.strides[0]) // 4, s0_xiquat=int(xiquat.strides[0]) // 4,
+                                s0_gpos=int(g_ds[4].strides[0]) // 4, s0_gquat=int(g_ds[5].strides[0]) // 4,
+                                s0_gxpos=int(g_ds[8].strides[0]) // 4, s0_gxquat=int(g_ds[9].strides[0]) // 4,
+                                s0_spos=(int(s_ds[1].strides[0]) // 4) if s_ds else 0, s0_squat=(int(s_ds[2].strides[0]) // 4) if s_ds else 0,
+                                s0_sxpos=(int(s_ds[5].strides[0]) // 4) if s_ds else 0, s0_sxquat=(int(s_ds[6].strides[0]) // 4) if s_ds else 0,
+                                s0_bmass=int(bmass.strides[0]) // 4, s0_bsmass=int(bsmass.strides[0]) // 4, s0_binert=int(binert.strides[0]) // 4,
+                                s0_scom=int(scom.strides[0]) // 4, s0_cinert=int(cinert.strides[0]) // 4,
+                                s0_xanc=int(xanc.strides[0]) // 4, s0_xax=int(xax.strides[0]) // 4, s0_cdof=int(cdof.strides[0]) // 4,
+                                cpos_len=int(cam_ds[3].shape[0]) if cam_ds else 0, cquat_len=int(cam_ds[4].shape[0]) if cam_ds else 0,
+                                cposcom0_len=int(cam_ds[5].shape[0]) if cam_ds else 0, cpos0_len=int(cam_ds[6].shape[0]) if cam_ds else 0, cmat0_len=int(cam_ds[7].shape[0]) if cam_ds else 0,
+                                s0_cpos=(int(cam_ds[3].strides[0]) // 4) if cam_ds else 0, s0_cquat=(int(cam_ds[4].strides[0]) // 4) if cam_ds else 0,
+                                s0_cposcom0=(int(cam_ds[5].strides[0]) // 4) if cam_ds else 0, s0_cpos0=(int(cam_ds[6].strides[0]) // 4) if cam_ds else 0,
+                                s0_cmat0=(int(cam_ds[7].strides[0]) // 4) if cam_ds else 0, s0_cxpos=(int(cam_ds[11].strides[0]) // 4) if cam_ds else 0, s0_cxmat=(int(cam_ds[12].strides[0]) // 4) if cam_ds else 0,
+                                lpos_len=int(light_ds[3].shape[0]) if light_ds else 0, ldir_len=int(light_ds[4].shape[0]) if light_ds else 0,
+                                lposcom0_len=int(light_ds[5].shape[0]) if light_ds else 0, lpos0_len=int(light_ds[6].shape[0]) if light_ds else 0, ldir0_len=int(light_ds[7].shape[0]) if light_ds else 0,
+                                s0_lpos=(int(light_ds[3].strides[0]) // 4) if light_ds else 0, s0_ldir=(int(light_ds[4].strides[0]) // 4) if light_ds else 0,
+                                s0_lposcom0=(int(light_ds[5].strides[0]) // 4) if light_ds else 0, s0_lpos0=(int(light_ds[6].strides[0]) // 4) if light_ds else 0,
+                                s0_ldir0=(int(light_ds[7].strides[0]) // 4) if light_ds else 0, s0_lxpos=(int(light_ds[11].strides[0]) // 4) if light_ds else 0, s0_lxdir=(int(light_ds[12].strides[0]) // 4) if light_ds else 0,
+                                body_ipos=int(b_ds[0].data), body_iquat=int(b_ds[1].data),
+                                xpos_in=int(b_ds[2].data), xquat_in=int(xquat.data), xipos_out=int(xipos.data), xiquat_out=int(xiquat.data),
+                                body_rootid=int(c_broot.data), body_weldid=int(g_ds[1].data), body_mocapid=int(g_ds[2].data),
+                                geom_bodyid=int(g_ds[3].data), geom_pos=int(g_ds[4].data), geom_quat=int(g_ds[5].data),
+                                geom_xpos_out=int(g_ds[8].data), geom_xquat_out=int(g_ds[9].data),
+                                site_bodyid=int(s_ds[0].data) if s_ds else 0, site_pos=int(s_ds[1].data) if s_ds else 0, site_quat=int(s_ds[2].data) if s_ds else 0,
+                                site_xpos_out=int(s_ds[5].data) if s_ds else 0, site_xquat_out=int(s_ds[6].data) if s_ds else 0,
+                                body_mass=int(bmass.data), body_subtreemass=int(bsmass.data), body_subtreenum=int(bsubnum.data),
+                                body_inertia=int(binert.data), subtree_com_out=int(scom.data), cinert_out=int(cinert.data),
+                                jnt_type=int(jtype.data), jnt_dofadr=int(jdofadr.data), jnt_bodyid=int(jbodyid.data),
+                                xanchor_in=int(xanc.data), xaxis_in=int(xax.data), cdof_out=int(cdof.data),
+                                cam_mode=int(cam_ds[0].data) if cam_ds else 0, cam_bodyid=int(cam_ds[1].data) if cam_ds else 0, cam_targetbodyid=int(cam_ds[2].data) if cam_ds else 0,
+                                cam_pos=int(cam_ds[3].data) if cam_ds else 0, cam_quat=int(cam_ds[4].data) if cam_ds else 0, cam_poscom0=int(cam_ds[5].data) if cam_ds else 0,
+                                cam_pos0=int(cam_ds[6].data) if cam_ds else 0, cam_mat0=int(cam_ds[7].data) if cam_ds else 0,
+                                cam_xpos_out=int(cam_ds[11].data) if cam_ds else 0, cam_xmat_out=int(cam_ds[12].data) if cam_ds else 0,
+                                light_mode=int(light_ds[0].data) if light_ds else 0, light_bodyid=int(light_ds[1].data) if light_ds else 0, light_targetbodyid=int(light_ds[2].data) if light_ds else 0,
+                                light_pos=int(light_ds[3].data) if light_ds else 0, light_dir=int(light_ds[4].data) if light_ds else 0, light_poscom0=int(light_ds[5].data) if light_ds else 0,
+                                light_pos0=int(light_ds[6].data) if light_ds else 0, light_dir0=int(light_ds[7].data) if light_ds else 0,
+                                light_xpos_out=int(light_ds[11].data) if light_ds else 0, light_xdir_out=int(light_ds[12].data) if light_ds else 0,
+                            )
+                            k_sz = ctypes.sizeof(_Kin2ComPosArgs)
+                            k_buf = core.wp_hip_graph_alloc_host_params(ctypes.c_void_p(parent_graph), ctypes.c_size_t(16 + k_sz))
+                            if k_buf:
+                                k_addr = int(k_buf) + 16
+                                ctypes.memmove(k_addr, ctypes.byref(k_args), k_sz)
+                                ctypes.c_uint64.from_address(int(k_buf)).value = k_addr
+                                pos_f = (nbody * 3 + 3) & ~3
+                                per_w = (pos_f + nbody * 4 + nbody * 6 + ((nbody + 3) >> 2) + 3) & ~3
+                                k_smem = k2c_wpb * per_w * 4
+                                k_grid = ((nworld + k2c_wpb - 1) // k2c_wpb, 1, 1)
+                                if _set_kernel_node_info(core, b_info.node, fn_k2c, k_grid, (k2c_blk, 1, 1), k_smem, int(k_buf), ok_ret):
+                                    to_rm = [g_info.node, sc_node, scw_info.node, ci_info.node, cd_info.node]
+                                    if s_info is not None:
+                                        to_rm.append(s_info.node)
+                                    if cam_info is not None:
+                                        to_rm.append(cam_info.node)
+                                    if light_info is not None:
+                                        to_rm.append(light_info.node)
+                                    for rn in to_rm:
+                                        core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(rn))
+                                        used_nodes.add(rn)
+                                    used_nodes.add(b_info.node)
+                                    fused += 1
+                                    continue
+
         if max_dim <= 16:
             lanes = 16
             wpb = 8
@@ -16697,7 +20872,7 @@ def _append_chol_solve_block_tag(adj, forward_body: str, writes_out: list[int]) 
         return
     n = int(m.group(1))
     upper = 1 if m.group(2) == "true" else 0
-    if not (2 <= n <= 12):
+    if not (2 <= n <= 32):
         return
     writes_out.extend([_RW_TAG_CHOL_SOLVE_BLOCK, 3, n, upper, 9])
 
@@ -16906,7 +21081,7 @@ def _plan_pass25_subwave16_cholesky(
             continue
         nworld = int(b.shape[0])
         nblk = int(b.shape[1])
-        if nblk != 1 or nworld < 16384:
+        if n > 12 or nblk != 1 or nworld < 16384:
             continue
         M_in = _read_array_desc(ki.kernel_params, 2)
         beid = _read_array_desc(ki.kernel_params, 4)
@@ -16941,6 +21116,6149 @@ def _plan_pass25_subwave16_cholesky(
             rewritten += 1
 
     return rewritten
+
+
+def _append_euler_advance_tags(adj, forward_body: str, writes_out: list[int]) -> None:
+    """Structurally match _next_velocity, _next_position, _next_time, _compute_damping_deriv, _euler_damp_qfrc for Pass 27."""
+    import ast as _ast  # noqa: PLC0415
+    import re  # noqa: PLC0415
+    from warp._src import hip_stage_fusions as _hsf  # noqa: PLC0415
+    from warp._src.types import array, float32, int32, matches_array_class  # noqa: PLC0415
+
+    args = getattr(adj, "args", ())
+    nargs = len(args)
+
+    def _is_1d(k: int, dt) -> bool:
+        return matches_array_class(args[k].type, array) and args[k].type.ndim == 1 and args[k].type.dtype == dt
+
+    def _is_2d(k: int, dt) -> bool:
+        return matches_array_class(args[k].type, array) and args[k].type.ndim == 2 and args[k].type.dtype == dt
+
+    # 1. _next_velocity (enable_sleep=False): 2D, 7 args
+    if (
+        adj.kernel_dim == 2
+        and nargs == 7
+        and _is_1d(0, float32)
+        and _is_1d(1, int32)
+        and _is_2d(2, float32)
+        and _is_2d(3, float32)
+        and _is_2d(4, int32)
+        and args[5].type == float32
+        and _is_2d(6, float32)
+        and f"var_{args[4].label}" not in forward_body
+        and f"var_{args[0].label}" in forward_body
+        and f"var_{args[2].label}" in forward_body
+        and f"var_{args[3].label}" in forward_body
+        and f"var_{args[5].label}" in forward_body
+        and f"wp::array_store(var_{args[6].label}," in forward_body
+        and "for (" not in forward_body
+        and "while (" not in forward_body
+    ):
+        writes_out.extend([_RW_TAG_NEXT_VEL, 0])
+        return
+
+    # 2. _euler_damp_qfrc (enable_sleep=False): 2D, 7 args
+    if (
+        adj.kernel_dim == 2
+        and nargs == 7
+        and _is_1d(0, float32)
+        and _is_1d(1, int32)
+        and _is_1d(2, int32)
+        and _is_1d(3, int32)
+        and _is_2d(4, int32)
+        and _is_2d(5, float32)
+        and _is_2d(6, float32)
+        and f"var_{args[4].label}" not in forward_body
+        and f"var_{args[0].label}" in forward_body
+        and f"var_{args[2].label}" in forward_body
+        and f"var_{args[3].label}" in forward_body
+        and f"var_{args[5].label}" in forward_body
+        and f"var_{args[6].label}" in forward_body
+        and "for (" not in forward_body
+        and "while (" not in forward_body
+    ):
+        writes_out.extend([_RW_TAG_EULER_DAMP_QFRC, 0])
+        return
+
+    # 3. _next_position (enable_sleep=False): 2D, 11 args
+    if (
+        adj.kernel_dim == 2
+        and nargs == 11
+        and _is_1d(0, float32)
+        and all(_is_1d(k, int32) for k in (1, 2, 3, 4, 5))
+        and _is_2d(6, float32)
+        and _is_2d(7, float32)
+        and _is_2d(8, int32)
+        and args[9].type == float32
+        and _is_2d(10, float32)
+        and f"var_{args[8].label}" not in forward_body
+        and f"var_{args[2].label}" in forward_body
+        and f"var_{args[3].label}" in forward_body
+        and f"var_{args[4].label}" in forward_body
+        and f"var_{args[6].label}" in forward_body
+        and f"var_{args[7].label}" in forward_body
+        and f"var_{args[10].label}" in forward_body
+        and "wp::quat_t<" in forward_body
+    ):
+        # Extract FREE and BALL enum constants structurally from AST if/elif chain
+        free_val, ball_val = 0, 1
+        body = _hsf._folded_body(adj)
+        if body is not None:
+            for st in body:
+                if isinstance(st, _ast.If) and isinstance(st.test, _ast.Compare) and len(st.test.comparators) == 1:
+                    c0 = st.test.comparators[0]
+                    if isinstance(c0, _ast.Constant) and isinstance(c0.value, int):
+                        free_val = int(c0.value)
+                    if st.orelse and isinstance(st.orelse[0], _ast.If):
+                        t1 = st.orelse[0].test
+                        if isinstance(t1, _ast.Compare) and len(t1.comparators) == 1:
+                            c1 = t1.comparators[0]
+                            if isinstance(c1, _ast.Constant) and isinstance(c1.value, int):
+                                ball_val = int(c1.value)
+                    break
+        writes_out.extend([_RW_TAG_NEXT_POS, 2, free_val, ball_val])
+        return
+
+    # 4. _next_time: 1D, 10 args
+    if (
+        adj.kernel_dim == 1
+        and nargs == 10
+        and _is_1d(0, float32)
+        and _is_1d(1, int32)
+        and _is_1d(2, float32)
+        and args[3].type == int32
+        and args[4].type == int32
+        and args[5].type == int32
+        and _is_1d(6, int32)
+        and _is_1d(7, int32)
+        and _is_1d(8, float32)
+        and _is_1d(9, int32)
+        and f"wp::array_store(var_{args[8].label}," in forward_body
+        and f"wp::array_store(var_{args[9].label}," in forward_body
+        and f"var_{args[1].label}" in forward_body
+        and f"var_{args[6].label}" in forward_body
+        and f"var_{args[7].label}" in forward_body
+    ):
+        # Extract the 3 overflow bitmask constants from forward_body (const var_X = N; ... wp::bit_or(..., var_X))
+        const_map: dict[str, int] = {}
+        for cm in re.finditer(r"\b(var_\w+)\s*=\s*(-?\d+)\s*;", forward_body):
+            const_map[cm.group(1)] = int(cm.group(2))
+        bits: list[int] = []
+        for bm in re.finditer(r"wp::bit_or\(\s*(var_\w+)\s*,\s*(var_\w+|\d+)\s*\)", forward_body):
+            rhs = bm.group(2)
+            if rhs.isdigit():
+                bits.append(int(rhs))
+            elif rhs in const_map:
+                bits.append(const_map[rhs])
+        if len(bits) == 3:
+            has_printf = 1 if "printf(" in forward_body else 0
+            writes_out.extend([_RW_TAG_NEXT_TIME, 4, bits[0], bits[1], bits[2], has_printf])
+        return
+
+    # 5. _compute_damping_deriv (enable_sleep=False): 2D, 13 args
+    if (
+        adj.kernel_dim == 2
+        and nargs == 13
+        and all(_is_1d(k, int32) for k in (0, 1, 2, 5))
+        and matches_array_class(args[6].type, array)
+        and args[6].type.ndim == 1
+        and getattr(args[6].type.dtype, "_length_", 0) == 2
+        and all(_is_2d(k, float32) for k in (3, 7, 10, 12))
+        and _hsf._is_2d_array_of(args[4].type, lambda dt: _hsf._is_vec_f32(dt, 2))
+        and _hsf._is_2d_array_of(args[8].type, lambda dt: _hsf._is_vec_f32(dt, 2))
+        and _hsf._is_2d_array_of(args[9].type, lambda dt: _hsf._is_vec_f32(dt, 6))
+        and _is_2d(11, int32)
+        and f"var_{args[11].label}" not in forward_body
+        and f"var_{args[10].label}" in forward_body
+        and f"wp::array_store(var_{args[12].label}," in forward_body
+    ):
+        writes_out.extend([_RW_TAG_DAMPING_DERIV, 0])
+        return
+
+
+_HIP_QUAT_INTEGRATE_HELPERS = r"""
+__device__ __forceinline__ void hip_quat_integrate(
+    float q0, float q1, float q2, float q3,
+    float vx, float vy, float vz, float dt,
+    float& o0, float& o1, float& o2, float& o3)
+{
+    const float vlen2 = vx * vx + vy * vy + vz * vz;
+    const float vlen = sqrtf(vlen2);
+    float ax = 0.0f, ay = 0.0f, az = 0.0f;
+    if (vlen2 > 0.0f) {
+        const float inv_v = rsqrtf(vlen2);
+        ax = vx * inv_v; ay = vy * inv_v; az = vz * inv_v;
+    }
+    const float half_a = 0.5f * dt * vlen;
+    const float s = __sinf(half_a);
+    const float c = __cosf(half_a);
+    const float r0 = c, r1 = ax * s, r2 = ay * s, r3 = az * s;
+    const float qlen2 = q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3;
+    if (qlen2 > 0.0f) {
+        const float inv_q = rsqrtf(qlen2);
+        q0 *= inv_q; q1 *= inv_q; q2 *= inv_q; q3 *= inv_q;
+    } else {
+        q0 = 0.0f; q1 = 0.0f; q2 = 0.0f; q3 = 0.0f;
+    }
+    float p0 = q0 * r0 - q1 * r1 - q2 * r2 - q3 * r3;
+    float p1 = q0 * r1 + q1 * r0 + q2 * r3 - q3 * r2;
+    float p2 = q0 * r2 - q1 * r3 + q2 * r0 + q3 * r1;
+    float p3 = q0 * r3 + q1 * r2 - q2 * r1 + q3 * r0;
+    const float plen2 = p0 * p0 + p1 * p1 + p2 * p2 + p3 * p3;
+    if (plen2 > 0.0f) {
+        const float inv_p = rsqrtf(plen2);
+        p0 *= inv_p; p1 *= inv_p; p2 *= inv_p; p3 *= inv_p;
+    } else {
+        p0 = 0.0f; p1 = 0.0f; p2 = 0.0f; p3 = 0.0f;
+    }
+    o0 = p0; o1 = p1; o2 = p2; o3 = p3;
+}
+"""
+
+
+class _FusedAdvanceArgs(ctypes.Structure):
+    _fields_ = [
+        ("nworld", ctypes.c_int32),
+        ("nv", ctypes.c_int32),
+        ("njnt", ctypes.c_int32),
+        ("ts_len", ctypes.c_int32),
+        ("s0_qvel_in", ctypes.c_int32),
+        ("s0_qacc", ctypes.c_int32),
+        ("s0_qvel_out", ctypes.c_int32),
+        ("s0_qpos_in", ctypes.c_int32),
+        ("s0_qvel_pos", ctypes.c_int32),
+        ("s0_qpos_out", ctypes.c_int32),
+        ("qacc_scale", ctypes.c_float),
+        ("qvel_scale", ctypes.c_float),
+        ("naconmax", ctypes.c_int32),
+        ("njmax", ctypes.c_int32),
+        ("bit_nefc", ctypes.c_int32),
+        ("bit_bp", ctypes.c_int32),
+        ("bit_np", ctypes.c_int32),
+        ("_pad", ctypes.c_int32),
+        ("opt_timestep", ctypes.c_uint64),
+        ("qvel_in", ctypes.c_uint64),
+        ("qacc_in", ctypes.c_uint64),
+        ("qvel_out", ctypes.c_uint64),
+        ("jnt_type", ctypes.c_uint64),
+        ("jnt_qposadr", ctypes.c_uint64),
+        ("jnt_dofadr", ctypes.c_uint64),
+        ("qpos_in", ctypes.c_uint64),
+        ("qvel_pos_in", ctypes.c_uint64),
+        ("qpos_out", ctypes.c_uint64),
+        ("nefc_in", ctypes.c_uint64),
+        ("time_in", ctypes.c_uint64),
+        ("nacon_in", ctypes.c_uint64),
+        ("ncollision_in", ctypes.c_uint64),
+        ("time_out", ctypes.c_uint64),
+        ("overflow_out", ctypes.c_uint64),
+    ]
+
+
+def _compile_fused_advance(
+    device, runtime, lanes: int, free_val: int, ball_val: int, same_qvel: bool, has_time: bool
+) -> int | None:
+    key = (device.ordinal, lanes, free_val, ball_val, same_qvel, has_time)
+    cached = _FUSED_ADVANCE_CACHE.get(key)
+    if cached is not None:
+        return cached[1]
+
+    import hashlib  # noqa: PLC0415
+    import warp as wp  # noqa: PLC0415
+
+    cache_dir = wp.config.kernel_cache_dir
+    if not cache_dir:
+        return None
+
+    wpb = 128 // lanes
+    kernel_name = f"hip_fused_advance_l{lanes}_f{free_val}_b{ball_val}_s{int(same_qvel)}_t{int(has_time)}"
+    src = f"""#include <hip/hip_runtime.h>
+#include <stdint.h>
+{_HIP_QUAT_INTEGRATE_HELPERS}
+struct FusedAdvanceArgs {{
+    int nworld, nv, njnt, ts_len;
+    int s0_qvel_in, s0_qacc, s0_qvel_out;
+    int s0_qpos_in, s0_qvel_pos, s0_qpos_out;
+    float qacc_scale, qvel_scale;
+    int naconmax, njmax, bit_nefc, bit_bp, bit_np, _pad;
+    uint64_t opt_timestep, qvel_in, qacc_in, qvel_out;
+    uint64_t jnt_type, jnt_qposadr, jnt_dofadr;
+    uint64_t qpos_in, qvel_pos_in, qpos_out;
+    uint64_t nefc_in, time_in, nacon_in, ncollision_in, time_out, overflow_out;
+}};
+
+extern "C" __launch_bounds__(128) __global__ void {kernel_name}(FusedAdvanceArgs a)
+{{
+    constexpr int LANES = {lanes};
+    constexpr int WPB = {wpb};
+    constexpr int FREE_VAL = {free_val};
+    constexpr int BALL_VAL = {ball_val};
+    constexpr bool SAME_QVEL = {"true" if same_qvel else "false"};
+    constexpr bool HAS_TIME = {"true" if has_time else "false"};
+
+    const int sub = static_cast<int>(threadIdx.x) / LANES;
+    const int lane = static_cast<int>(threadIdx.x) - sub * LANES;
+    const int w = static_cast<int>(blockIdx.x) * WPB + sub;
+    const bool valid_w = (w < a.nworld);
+
+    __shared__ float s_qvel[128];
+    float* __restrict__ s_qv = s_qvel + sub * LANES;
+
+    float dt = 0.0f;
+    if (valid_w) {{
+        const float* __restrict__ ts = reinterpret_cast<const float*>(a.opt_timestep);
+        dt = (a.ts_len == 1) ? ts[0] : ts[w % a.ts_len];
+        const float* __restrict__ qvi = reinterpret_cast<const float*>(a.qvel_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qvel_in);
+        const float* __restrict__ qa = reinterpret_cast<const float*>(a.qacc_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qacc);
+        float* __restrict__ qvo = reinterpret_cast<float*>(a.qvel_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qvel_out);
+        for (int d = lane; d < a.nv; d += LANES) {{
+            const float v_new = qvi[d] + a.qacc_scale * qa[d] * dt;
+            qvo[d] = v_new;
+            if (SAME_QVEL && a.nv <= LANES) {{
+                s_qv[d] = v_new;
+            }}
+        }}
+    }}
+    if constexpr (SAME_QVEL && LANES > 32) {{
+        __syncthreads();
+    }} else if constexpr (SAME_QVEL) {{
+        __builtin_amdgcn_wave_barrier();
+    }}
+    if (valid_w) {{
+        const int* __restrict__ jtype = reinterpret_cast<const int*>(a.jnt_type);
+        const int* __restrict__ jqadr = reinterpret_cast<const int*>(a.jnt_qposadr);
+        const int* __restrict__ jdadr = reinterpret_cast<const int*>(a.jnt_dofadr);
+        const float* __restrict__ qpi = reinterpret_cast<const float*>(a.qpos_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qpos_in);
+        const float* __restrict__ qvp = (SAME_QVEL && a.nv <= LANES)
+            ? s_qv
+            : (reinterpret_cast<const float*>(a.qvel_pos_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qvel_pos));
+        float* __restrict__ qpo = reinterpret_cast<float*>(a.qpos_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qpos_out);
+        const float vs = a.qvel_scale;
+        for (int j = lane; j < a.njnt; j += LANES) {{
+            const int jt = jtype[j];
+            const int qp = jqadr[j];
+            const int da = jdadr[j];
+            if (jt == FREE_VAL) {{
+                qpo[qp + 0] = qpi[qp + 0] + dt * (qvp[da + 0] * vs);
+                qpo[qp + 1] = qpi[qp + 1] + dt * (qvp[da + 1] * vs);
+                qpo[qp + 2] = qpi[qp + 2] + dt * (qvp[da + 2] * vs);
+                float o0, o1, o2, o3;
+                hip_quat_integrate(
+                    qpi[qp + 3], qpi[qp + 4], qpi[qp + 5], qpi[qp + 6],
+                    qvp[da + 3] * vs, qvp[da + 4] * vs, qvp[da + 5] * vs, dt,
+                    o0, o1, o2, o3);
+                qpo[qp + 3] = o0; qpo[qp + 4] = o1; qpo[qp + 5] = o2; qpo[qp + 6] = o3;
+            }} else if (jt == BALL_VAL) {{
+                float o0, o1, o2, o3;
+                hip_quat_integrate(
+                    qpi[qp + 0], qpi[qp + 1], qpi[qp + 2], qpi[qp + 3],
+                    qvp[da + 0] * vs, qvp[da + 1] * vs, qvp[da + 2] * vs, dt,
+                    o0, o1, o2, o3);
+                qpo[qp + 0] = o0; qpo[qp + 1] = o1; qpo[qp + 2] = o2; qpo[qp + 3] = o3;
+            }} else {{
+                qpo[qp] = qpi[qp] + dt * qvp[da] * vs;
+            }}
+        }}
+        if (HAS_TIME && lane == 0) {{
+            const float* __restrict__ ti = reinterpret_cast<const float*>(a.time_in);
+            float* __restrict__ to = reinterpret_cast<float*>(a.time_out);
+            to[w] = ti[w] + dt;
+            int ov = 0;
+            if (reinterpret_cast<const int*>(a.nefc_in)[w] > a.njmax) ov |= a.bit_nefc;
+            if (reinterpret_cast<const int*>(a.ncollision_in)[0] > a.naconmax) ov |= a.bit_bp;
+            if (reinterpret_cast<const int*>(a.nacon_in)[0] > a.naconmax) ov |= a.bit_np;
+            if (ov != 0) {{
+                int* __restrict__ oo = reinterpret_cast<int*>(a.overflow_out);
+                oo[w] = oo[w] | ov;
+            }}
+        }}
+    }}
+}}
+"""
+    h = hashlib.sha256(src.encode("utf-8")).hexdigest()[:16]
+    out_dir = os.path.join(cache_dir, f"hip_fused_advance_{h}")
+    os.makedirs(out_dir, exist_ok=True)
+    cu_path = os.path.join(out_dir, f"{kernel_name}.cu")
+    hsaco_path = os.path.join(out_dir, f"{kernel_name}.hsaco")
+
+    if not os.path.exists(hsaco_path):
+        tmp_cu = f"{cu_path}.tmp.{os.getpid()}"
+        with open(tmp_cu, "w", encoding="utf-8") as f:
+            f.write(src)
+        os.replace(tmp_cu, cu_path)
+        tmp_hsaco = f"{hsaco_path}.tmp.{os.getpid()}"
+        from warp._src import build as _wp_build  # noqa: PLC0415
+
+        try:
+            _wp_build.build_cuda(
+                cu_path, device.arch_str, tmp_hsaco, pch_dir=None, config="release",
+                optimization_level=3, verify_fp=False, fast_math=True, fuse_fp=True,
+                use_precompiled_headers=False,
+            )
+            os.replace(tmp_hsaco, hsaco_path)
+        except Exception:
+            if os.path.exists(tmp_hsaco):
+                try:
+                    os.remove(tmp_hsaco)
+                except OSError:
+                    pass
+            return None
+
+    mod = runtime.core.wp_cuda_load_module(device.context, hsaco_path.encode("utf-8"))
+    if not mod:
+        return None
+    fn = runtime.core.wp_cuda_get_kernel(device.context, mod, kernel_name.encode("utf-8"))
+    if not fn:
+        return None
+    fn_int = int(fn.value) if hasattr(fn, "value") else int(fn)
+    mod_int = int(mod.value) if hasattr(mod, "value") else int(mod)
+    _FUSED_ADVANCE_CACHE[key] = (mod_int, fn_int)
+    return fn_int
+
+
+def _compile_fused_advance_flat1d(
+    device, runtime, nv: int, same_qvel: bool, has_time: bool, identity_qpos: bool = False
+) -> int | None:
+    key = (device.ordinal, "flat1d", nv, same_qvel, has_time, identity_qpos)
+    cached = _FUSED_ADVANCE_CACHE.get(key)
+    if cached is not None:
+        return cached[1]
+
+    import hashlib  # noqa: PLC0415
+    import warp as wp  # noqa: PLC0415
+
+    cache_dir = wp.config.kernel_cache_dir
+    if not cache_dir:
+        return None
+
+    kernel_name = f"hip_fused_advance_flat1d_n{nv}_s{int(same_qvel)}_t{int(has_time)}_i{int(identity_qpos)}"
+    src = f"""#include <hip/hip_runtime.h>
+#include <stdint.h>
+
+struct FusedAdvanceArgs {{
+    int nworld, nv, njnt, ts_len;
+    int s0_qvel_in, s0_qacc, s0_qvel_out;
+    int s0_qpos_in, s0_qvel_pos, s0_qpos_out;
+    float qacc_scale, qvel_scale;
+    int naconmax, njmax, bit_nefc, bit_bp, bit_np, _pad;
+    uint64_t opt_timestep, qvel_in, qacc_in, qvel_out;
+    uint64_t jnt_type, jnt_qposadr, jnt_dofadr;
+    uint64_t qpos_in, qvel_pos_in, qpos_out;
+    uint64_t nefc_in, time_in, nacon_in, ncollision_in, time_out, overflow_out;
+}};
+
+extern "C" __launch_bounds__(256) __global__ void {kernel_name}(FusedAdvanceArgs a)
+{{
+    constexpr int NV = {nv};
+    constexpr bool SAME_QVEL = {"true" if same_qvel else "false"};
+    constexpr bool HAS_TIME = {"true" if has_time else "false"};
+    constexpr bool ID_QPOS = {"true" if identity_qpos else "false"};
+    const int tid = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    const int total = a.nworld * NV;
+    if (tid >= total) return;
+    const int w = tid / NV;
+    const int d = tid - w * NV;
+    const size_t w_sz = static_cast<size_t>(w);
+
+    const float* __restrict__ ts = reinterpret_cast<const float*>(a.opt_timestep);
+    const float dt = (a.ts_len == 1) ? ts[0] : ts[w % a.ts_len];
+    const float qvi = reinterpret_cast<const float*>(a.qvel_in)[w_sz * static_cast<size_t>(a.s0_qvel_in) + d];
+    const float qa = reinterpret_cast<const float*>(a.qacc_in)[w_sz * static_cast<size_t>(a.s0_qacc) + d];
+    const float v_new = qvi + a.qacc_scale * qa * dt;
+    reinterpret_cast<float*>(a.qvel_out)[w_sz * static_cast<size_t>(a.s0_qvel_out) + d] = v_new;
+
+    const float v_pos = SAME_QVEL
+        ? v_new
+        : reinterpret_cast<const float*>(a.qvel_pos_in)[w_sz * static_cast<size_t>(a.s0_qvel_pos) + d];
+    const int qp = ID_QPOS ? d : reinterpret_cast<const int*>(a.jnt_qposadr)[d];
+    const float qpi = reinterpret_cast<const float*>(a.qpos_in)[w_sz * static_cast<size_t>(a.s0_qpos_in) + qp];
+    reinterpret_cast<float*>(a.qpos_out)[w_sz * static_cast<size_t>(a.s0_qpos_out) + qp] = qpi + dt * v_pos * a.qvel_scale;
+
+    if constexpr (HAS_TIME) {{
+        if (d == 0) {{
+            const float* __restrict__ ti = reinterpret_cast<const float*>(a.time_in);
+            float* __restrict__ to = reinterpret_cast<float*>(a.time_out);
+            to[w] = ti[w] + dt;
+            int ov = 0;
+            if (reinterpret_cast<const int*>(a.nefc_in)[w] > a.njmax) ov |= a.bit_nefc;
+            if (reinterpret_cast<const int*>(a.ncollision_in)[0] > a.naconmax) ov |= a.bit_bp;
+            if (reinterpret_cast<const int*>(a.nacon_in)[0] > a.naconmax) ov |= a.bit_np;
+            if (ov != 0) {{
+                int* __restrict__ oo = reinterpret_cast<int*>(a.overflow_out);
+                oo[w] = oo[w] | ov;
+            }}
+        }}
+    }}
+}}
+"""
+    h = hashlib.sha256((device.arch_str + "\n" + src).encode("utf-8")).hexdigest()[:16]
+    out_dir = os.path.join(cache_dir, f"hip_fused_adv1d_{h}")
+    os.makedirs(out_dir, exist_ok=True)
+    cu_path = os.path.join(out_dir, f"{kernel_name}.cu")
+    hsaco_path = os.path.join(out_dir, f"{kernel_name}.hsaco")
+
+    if not os.path.exists(hsaco_path):
+        tmp_cu = f"{cu_path}.tmp.{os.getpid()}"
+        with open(tmp_cu, "w", encoding="utf-8") as f:
+            f.write(src)
+        os.replace(tmp_cu, cu_path)
+        tmp_hsaco = f"{hsaco_path}.tmp.{os.getpid()}"
+        from warp._src import build as _wp_build  # noqa: PLC0415
+
+        try:
+            _wp_build.build_cuda(
+                cu_path, device.arch_str, tmp_hsaco, pch_dir=None, config="release",
+                optimization_level=3, verify_fp=False, fast_math=True, fuse_fp=True,
+                use_precompiled_headers=False,
+            )
+            os.replace(tmp_hsaco, hsaco_path)
+        except Exception:
+            if os.path.exists(tmp_hsaco):
+                try:
+                    os.remove(tmp_hsaco)
+                except OSError:
+                    pass
+            return None
+
+    mod = runtime.core.wp_cuda_load_module(device.context, hsaco_path.encode("utf-8"))
+    if not mod:
+        return None
+    fn = runtime.core.wp_cuda_get_kernel(device.context, mod, kernel_name.encode("utf-8"))
+    if not fn:
+        return None
+    fn_int = int(fn.value) if hasattr(fn, "value") else int(fn)
+    mod_int = int(mod.value) if hasattr(mod, "value") else int(mod)
+    _FUSED_ADVANCE_CACHE[key] = (mod_int, fn_int)
+    return fn_int
+
+
+class _FusedEulerArgs(ctypes.Structure):
+    _fields_ = [
+        ("nworld", ctypes.c_int32),
+        ("njnt", ctypes.c_int32),
+        ("nu", ctypes.c_int32),
+        ("m_cols", ctypes.c_int32),
+        ("ts_len", ctypes.c_int32),
+        ("dd_len", ctypes.c_int32),
+        ("ddp_len", ctypes.c_int32),
+        ("ad_len", ctypes.c_int32),
+        ("adp_len", ctypes.c_int32),
+        ("ag_len", ctypes.c_int32),
+        ("s0_dd", ctypes.c_int32),
+        ("s0_ddp", ctypes.c_int32),
+        ("s0_ad", ctypes.c_int32),
+        ("s0_adp", ctypes.c_int32),
+        ("s0_ag", ctypes.c_int32),
+        ("s0_M", ctypes.c_int32),
+        ("s0_y", ctypes.c_int32),
+        ("s0_qvel_in", ctypes.c_int32),
+        ("s0_qvel_out", ctypes.c_int32),
+        ("s0_qpos_in", ctypes.c_int32),
+        ("s0_qpos_out", ctypes.c_int32),
+        ("qacc_scale", ctypes.c_float),
+        ("qvel_scale", ctypes.c_float),
+        ("naconmax", ctypes.c_int32),
+        ("njmax", ctypes.c_int32),
+        ("bit_nefc", ctypes.c_int32),
+        ("bit_bp", ctypes.c_int32),
+        ("bit_np", ctypes.c_int32),
+        ("opt_timestep", ctypes.c_uint64),
+        ("jnt_actuatorid", ctypes.c_uint64),
+        ("dof_jntid", ctypes.c_uint64),
+        ("dof_damping", ctypes.c_uint64),
+        ("dof_dampingpoly", ctypes.c_uint64),
+        ("actuator_trntype", ctypes.c_uint64),
+        ("actuator_trnid", ctypes.c_uint64),
+        ("actuator_damping", ctypes.c_uint64),
+        ("actuator_dampingpoly", ctypes.c_uint64),
+        ("actuator_gear", ctypes.c_uint64),
+        ("M_in", ctypes.c_uint64),
+        ("block_elemid", ctypes.c_uint64),
+        ("y_in", ctypes.c_uint64),
+        ("qvel_in", ctypes.c_uint64),
+        ("qvel_out", ctypes.c_uint64),
+        ("jnt_type", ctypes.c_uint64),
+        ("jnt_qposadr", ctypes.c_uint64),
+        ("jnt_dofadr", ctypes.c_uint64),
+        ("qpos_in", ctypes.c_uint64),
+        ("qpos_out", ctypes.c_uint64),
+        ("nefc_in", ctypes.c_uint64),
+        ("time_in", ctypes.c_uint64),
+        ("nacon_in", ctypes.c_uint64),
+        ("ncollision_in", ctypes.c_uint64),
+        ("time_out", ctypes.c_uint64),
+        ("overflow_out", ctypes.c_uint64),
+    ]
+
+
+def _compile_fused_euler(
+    device, runtime, n: int, upper: bool, free_val: int, ball_val: int, has_time: bool, has_damp: bool = True
+) -> int | None:
+    key = (device.ordinal, n, upper, free_val, ball_val, has_time, has_damp)
+    cached = _FUSED_EULER_CACHE.get(key)
+    if cached is not None:
+        return cached[1]
+
+    import hashlib  # noqa: PLC0415
+    import warp as wp  # noqa: PLC0415
+
+    cache_dir = wp.config.kernel_cache_dir
+    if not cache_dir:
+        return None
+
+    lanes = 16 if n <= 16 else 32
+    wpb = 128 // lanes
+    kernel_name = f"hip_fused_euler_n{n}_u{int(upper)}_f{free_val}_b{ball_val}_t{int(has_time)}_d{int(has_damp)}"
+    src = f"""#include <hip/hip_runtime.h>
+#include <stdint.h>
+{_HIP_QUAT_INTEGRATE_HELPERS}
+struct FusedEulerArgs {{
+    int nworld, njnt, nu, m_cols;
+    int ts_len, dd_len, ddp_len, ad_len, adp_len, ag_len;
+    int s0_dd, s0_ddp, s0_ad, s0_adp, s0_ag;
+    int s0_M, s0_y, s0_qvel_in, s0_qvel_out, s0_qpos_in, s0_qpos_out;
+    float qacc_scale, qvel_scale;
+    int naconmax, njmax, bit_nefc, bit_bp, bit_np;
+    uint64_t opt_timestep, jnt_actuatorid, dof_jntid;
+    uint64_t dof_damping, dof_dampingpoly;
+    uint64_t actuator_trntype, actuator_trnid;
+    uint64_t actuator_damping, actuator_dampingpoly, actuator_gear;
+    uint64_t M_in, block_elemid, y_in;
+    uint64_t qvel_in, qvel_out;
+    uint64_t jnt_type, jnt_qposadr, jnt_dofadr;
+    uint64_t qpos_in, qpos_out;
+    uint64_t nefc_in, time_in, nacon_in, ncollision_in, time_out, overflow_out;
+}};
+
+extern "C" __launch_bounds__(128) __global__ void {kernel_name}(FusedEulerArgs a)
+{{
+    constexpr int N = {n};
+    constexpr int LANES = {lanes};
+    constexpr int WPB = {wpb};
+    constexpr bool UPPER = {"true" if upper else "false"};
+    constexpr int FREE_VAL = {free_val};
+    constexpr int BALL_VAL = {ball_val};
+    constexpr bool HAS_TIME = {"true" if has_time else "false"};
+    constexpr bool HAS_DAMP = {"true" if has_damp else "false"};
+
+    const int sub = static_cast<int>(threadIdx.x) / LANES;
+    const int r = static_cast<int>(threadIdx.x) - sub * LANES;
+    const int w = static_cast<int>(blockIdx.x) * WPB + sub;
+    const bool valid_w = (w < a.nworld);
+
+    __shared__ float s_qvel[128];
+    float* __restrict__ s_qv = s_qvel + sub * LANES;
+
+    float dt = 0.0f;
+    float qv_old = 0.0f;
+    float damp_deriv = 0.0f;
+    if (valid_w) {{
+        const float* __restrict__ ts = reinterpret_cast<const float*>(a.opt_timestep);
+        dt = (a.ts_len == 1) ? ts[0] : ts[w % a.ts_len];
+    }}
+
+    if (valid_w && r < N) {{
+        const float* __restrict__ qvi = reinterpret_cast<const float*>(a.qvel_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qvel_in);
+        qv_old = qvi[r];
+        if constexpr (HAS_DAMP) {{
+        const int jntid = reinterpret_cast<const int*>(a.dof_jntid)[r];
+        const int actid = reinterpret_cast<const int*>(a.jnt_actuatorid)[jntid];
+        float damping = 0.0f;
+        float dp0 = 0.0f, dp1 = 0.0f;
+        const int w_ag = (a.ag_len == 1) ? 0 : (w % a.ag_len);
+        const int w_ad = (a.ad_len == 1) ? 0 : (w % a.ad_len);
+        const int w_adp = (a.adp_len == 1) ? 0 : (w % a.adp_len);
+        const float* __restrict__ ag = reinterpret_cast<const float*>(a.actuator_gear) + static_cast<size_t>(w_ag) * static_cast<size_t>(a.s0_ag);
+        const float* __restrict__ ad = reinterpret_cast<const float*>(a.actuator_damping) + static_cast<size_t>(w_ad) * static_cast<size_t>(a.s0_ad);
+        const float* __restrict__ adp = reinterpret_cast<const float*>(a.actuator_dampingpoly) + static_cast<size_t>(w_adp) * static_cast<size_t>(a.s0_adp);
+        if (actid >= 0) {{
+            const float g = ag[actid * 6];
+            const float g2 = g * g;
+            damping = ad[actid] * g2;
+            dp0 = adp[actid * 2 + 0] * g2;
+            dp1 = adp[actid * 2 + 1] * g2;
+        }} else if (actid < -1) {{
+            const int* __restrict__ trntype = reinterpret_cast<const int*>(a.actuator_trntype);
+            const int* __restrict__ trnid = reinterpret_cast<const int*>(a.actuator_trnid);
+            for (int k = 0; k < a.nu; ++k) {{
+                if (trnid[k * 2] != jntid) continue;
+                const int tt = trntype[k];
+                if (tt != 0 && tt != 1) continue;
+                const float g = ag[k * 6];
+                const float g2 = g * g;
+                damping += ad[k] * g2;
+                dp0 += adp[k * 2 + 0] * g2;
+                dp1 += adp[k * 2 + 1] * g2;
+            }}
+        }}
+        const int w_dd = (a.dd_len == 1) ? 0 : (w % a.dd_len);
+        const int w_ddp = (a.ddp_len == 1) ? 0 : (w % a.ddp_len);
+        damping += reinterpret_cast<const float*>(a.dof_damping)[static_cast<size_t>(w_dd) * static_cast<size_t>(a.s0_dd) + r];
+        const float* __restrict__ ddp = reinterpret_cast<const float*>(a.dof_dampingpoly) + static_cast<size_t>(w_ddp) * static_cast<size_t>(a.s0_ddp);
+        dp0 += ddp[r * 2 + 0];
+        dp1 += ddp[r * 2 + 1];
+        const float av = fabsf(qv_old);
+        damp_deriv = damping + 2.0f * dp0 * av + 3.0f * dp1 * av * av;
+        }}
+    }}
+
+    const int* __restrict__ elemid_blk = reinterpret_cast<const int*>(a.block_elemid);
+    const float* __restrict__ M_w = reinterpret_cast<const float*>(a.M_in) + static_cast<size_t>(valid_w ? w : 0) * static_cast<size_t>(a.s0_M);
+    const float* __restrict__ y_w = reinterpret_cast<const float*>(a.y_in) + static_cast<size_t>(valid_w ? w : 0) * static_cast<size_t>(a.s0_y);
+
+    float Lrow[N];
+    #pragma unroll
+    for (int c = 0; c < N; ++c) {{
+        float val = 0.0f;
+        if (valid_w && r < N && c <= r) {{
+            const int pos = UPPER ? (c * N + r) : (r * N + c);
+            const int eid = elemid_blk[pos];
+            if (eid >= 0 && eid < a.m_cols) {{
+                val = M_w[eid];
+            }}
+            if constexpr (HAS_DAMP) {{
+                if (c == r) {{
+                    val += dt * damp_deriv;
+                }}
+            }}
+        }}
+        Lrow[c] = val;
+    }}
+
+    float x = (valid_w && r < N) ? y_w[r] : 0.0f;
+
+    #pragma unroll
+    for (int k = 0; k < N; ++k) {{
+        const float diag = __shfl(Lrow[k], k, LANES);
+        const float d = sqrtf(fmaxf(diag, 1.0e-30f));
+        const float inv_d = 1.0f / d;
+        if (r == k) {{
+            Lrow[k] = d;
+        }} else if (r > k && r < N) {{
+            Lrow[k] *= inv_d;
+        }}
+        const float xk = __shfl(x, k, LANES) * inv_d;
+        if (r == k) {{
+            x = xk;
+        }} else if (r > k && r < N) {{
+            x -= Lrow[k] * xk;
+        }}
+        const float l_rk = (r > k && r < N) ? Lrow[k] : 0.0f;
+        #pragma unroll
+        for (int c = k + 1; c < N; ++c) {{
+            const float l_ck = __shfl(l_rk, c, LANES);
+            if (r >= c && r < N) {{
+                Lrow[c] -= l_rk * l_ck;
+            }}
+        }}
+    }}
+
+    #pragma unroll
+    for (int k = N - 1; k >= 0; --k) {{
+        const float l_kk = __shfl(Lrow[k], k, LANES);
+        float sum = (r == k) ? x : 0.0f;
+        const float l_rk = (r > k && r < N) ? Lrow[k] : 0.0f;
+        const float term = (r > k && r < N) ? (l_rk * x) : 0.0f;
+        #pragma unroll
+        for (int c = k + 1; c < N; ++c) {{
+            sum -= __shfl(term, c, LANES);
+        }}
+        if (r == k) {{
+            x = sum / l_kk;
+        }}
+    }}
+
+    if (valid_w && r < N) {{
+        const float qv_new = qv_old + a.qacc_scale * x * dt;
+        float* __restrict__ qvo = reinterpret_cast<float*>(a.qvel_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qvel_out);
+        qvo[r] = qv_new;
+        s_qv[r] = qv_new;
+    }}
+    __builtin_amdgcn_wave_barrier();
+
+    if (valid_w) {{
+        const int* __restrict__ jtype = reinterpret_cast<const int*>(a.jnt_type);
+        const int* __restrict__ jqadr = reinterpret_cast<const int*>(a.jnt_qposadr);
+        const int* __restrict__ jdadr = reinterpret_cast<const int*>(a.jnt_dofadr);
+        const float* __restrict__ qpi = reinterpret_cast<const float*>(a.qpos_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qpos_in);
+        float* __restrict__ qpo = reinterpret_cast<float*>(a.qpos_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qpos_out);
+        const float vs = a.qvel_scale;
+        for (int j = r; j < a.njnt; j += LANES) {{
+            const int jt = jtype[j];
+            const int qp = jqadr[j];
+            const int da = jdadr[j];
+            if (jt == FREE_VAL) {{
+                qpo[qp + 0] = qpi[qp + 0] + dt * (s_qv[da + 0] * vs);
+                qpo[qp + 1] = qpi[qp + 1] + dt * (s_qv[da + 1] * vs);
+                qpo[qp + 2] = qpi[qp + 2] + dt * (s_qv[da + 2] * vs);
+                float o0, o1, o2, o3;
+                hip_quat_integrate(
+                    qpi[qp + 3], qpi[qp + 4], qpi[qp + 5], qpi[qp + 6],
+                    s_qv[da + 3] * vs, s_qv[da + 4] * vs, s_qv[da + 5] * vs, dt,
+                    o0, o1, o2, o3);
+                qpo[qp + 3] = o0; qpo[qp + 4] = o1; qpo[qp + 5] = o2; qpo[qp + 6] = o3;
+            }} else if (jt == BALL_VAL) {{
+                float o0, o1, o2, o3;
+                hip_quat_integrate(
+                    qpi[qp + 0], qpi[qp + 1], qpi[qp + 2], qpi[qp + 3],
+                    s_qv[da + 0] * vs, s_qv[da + 1] * vs, s_qv[da + 2] * vs, dt,
+                    o0, o1, o2, o3);
+                qpo[qp + 0] = o0; qpo[qp + 1] = o1; qpo[qp + 2] = o2; qpo[qp + 3] = o3;
+            }} else {{
+                qpo[qp] = qpi[qp] + dt * s_qv[da] * vs;
+            }}
+        }}
+        if (HAS_TIME && r == 0) {{
+            const float* __restrict__ ti = reinterpret_cast<const float*>(a.time_in);
+            float* __restrict__ to = reinterpret_cast<float*>(a.time_out);
+            to[w] = ti[w] + dt;
+            int ov = 0;
+            if (reinterpret_cast<const int*>(a.nefc_in)[w] > a.njmax) ov |= a.bit_nefc;
+            if (reinterpret_cast<const int*>(a.ncollision_in)[0] > a.naconmax) ov |= a.bit_bp;
+            if (reinterpret_cast<const int*>(a.nacon_in)[0] > a.naconmax) ov |= a.bit_np;
+            if (ov != 0) {{
+                int* __restrict__ oo = reinterpret_cast<int*>(a.overflow_out);
+                oo[w] = oo[w] | ov;
+            }}
+        }}
+    }}
+}}
+"""
+    h = hashlib.sha256(src.encode("utf-8")).hexdigest()[:16]
+    out_dir = os.path.join(cache_dir, f"hip_fused_euler_{h}")
+    os.makedirs(out_dir, exist_ok=True)
+    cu_path = os.path.join(out_dir, f"{kernel_name}.cu")
+    hsaco_path = os.path.join(out_dir, f"{kernel_name}.hsaco")
+
+    if not os.path.exists(hsaco_path):
+        tmp_cu = f"{cu_path}.tmp.{os.getpid()}"
+        with open(tmp_cu, "w", encoding="utf-8") as f:
+            f.write(src)
+        os.replace(tmp_cu, cu_path)
+        tmp_hsaco = f"{hsaco_path}.tmp.{os.getpid()}"
+        from warp._src import build as _wp_build  # noqa: PLC0415
+
+        try:
+            _wp_build.build_cuda(
+                cu_path, device.arch_str, tmp_hsaco, pch_dir=None, config="release",
+                optimization_level=3, verify_fp=False, fast_math=True, fuse_fp=True,
+                use_precompiled_headers=False,
+            )
+            os.replace(tmp_hsaco, hsaco_path)
+        except Exception:
+            if os.path.exists(tmp_hsaco):
+                try:
+                    os.remove(tmp_hsaco)
+                except OSError:
+                    pass
+            return None
+
+    mod = runtime.core.wp_cuda_load_module(device.context, hsaco_path.encode("utf-8"))
+    if not mod:
+        return None
+    fn = runtime.core.wp_cuda_get_kernel(device.context, mod, kernel_name.encode("utf-8"))
+    if not fn:
+        return None
+    fn_int = int(fn.value) if hasattr(fn, "value") else int(fn)
+    mod_int = int(mod.value) if hasattr(mod, "value") else int(mod)
+    _FUSED_EULER_CACHE[key] = (mod_int, fn_int)
+    return fn_int
+
+
+def _plan_pass27_euler_advance_fusion(
+    core,
+    device,
+    runtime,
+    root_graph: int,
+    ok_ret: int,
+) -> int:
+    """Pass 27: Fuse full euler (27a) and/or _advance (_next_velocity + _next_position + _next_time, 27b)."""
+    if not root_graph or os.environ.get("WARP_HIP_EULER_ADVANCE_FUSION", "1") == "0":
+        return 0
+    if not (_NEXT_VEL_REGISTRY and _NEXT_POS_REGISTRY):
+        return 0
+
+    p_nodes = _get_graph_nodes(core, root_graph)
+    p_edges = _get_graph_edges(core, root_graph)
+    if not p_nodes or p_edges is None:
+        return 0
+
+    p_kernels: dict[int, _KernelNodeInfo] = {}
+    for pn in p_nodes:
+        pki, _ = _inspect_kernel_node(core, pn)
+        if pki is not None:
+            p_kernels[pn] = pki
+
+    p_fwd, p_rev = _build_adj(p_edges)
+    _TRANSPARENT = (_NODE_TYPE_EMPTY, _NODE_TYPE_EVENT_RECORD, _NODE_TYPE_MEM_ALLOC, _NODE_TYPE_MEM_FREE)
+
+    def _node_type(n: int) -> int:
+        return int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(n)))
+
+    def _next_meaningful(start_node: int, max_steps: int = 16) -> int | None:
+        cur = start_node
+        visited = {cur}
+        for _ in range(max_steps):
+            succs = p_fwd.get(cur, ())
+            if len(succs) != 1:
+                return None
+            nxt = succs[0]
+            if nxt in visited or len(p_rev.get(nxt, ())) != 1:
+                return None
+            visited.add(nxt)
+            if nxt in p_kernels or _node_type(nxt) == _NODE_TYPE_MEMCPY:
+                return nxt
+            if _node_type(nxt) in _TRANSPARENT:
+                cur = nxt
+                continue
+            return None
+        return None
+
+    def _read_f32(kp: int, idx: int) -> float | None:
+        addr = _read_param_ptr(kp, 1 + idx)
+        if not addr:
+            return None
+        return float(ctypes.c_float.from_address(addr).value)
+
+    fused = 0
+    used_nodes: set[int] = set()
+
+    # Pass 27a: Full euler fusion (damping_deriv -> memcpy(M) -> euler_damp_qfrc -> chol_solve(N==nv<=32, nblk==1) -> next_vel -> next_pos [-> next_time])
+    if (
+        _DAMPING_DERIV_REGISTRY
+        and _EULER_DAMP_QFRC_REGISTRY
+        and _CHOL_SOLVE_BLOCK_REGISTRY
+        and os.environ.get("WARP_HIP_EULER_FULL_FUSION", "1") != "0"
+    ):
+        for dd_node, dd_info in p_kernels.items():
+            if dd_node in used_nodes or dd_info.func not in _DAMPING_DERIV_REGISTRY:
+                continue
+            mc_node = _next_meaningful(dd_node)
+            if mc_node is None or mc_node in used_nodes or _node_type(mc_node) != _NODE_TYPE_MEMCPY:
+                continue
+            mc_span = _get_hip_memcpy_node_spans(mc_node)
+            if mc_span is None:
+                continue
+            mc_src, mc_dst, mc_bytes = mc_span
+            ed_node = _next_meaningful(mc_node)
+            if ed_node is None or ed_node in used_nodes or ed_node not in p_kernels:
+                continue
+            ed_info = p_kernels[ed_node]
+            if ed_info.func not in _EULER_DAMP_QFRC_REGISTRY:
+                continue
+            ch_node = _next_meaningful(ed_node)
+            if ch_node is None or ch_node in used_nodes or ch_node not in p_kernels:
+                continue
+            ch_info = p_kernels[ch_node]
+            if ch_info.func not in _CHOL_SOLVE_BLOCK_REGISTRY:
+                continue
+            nv_node = _next_meaningful(ch_node)
+            if nv_node is None or nv_node in used_nodes or nv_node not in p_kernels:
+                continue
+            nv_info = p_kernels[nv_node]
+            if nv_info.func not in _NEXT_VEL_REGISTRY:
+                continue
+            np_node = _next_meaningful(nv_node)
+            if np_node is None or np_node in used_nodes or np_node not in p_kernels:
+                continue
+            np_info = p_kernels[np_node]
+            if np_info.func not in _NEXT_POS_REGISTRY:
+                continue
+            nt_node = _next_meaningful(np_node)
+            nt_info = (
+                p_kernels[nt_node]
+                if (nt_node is not None and nt_node not in used_nodes and nt_node in p_kernels and p_kernels[nt_node].func in _NEXT_TIME_REGISTRY)
+                else None
+            )
+
+            cm = _CHOL_SOLVE_BLOCK_REGISTRY[ch_info.func]
+            n = cm["n"]
+            upper = cm["upper"]
+            if n > 32:
+                continue
+
+            b_dd = _read_launch_bounds(dd_info.kernel_params, 2)
+            b_ed = _read_launch_bounds(ed_info.kernel_params, 2)
+            b_ch = _read_launch_bounds(ch_info.kernel_params, 2)
+            b_nv = _read_launch_bounds(nv_info.kernel_params, 2)
+            b_np = _read_launch_bounds(np_info.kernel_params, 2)
+            if any(b is None for b in (b_dd, b_ed, b_ch, b_nv, b_np)):
+                continue
+            nworld = int(b_dd.shape[0])
+            nv = int(b_dd.shape[1])
+            njnt = int(b_np.shape[1])
+            if (
+                nworld <= 0
+                or nv != n
+                or njnt <= 0
+                or int(b_ed.shape[0]) != nworld
+                or int(b_ed.shape[1]) != nv
+                or int(b_ch.shape[0]) != nworld
+                or int(b_ch.shape[1]) != 1
+                or int(b_nv.shape[0]) != nworld
+                or int(b_nv.shape[1]) != nv
+                or int(b_np.shape[0]) != nworld
+            ):
+                continue
+
+            # Read descriptors
+            jnt_act = _read_array_desc(dd_info.kernel_params, 0)
+            dof_jnt = _read_array_desc(dd_info.kernel_params, 1)
+            dof_dmp = _read_array_desc(dd_info.kernel_params, 3)
+            dof_dmpp = _read_array_desc(dd_info.kernel_params, 4)
+            act_tt = _read_array_desc(dd_info.kernel_params, 5)
+            act_tid = _read_array_desc(dd_info.kernel_params, 6)
+            act_dmp = _read_array_desc(dd_info.kernel_params, 7)
+            act_dmpp = _read_array_desc(dd_info.kernel_params, 8)
+            act_gear = _read_array_desc(dd_info.kernel_params, 9)
+            dd_qvel = _read_array_desc(dd_info.kernel_params, 10)
+            dd_out = _read_array_desc(dd_info.kernel_params, 12)
+
+            ed_ts = _read_array_desc(ed_info.kernel_params, 0)
+            ed_rnnz = _read_array_desc(ed_info.kernel_params, 2)
+            ed_radr = _read_array_desc(ed_info.kernel_params, 3)
+            ed_dd = _read_array_desc(ed_info.kernel_params, 5)
+            ed_M = _read_array_desc(ed_info.kernel_params, 6)
+
+            ch_M = _read_array_desc(ch_info.kernel_params, 2)
+            ch_beid = _read_array_desc(ch_info.kernel_params, 4)
+            ch_bdof = _read_array_desc(ch_info.kernel_params, 5)
+            ch_y = _read_array_desc(ch_info.kernel_params, 6)
+            ch_x = _read_array_desc(ch_info.kernel_params, 7)
+
+            nv_ts = _read_array_desc(nv_info.kernel_params, 0)
+            nv_qvi = _read_array_desc(nv_info.kernel_params, 2)
+            nv_qa = _read_array_desc(nv_info.kernel_params, 3)
+            nv_scale = _read_f32(nv_info.kernel_params, 5)
+            nv_qvo = _read_array_desc(nv_info.kernel_params, 6)
+
+            np_ts = _read_array_desc(np_info.kernel_params, 0)
+            np_jt = _read_array_desc(np_info.kernel_params, 2)
+            np_jq = _read_array_desc(np_info.kernel_params, 3)
+            np_jd = _read_array_desc(np_info.kernel_params, 4)
+            np_qpi = _read_array_desc(np_info.kernel_params, 6)
+            np_qvi = _read_array_desc(np_info.kernel_params, 7)
+            np_scale = _read_f32(np_info.kernel_params, 9)
+            np_qpo = _read_array_desc(np_info.kernel_params, 10)
+
+            if any(
+                d is None or not d.data
+                for d in (
+                    jnt_act, dof_jnt, dof_dmp, dof_dmpp, act_tt, act_tid, act_dmp, act_dmpp, act_gear,
+                    dd_qvel, dd_out, ed_ts, ed_rnnz, ed_radr, ed_dd, ed_M,
+                    ch_M, ch_beid, ch_bdof, ch_y, ch_x,
+                    nv_ts, nv_qvi, nv_qa, nv_qvo, np_ts, np_jt, np_jq, np_jd, np_qpi, np_qvi, np_qpo,
+                )
+            ) or nv_scale is None or np_scale is None:
+                continue
+
+            # Dataflow & stride verification
+            if (
+                int(ed_dd.data) != int(dd_out.data)
+                or int(ed_M.data) != mc_dst
+                or int(ch_M.data) != mc_dst
+                or int(nv_qa.data) != int(ch_x.data)
+                or int(dd_qvel.data) != int(nv_qvi.data)
+                or int(np_qvi.data) != int(nv_qvo.data)
+                or int(ed_ts.data) != int(nv_ts.data)
+                or int(np_ts.data) != int(nv_ts.data)
+            ):
+                continue
+            m_bytes = nworld * int(ch_M.strides[0])
+            if mc_bytes != m_bytes or int(ch_M.strides[1]) != 4 or int(ch_M.strides[0]) < 4 * int(ch_M.shape[1]):
+                continue
+            if any(
+                int(d.strides[1]) != 4
+                for d in (dof_dmp, act_dmp, ch_y, ch_x, nv_qvi, nv_qvo, np_qpi, np_qpo)
+            ):
+                continue
+            if int(dof_dmpp.strides[1]) != 8 or int(act_dmpp.strides[1]) != 8 or int(act_gear.strides[1]) != 24:
+                continue
+            if any(int(d.strides[0]) != 4 for d in (jnt_act, dof_jnt, act_tt, ed_rnnz, ed_radr, ch_beid, ch_bdof, np_jt, np_jq, np_jd, ed_ts)):
+                continue
+            if int(act_tid.strides[0]) != 8:
+                continue
+
+            # Verify local provenance of elided temporaries (damp_deriv, M_copy, qacc)
+            dd_bytes = nworld * int(dd_out.strides[0])
+            qa_bytes = nworld * int(ch_x.strides[0])
+            if (
+                _has_local_provenance(device.ordinal, dd_out, dd_bytes) is None
+                or _has_local_provenance(device.ordinal, ch_M, m_bytes) is None
+                or _has_local_provenance(device.ordinal, ch_x, qa_bytes) is None
+            ):
+                continue
+
+            # Verify no other node in root_graph reads elided temporaries
+            chain_set = {dd_node, mc_node, ed_node, ch_node, nv_node, np_node}
+            if nt_info is not None:
+                chain_set.add(nt_info.node)
+            temp_spans = ((int(dd_out.data), dd_bytes), (mc_dst, m_bytes), (int(ch_x.data), qa_bytes))
+            temp_live = False
+            for on, oki in p_kernels.items():
+                if on in chain_set:
+                    continue
+                rw = _RW_REGISTRY.get(oki.func)
+                if rw is None:
+                    continue
+                for idx in rw[0]:
+                    sp = _array_span_proven(device.ordinal, oki.kernel_params, idx)
+                    if sp is not None and sp[1] > 0:
+                        if any(_ranges_overlap(ts[0], ts[1], sp[0], sp[1]) for ts in temp_spans):
+                            temp_live = True
+                            break
+                if temp_live:
+                    break
+            if temp_live:
+                continue
+
+            # Verify block_dof[0] == 0 and diagonal elemid matches M_rowadr + M_rownnz - 1
+            bdof_b = _hip_memcpy_d2h(int(ch_bdof.data), 4)
+            beid_b = _hip_memcpy_d2h(int(ch_beid.data), 4 * n * n)
+            radr_b = _hip_memcpy_d2h(int(ed_radr.data), 4 * n)
+            rnnz_b = _hip_memcpy_d2h(int(ed_rnnz.data), 4 * n)
+            if not (bdof_b and beid_b and radr_b and rnnz_b):
+                continue
+            import struct as _struct  # noqa: PLC0415
+
+            if _struct.unpack("<i", bdof_b)[0] != 0:
+                continue
+            beid_vals = _struct.unpack(f"<{n * n}i", beid_b)
+            radr_vals = _struct.unpack(f"<{n}i", radr_b)
+            rnnz_vals = _struct.unpack(f"<{n}i", rnnz_b)
+            if any(beid_vals[r * n + r] != (radr_vals[r] + rnnz_vals[r] - 1) for r in range(n)):
+                continue
+
+            # Optional _next_time validation
+            has_time = False
+            nt_nefc = nt_ti = nt_nacon = nt_ncoll = nt_to = nt_ov = None
+            naconmax_v = njmax_v = bit_nefc = bit_bp = bit_np = 0
+            if nt_info is not None:
+                b_nt = _read_launch_bounds(nt_info.kernel_params, 1)
+                nt_ts = _read_array_desc(nt_info.kernel_params, 0)
+                nt_nefc = _read_array_desc(nt_info.kernel_params, 1)
+                nt_ti = _read_array_desc(nt_info.kernel_params, 2)
+                naconmax_v = _read_scalar_i32(nt_info.kernel_params, 4)
+                njmax_v = _read_scalar_i32(nt_info.kernel_params, 5)
+                nt_nacon = _read_array_desc(nt_info.kernel_params, 6)
+                nt_ncoll = _read_array_desc(nt_info.kernel_params, 7)
+                nt_to = _read_array_desc(nt_info.kernel_params, 8)
+                nt_ov = _read_array_desc(nt_info.kernel_params, 9)
+                if (
+                    b_nt is not None
+                    and int(b_nt.shape[0]) == nworld
+                    and nt_ts is not None
+                    and int(nt_ts.data) == int(nv_ts.data)
+                    and naconmax_v is not None
+                    and njmax_v is not None
+                    and all(d is not None and d.data and int(d.strides[0]) == 4 for d in (nt_nefc, nt_ti, nt_nacon, nt_ncoll, nt_to, nt_ov))
+                ):
+                    bit_nefc, bit_bp, bit_np, _ = _NEXT_TIME_REGISTRY[nt_info.func]
+                    has_time = True
+                else:
+                    nt_info = None
+
+            free_val, ball_val = _NEXT_POS_REGISTRY[np_info.func]
+            fn_ptr = _compile_fused_euler(device, runtime, n, upper, free_val, ball_val, has_time)
+            if not fn_ptr:
+                continue
+
+            args_obj = _FusedEulerArgs(
+                nworld=nworld, njnt=njnt, nu=int(act_tt.shape[0]), m_cols=int(ch_M.shape[1]),
+                ts_len=int(nv_ts.shape[0]), dd_len=int(dof_dmp.shape[0]), ddp_len=int(dof_dmpp.shape[0]),
+                ad_len=int(act_dmp.shape[0]), adp_len=int(act_dmpp.shape[0]), ag_len=int(act_gear.shape[0]),
+                s0_dd=int(dof_dmp.strides[0]) // 4, s0_ddp=int(dof_dmpp.strides[0]) // 4,
+                s0_ad=int(act_dmp.strides[0]) // 4, s0_adp=int(act_dmpp.strides[0]) // 4,
+                s0_ag=int(act_gear.strides[0]) // 4,
+                s0_M=int(ch_M.strides[0]) // 4, s0_y=int(ch_y.strides[0]) // 4,
+                s0_qvel_in=int(nv_qvi.strides[0]) // 4, s0_qvel_out=int(nv_qvo.strides[0]) // 4,
+                s0_qpos_in=int(np_qpi.strides[0]) // 4, s0_qpos_out=int(np_qpo.strides[0]) // 4,
+                qacc_scale=nv_scale, qvel_scale=np_scale,
+                naconmax=int(naconmax_v or 0), njmax=int(njmax_v or 0),
+                bit_nefc=bit_nefc, bit_bp=bit_bp, bit_np=bit_np,
+                opt_timestep=int(nv_ts.data), jnt_actuatorid=int(jnt_act.data), dof_jntid=int(dof_jnt.data),
+                dof_damping=int(dof_dmp.data), dof_dampingpoly=int(dof_dmpp.data),
+                actuator_trntype=int(act_tt.data), actuator_trnid=int(act_tid.data),
+                actuator_damping=int(act_dmp.data), actuator_dampingpoly=int(act_dmpp.data),
+                actuator_gear=int(act_gear.data),
+                M_in=mc_src, block_elemid=int(ch_beid.data), y_in=int(ch_y.data),
+                qvel_in=int(nv_qvi.data), qvel_out=int(nv_qvo.data),
+                jnt_type=int(np_jt.data), jnt_qposadr=int(np_jq.data), jnt_dofadr=int(np_jd.data),
+                qpos_in=int(np_qpi.data), qpos_out=int(np_qpo.data),
+                nefc_in=int(nt_nefc.data) if has_time else 0,
+                time_in=int(nt_ti.data) if has_time else 0,
+                nacon_in=int(nt_nacon.data) if has_time else 0,
+                ncollision_in=int(nt_ncoll.data) if has_time else 0,
+                time_out=int(nt_to.data) if has_time else 0,
+                overflow_out=int(nt_ov.data) if has_time else 0,
+            )
+            args_size = ctypes.sizeof(_FusedEulerArgs)
+            host_buf = core.wp_hip_graph_alloc_host_params(ctypes.c_void_p(root_graph), ctypes.c_size_t(16 + args_size))
+            if not host_buf:
+                continue
+            arg_addr = int(host_buf) + 16
+            ctypes.memmove(arg_addr, ctypes.byref(args_obj), args_size)
+            ctypes.c_uint64.from_address(int(host_buf)).value = arg_addr
+
+            wpb = 8 if n <= 16 else 4
+            grid = ((nworld + wpb - 1) // wpb, 1, 1)
+            if _set_kernel_node_info(core, dd_node, fn_ptr, grid, (128, 1, 1), 0, int(host_buf), ok_ret):
+                for bn in (mc_node, ed_node, ch_node, nv_node, np_node):
+                    core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(root_graph), ctypes.c_void_p(bn))
+                    used_nodes.add(bn)
+                if nt_info is not None:
+                    core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(root_graph), ctypes.c_void_p(nt_info.node))
+                    used_nodes.add(nt_info.node)
+                used_nodes.add(dd_node)
+                fused += 1
+
+    # Pass 27c: Fused implicit tail (chol_solve(N==nv<=32, nblk==1) -> next_vel -> next_pos [-> next_time])
+    if (
+        _CHOL_SOLVE_BLOCK_REGISTRY
+        and os.environ.get("WARP_HIP_IMPLICIT_CHOL_ADVANCE_FUSION", "1") != "0"
+    ):
+        for ch_node, ch_info in p_kernels.items():
+            if ch_node in used_nodes or ch_info.func not in _CHOL_SOLVE_BLOCK_REGISTRY:
+                continue
+            nv_node = _next_meaningful(ch_node)
+            if nv_node is None or nv_node in used_nodes or nv_node not in p_kernels:
+                continue
+            nv_info = p_kernels[nv_node]
+            if nv_info.func not in _NEXT_VEL_REGISTRY:
+                continue
+            np_node = _next_meaningful(nv_node)
+            if np_node is None or np_node in used_nodes or np_node not in p_kernels:
+                continue
+            np_info = p_kernels[np_node]
+            if np_info.func not in _NEXT_POS_REGISTRY:
+                continue
+            nt_node = _next_meaningful(np_node)
+            nt_info = (
+                p_kernels[nt_node]
+                if (nt_node is not None and nt_node not in used_nodes and nt_node in p_kernels and p_kernels[nt_node].func in _NEXT_TIME_REGISTRY)
+                else None
+            )
+
+            cm = _CHOL_SOLVE_BLOCK_REGISTRY[ch_info.func]
+            n = cm["n"]
+            upper = cm["upper"]
+            if n > 32:
+                continue
+
+            b_ch = _read_launch_bounds(ch_info.kernel_params, 2)
+            b_nv = _read_launch_bounds(nv_info.kernel_params, 2)
+            b_np = _read_launch_bounds(np_info.kernel_params, 2)
+            if any(b is None for b in (b_ch, b_nv, b_np)):
+                continue
+            nworld = int(b_nv.shape[0])
+            nv = int(b_nv.shape[1])
+            njnt = int(b_np.shape[1])
+            if (
+                nworld <= 0
+                or nv != n
+                or njnt <= 0
+                or int(b_ch.shape[0]) != nworld
+                or int(b_ch.shape[1]) != 1
+                or int(b_np.shape[0]) != nworld
+            ):
+                continue
+
+            ch_M = _read_array_desc(ch_info.kernel_params, 2)
+            ch_beid = _read_array_desc(ch_info.kernel_params, 4)
+            ch_bdof = _read_array_desc(ch_info.kernel_params, 5)
+            ch_y = _read_array_desc(ch_info.kernel_params, 6)
+            ch_x = _read_array_desc(ch_info.kernel_params, 7)
+
+            nv_ts = _read_array_desc(nv_info.kernel_params, 0)
+            nv_qvi = _read_array_desc(nv_info.kernel_params, 2)
+            nv_qa = _read_array_desc(nv_info.kernel_params, 3)
+            nv_scale = _read_f32(nv_info.kernel_params, 5)
+            nv_qvo = _read_array_desc(nv_info.kernel_params, 6)
+
+            np_ts = _read_array_desc(np_info.kernel_params, 0)
+            np_jt = _read_array_desc(np_info.kernel_params, 2)
+            np_jq = _read_array_desc(np_info.kernel_params, 3)
+            np_jd = _read_array_desc(np_info.kernel_params, 4)
+            np_qpi = _read_array_desc(np_info.kernel_params, 6)
+            np_qvi = _read_array_desc(np_info.kernel_params, 7)
+            np_scale = _read_f32(np_info.kernel_params, 9)
+            np_qpo = _read_array_desc(np_info.kernel_params, 10)
+
+            if any(
+                d is None or not d.data
+                for d in (ch_M, ch_beid, ch_bdof, ch_y, ch_x, nv_ts, nv_qvi, nv_qa, nv_qvo, np_ts, np_jt, np_jq, np_jd, np_qpi, np_qvi, np_qpo)
+            ) or nv_scale is None or np_scale is None:
+                continue
+            if (
+                int(nv_qa.data) != int(ch_x.data)
+                or int(np_qvi.data) != int(nv_qvo.data)
+                or int(np_ts.data) != int(nv_ts.data)
+            ):
+                continue
+            if int(ch_M.strides[1]) != 4 or int(ch_M.strides[0]) < 4 * int(ch_M.shape[1]):
+                continue
+            if any(int(d.strides[1]) != 4 for d in (ch_y, ch_x, nv_qvi, nv_qvo, np_qpi, np_qpo)):
+                continue
+            if any(int(d.strides[0]) != 4 for d in (ch_beid, ch_bdof, nv_ts, np_jt, np_jq, np_jd)):
+                continue
+
+            # Verify local provenance of elided qacc temporary and no other reader
+            qa_bytes = nworld * int(ch_x.strides[0])
+            if _has_local_provenance(device.ordinal, ch_x, qa_bytes) is None:
+                continue
+            chain_set = {ch_node, nv_node, np_node}
+            if nt_info is not None:
+                chain_set.add(nt_info.node)
+            qa_live = False
+            for on, oki in p_kernels.items():
+                if on in chain_set:
+                    continue
+                rw = _RW_REGISTRY.get(oki.func)
+                if rw is None:
+                    continue
+                for idx in rw[0]:
+                    sp = _array_span_proven(device.ordinal, oki.kernel_params, idx)
+                    if sp is not None and sp[1] > 0 and _ranges_overlap(int(ch_x.data), qa_bytes, sp[0], sp[1]):
+                        qa_live = True
+                        break
+                if qa_live:
+                    break
+            if qa_live:
+                continue
+
+            bdof_b = _hip_memcpy_d2h(int(ch_bdof.data), 4)
+            if not bdof_b:
+                continue
+            import struct as _struct  # noqa: PLC0415
+
+            if _struct.unpack("<i", bdof_b)[0] != 0:
+                continue
+
+            has_time = False
+            nt_nefc = nt_ti = nt_nacon = nt_ncoll = nt_to = nt_ov = None
+            naconmax_v = njmax_v = bit_nefc = bit_bp = bit_np = 0
+            if nt_info is not None:
+                b_nt = _read_launch_bounds(nt_info.kernel_params, 1)
+                nt_ts = _read_array_desc(nt_info.kernel_params, 0)
+                nt_nefc = _read_array_desc(nt_info.kernel_params, 1)
+                nt_ti = _read_array_desc(nt_info.kernel_params, 2)
+                naconmax_v = _read_scalar_i32(nt_info.kernel_params, 4)
+                njmax_v = _read_scalar_i32(nt_info.kernel_params, 5)
+                nt_nacon = _read_array_desc(nt_info.kernel_params, 6)
+                nt_ncoll = _read_array_desc(nt_info.kernel_params, 7)
+                nt_to = _read_array_desc(nt_info.kernel_params, 8)
+                nt_ov = _read_array_desc(nt_info.kernel_params, 9)
+                if (
+                    b_nt is not None
+                    and int(b_nt.shape[0]) == nworld
+                    and nt_ts is not None
+                    and int(nt_ts.data) == int(nv_ts.data)
+                    and naconmax_v is not None
+                    and njmax_v is not None
+                    and all(d is not None and d.data and int(d.strides[0]) == 4 for d in (nt_nefc, nt_ti, nt_nacon, nt_ncoll, nt_to, nt_ov))
+                ):
+                    bit_nefc, bit_bp, bit_np, _ = _NEXT_TIME_REGISTRY[nt_info.func]
+                    has_time = True
+                else:
+                    nt_info = None
+
+            free_val, ball_val = _NEXT_POS_REGISTRY[np_info.func]
+            fn_ptr = _compile_fused_euler(device, runtime, n, upper, free_val, ball_val, has_time, has_damp=False)
+            if not fn_ptr:
+                continue
+
+            args_obj = _FusedEulerArgs(
+                nworld=nworld, njnt=njnt, nu=0, m_cols=int(ch_M.shape[1]),
+                ts_len=int(nv_ts.shape[0]), dd_len=1, ddp_len=1, ad_len=1, adp_len=1, ag_len=1,
+                s0_dd=0, s0_ddp=0, s0_ad=0, s0_adp=0, s0_ag=0,
+                s0_M=int(ch_M.strides[0]) // 4, s0_y=int(ch_y.strides[0]) // 4,
+                s0_qvel_in=int(nv_qvi.strides[0]) // 4, s0_qvel_out=int(nv_qvo.strides[0]) // 4,
+                s0_qpos_in=int(np_qpi.strides[0]) // 4, s0_qpos_out=int(np_qpo.strides[0]) // 4,
+                qacc_scale=nv_scale, qvel_scale=np_scale,
+                naconmax=int(naconmax_v or 0), njmax=int(njmax_v or 0),
+                bit_nefc=bit_nefc, bit_bp=bit_bp, bit_np=bit_np,
+                opt_timestep=int(nv_ts.data), jnt_actuatorid=0, dof_jntid=0,
+                dof_damping=0, dof_dampingpoly=0, actuator_trntype=0, actuator_trnid=0,
+                actuator_damping=0, actuator_dampingpoly=0, actuator_gear=0,
+                M_in=int(ch_M.data), block_elemid=int(ch_beid.data), y_in=int(ch_y.data),
+                qvel_in=int(nv_qvi.data), qvel_out=int(nv_qvo.data),
+                jnt_type=int(np_jt.data), jnt_qposadr=int(np_jq.data), jnt_dofadr=int(np_jd.data),
+                qpos_in=int(np_qpi.data), qpos_out=int(np_qpo.data),
+                nefc_in=int(nt_nefc.data) if has_time else 0,
+                time_in=int(nt_ti.data) if has_time else 0,
+                nacon_in=int(nt_nacon.data) if has_time else 0,
+                ncollision_in=int(nt_ncoll.data) if has_time else 0,
+                time_out=int(nt_to.data) if has_time else 0,
+                overflow_out=int(nt_ov.data) if has_time else 0,
+            )
+            args_size = ctypes.sizeof(_FusedEulerArgs)
+            host_buf = core.wp_hip_graph_alloc_host_params(ctypes.c_void_p(root_graph), ctypes.c_size_t(16 + args_size))
+            if not host_buf:
+                continue
+            arg_addr = int(host_buf) + 16
+            ctypes.memmove(arg_addr, ctypes.byref(args_obj), args_size)
+            ctypes.c_uint64.from_address(int(host_buf)).value = arg_addr
+
+            wpb = 8 if n <= 16 else 4
+            grid = ((nworld + wpb - 1) // wpb, 1, 1)
+            if _set_kernel_node_info(core, ch_node, fn_ptr, grid, (128, 1, 1), 0, int(host_buf), ok_ret):
+                for bn in (nv_node, np_node):
+                    core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(root_graph), ctypes.c_void_p(bn))
+                    used_nodes.add(bn)
+                if nt_info is not None:
+                    core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(root_graph), ctypes.c_void_p(nt_info.node))
+                    used_nodes.add(nt_info.node)
+                used_nodes.add(ch_node)
+                fused += 1
+
+    # Pass 27d: 1D-flattened 100%-coalesced _advance (_next_velocity -> _next_position [-> _next_time])
+    # for 1-DOF-per-joint models (njnt == nv, jnt_dofadr[j] == j, no FREE/BALL joints).
+    if os.environ.get("WARP_HIP_ADVANCE_FLAT1D_FUSION", "1") != "0":
+        import struct as _st27d  # noqa: PLC0415
+
+        written_ptrs27: set[int] = set()
+        for _kn, _ki in p_kernels.items():
+            if _kn in used_nodes:
+                continue
+            _rw = _RW_REGISTRY.get(_ki.func)
+            if _rw is not None and len(_rw[1]) < len(_rw[0]):
+                for _wi in _rw[1]:
+                    _wd = _read_array_desc(_ki.kernel_params, _wi)
+                    if _wd is not None and _wd.data:
+                        written_ptrs27.add(int(_wd.data))
+
+        for nv_node, nv_info in p_kernels.items():
+            if nv_node in used_nodes or nv_info.func not in _NEXT_VEL_REGISTRY:
+                continue
+            np_node = _next_meaningful(nv_node)
+            if np_node is None or np_node in used_nodes or np_node not in p_kernels:
+                continue
+            np_info = p_kernels[np_node]
+            if np_info.func not in _NEXT_POS_REGISTRY:
+                continue
+            nt_node = _next_meaningful(np_node)
+            nt_info = (
+                p_kernels[nt_node]
+                if (nt_node is not None and nt_node not in used_nodes and nt_node in p_kernels and p_kernels[nt_node].func in _NEXT_TIME_REGISTRY)
+                else None
+            )
+
+            b_nv = _read_launch_bounds(nv_info.kernel_params, 2)
+            b_np = _read_launch_bounds(np_info.kernel_params, 2)
+            if b_nv is None or b_np is None:
+                continue
+            nworld = int(b_nv.shape[0])
+            nv = int(b_nv.shape[1])
+            njnt = int(b_np.shape[1])
+            if nworld <= 0 or nv <= 0 or njnt != nv or int(b_np.shape[0]) != nworld:
+                continue
+
+            nv_ts = _read_array_desc(nv_info.kernel_params, 0)
+            nv_qvi = _read_array_desc(nv_info.kernel_params, 2)
+            nv_qa = _read_array_desc(nv_info.kernel_params, 3)
+            nv_scale = _read_f32(nv_info.kernel_params, 5)
+            nv_qvo = _read_array_desc(nv_info.kernel_params, 6)
+
+            np_ts = _read_array_desc(np_info.kernel_params, 0)
+            np_jt = _read_array_desc(np_info.kernel_params, 2)
+            np_jq = _read_array_desc(np_info.kernel_params, 3)
+            np_jd = _read_array_desc(np_info.kernel_params, 4)
+            np_qpi = _read_array_desc(np_info.kernel_params, 6)
+            np_qvi = _read_array_desc(np_info.kernel_params, 7)
+            np_scale = _read_f32(np_info.kernel_params, 9)
+            np_qpo = _read_array_desc(np_info.kernel_params, 10)
+
+            if any(
+                d is None or not d.data
+                for d in (nv_ts, nv_qvi, nv_qa, nv_qvo, np_ts, np_jt, np_jq, np_jd, np_qpi, np_qvi, np_qpo)
+            ) or nv_scale is None or np_scale is None:
+                continue
+            if int(nv_ts.data) != int(np_ts.data) or int(nv_ts.strides[0]) != 4:
+                continue
+            if any(int(d.strides[1]) != 4 for d in (nv_qvi, nv_qa, nv_qvo, np_qpi, np_qvi, np_qpo)):
+                continue
+            if any(int(d.strides[0]) != 4 for d in (np_jt, np_jq, np_jd)):
+                continue
+            if int(np_jt.data) in written_ptrs27 or int(np_jd.data) in written_ptrs27:
+                continue
+
+            free_val, ball_val = _NEXT_POS_REGISTRY[np_info.func]
+            raw_jt = _hip_memcpy_d2h(int(np_jt.data), nv * 4)
+            raw_jd = _hip_memcpy_d2h(int(np_jd.data), nv * 4)
+            raw_jq = _hip_memcpy_d2h(int(np_jq.data), nv * 4) if int(np_jq.data) not in written_ptrs27 else None
+            if raw_jt is None or len(raw_jt) != nv * 4 or raw_jd is None or len(raw_jd) != nv * 4:
+                continue
+            jt_vals = _st27d.unpack(f"<{nv}i", raw_jt)
+            jd_vals = _st27d.unpack(f"<{nv}i", raw_jd)
+            if any(jt in (free_val, ball_val) for jt in jt_vals) or any(jd_vals[j] != j for j in range(nv)):
+                continue
+            id_qpos = (
+                raw_jq is not None
+                and len(raw_jq) == nv * 4
+                and all(v == j for j, v in enumerate(_st27d.unpack(f"<{nv}i", raw_jq)))
+            )
+
+            same_qvel = int(np_qvi.data) == int(nv_qvo.data)
+            has_time = False
+            nt_nefc = nt_ti = nt_nacon = nt_ncoll = nt_to = nt_ov = None
+            naconmax_v = njmax_v = bit_nefc = bit_bp = bit_np = 0
+            if nt_info is not None:
+                b_nt = _read_launch_bounds(nt_info.kernel_params, 1)
+                nt_ts = _read_array_desc(nt_info.kernel_params, 0)
+                nt_nefc = _read_array_desc(nt_info.kernel_params, 1)
+                nt_ti = _read_array_desc(nt_info.kernel_params, 2)
+                naconmax_v = _read_scalar_i32(nt_info.kernel_params, 4)
+                njmax_v = _read_scalar_i32(nt_info.kernel_params, 5)
+                nt_nacon = _read_array_desc(nt_info.kernel_params, 6)
+                nt_ncoll = _read_array_desc(nt_info.kernel_params, 7)
+                nt_to = _read_array_desc(nt_info.kernel_params, 8)
+                nt_ov = _read_array_desc(nt_info.kernel_params, 9)
+                if (
+                    b_nt is not None
+                    and int(b_nt.shape[0]) == nworld
+                    and nt_ts is not None
+                    and int(nt_ts.data) == int(nv_ts.data)
+                    and naconmax_v is not None
+                    and njmax_v is not None
+                    and all(d is not None and d.data and int(d.strides[0]) == 4 for d in (nt_nefc, nt_ti, nt_nacon, nt_ncoll, nt_to, nt_ov))
+                ):
+                    bit_nefc, bit_bp, bit_np, _ = _NEXT_TIME_REGISTRY[nt_info.func]
+                    has_time = True
+                else:
+                    nt_info = None
+
+            fn_ptr = _compile_fused_advance_flat1d(device, runtime, nv, same_qvel, has_time, id_qpos)
+            if not fn_ptr:
+                continue
+
+            args_obj = _FusedAdvanceArgs(
+                nworld=nworld, nv=nv, njnt=njnt, ts_len=int(nv_ts.shape[0]),
+                s0_qvel_in=int(nv_qvi.strides[0]) // 4, s0_qacc=int(nv_qa.strides[0]) // 4,
+                s0_qvel_out=int(nv_qvo.strides[0]) // 4,
+                s0_qpos_in=int(np_qpi.strides[0]) // 4, s0_qvel_pos=int(np_qvi.strides[0]) // 4,
+                s0_qpos_out=int(np_qpo.strides[0]) // 4,
+                qacc_scale=nv_scale, qvel_scale=np_scale,
+                naconmax=int(naconmax_v or 0), njmax=int(njmax_v or 0),
+                bit_nefc=bit_nefc, bit_bp=bit_bp, bit_np=bit_np, _pad=0,
+                opt_timestep=int(nv_ts.data), qvel_in=int(nv_qvi.data), qacc_in=int(nv_qa.data),
+                qvel_out=int(nv_qvo.data),
+                jnt_type=int(np_jt.data), jnt_qposadr=int(np_jq.data), jnt_dofadr=int(np_jd.data),
+                qpos_in=int(np_qpi.data), qvel_pos_in=int(np_qvi.data), qpos_out=int(np_qpo.data),
+                nefc_in=int(nt_nefc.data) if has_time else 0,
+                time_in=int(nt_ti.data) if has_time else 0,
+                nacon_in=int(nt_nacon.data) if has_time else 0,
+                ncollision_in=int(nt_ncoll.data) if has_time else 0,
+                time_out=int(nt_to.data) if has_time else 0,
+                overflow_out=int(nt_ov.data) if has_time else 0,
+            )
+            args_size = ctypes.sizeof(_FusedAdvanceArgs)
+            host_buf = core.wp_hip_graph_alloc_host_params(ctypes.c_void_p(root_graph), ctypes.c_size_t(16 + args_size))
+            if not host_buf:
+                continue
+            arg_addr = int(host_buf) + 16
+            ctypes.memmove(arg_addr, ctypes.byref(args_obj), args_size)
+            ctypes.c_uint64.from_address(int(host_buf)).value = arg_addr
+
+            grid_adv = ((nworld * nv + 255) // 256, 1, 1)
+            if _set_kernel_node_info(core, nv_node, fn_ptr, grid_adv, (256, 1, 1), 0, int(host_buf), ok_ret):
+                core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(root_graph), ctypes.c_void_p(np_node))
+                used_nodes.add(np_node)
+                if nt_info is not None:
+                    core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(root_graph), ctypes.c_void_p(nt_info.node))
+                    used_nodes.add(nt_info.node)
+                used_nodes.add(nv_node)
+                fused += 1
+
+    # Pass 27b: Fused _advance (_next_velocity -> _next_position [-> _next_time])
+    # Disabled by default: per-world lane padding + 1-lane/wave32 time/FREE serialization
+    # regresses humanoid (+2.58 ns) and franka (+0.43 ns) vs 100%-coalesced 1D-flattened kernels.
+    if os.environ.get("WARP_HIP_ADVANCE_ONLY_FUSION", "0") != "1":
+        return fused
+    for nv_node, nv_info in p_kernels.items():
+        if nv_node in used_nodes or nv_info.func not in _NEXT_VEL_REGISTRY:
+            continue
+        np_node = _next_meaningful(nv_node)
+        if np_node is None or np_node in used_nodes or np_node not in p_kernels:
+            continue
+        np_info = p_kernels[np_node]
+        if np_info.func not in _NEXT_POS_REGISTRY:
+            continue
+        nt_node = _next_meaningful(np_node)
+        nt_info = (
+            p_kernels[nt_node]
+            if (nt_node is not None and nt_node not in used_nodes and nt_node in p_kernels and p_kernels[nt_node].func in _NEXT_TIME_REGISTRY)
+            else None
+        )
+
+        b_nv = _read_launch_bounds(nv_info.kernel_params, 2)
+        b_np = _read_launch_bounds(np_info.kernel_params, 2)
+        if b_nv is None or b_np is None:
+            continue
+        nworld = int(b_nv.shape[0])
+        nv = int(b_nv.shape[1])
+        njnt = int(b_np.shape[1])
+        if nworld <= 0 or nv <= 0 or njnt <= 0 or int(b_np.shape[0]) != nworld:
+            continue
+
+        nv_ts = _read_array_desc(nv_info.kernel_params, 0)
+        nv_qvi = _read_array_desc(nv_info.kernel_params, 2)
+        nv_qa = _read_array_desc(nv_info.kernel_params, 3)
+        nv_scale = _read_f32(nv_info.kernel_params, 5)
+        nv_qvo = _read_array_desc(nv_info.kernel_params, 6)
+
+        np_ts = _read_array_desc(np_info.kernel_params, 0)
+        np_jt = _read_array_desc(np_info.kernel_params, 2)
+        np_jq = _read_array_desc(np_info.kernel_params, 3)
+        np_jd = _read_array_desc(np_info.kernel_params, 4)
+        np_qpi = _read_array_desc(np_info.kernel_params, 6)
+        np_qvi = _read_array_desc(np_info.kernel_params, 7)
+        np_scale = _read_f32(np_info.kernel_params, 9)
+        np_qpo = _read_array_desc(np_info.kernel_params, 10)
+
+        if any(
+            d is None or not d.data
+            for d in (nv_ts, nv_qvi, nv_qa, nv_qvo, np_ts, np_jt, np_jq, np_jd, np_qpi, np_qvi, np_qpo)
+        ) or nv_scale is None or np_scale is None:
+            continue
+        if int(nv_ts.data) != int(np_ts.data) or int(nv_ts.strides[0]) != 4:
+            continue
+        if any(int(d.strides[1]) != 4 for d in (nv_qvi, nv_qa, nv_qvo, np_qpi, np_qvi, np_qpo)):
+            continue
+        if any(int(d.strides[0]) != 4 for d in (np_jt, np_jq, np_jd)):
+            continue
+
+        same_qvel = int(np_qvi.data) == int(nv_qvo.data)
+        has_time = False
+        nt_nefc = nt_ti = nt_nacon = nt_ncoll = nt_to = nt_ov = None
+        naconmax_v = njmax_v = bit_nefc = bit_bp = bit_np = 0
+        if nt_info is not None:
+            b_nt = _read_launch_bounds(nt_info.kernel_params, 1)
+            nt_ts = _read_array_desc(nt_info.kernel_params, 0)
+            nt_nefc = _read_array_desc(nt_info.kernel_params, 1)
+            nt_ti = _read_array_desc(nt_info.kernel_params, 2)
+            naconmax_v = _read_scalar_i32(nt_info.kernel_params, 4)
+            njmax_v = _read_scalar_i32(nt_info.kernel_params, 5)
+            nt_nacon = _read_array_desc(nt_info.kernel_params, 6)
+            nt_ncoll = _read_array_desc(nt_info.kernel_params, 7)
+            nt_to = _read_array_desc(nt_info.kernel_params, 8)
+            nt_ov = _read_array_desc(nt_info.kernel_params, 9)
+            if (
+                b_nt is not None
+                and int(b_nt.shape[0]) == nworld
+                and nt_ts is not None
+                and int(nt_ts.data) == int(nv_ts.data)
+                and naconmax_v is not None
+                and njmax_v is not None
+                and all(d is not None and d.data and int(d.strides[0]) == 4 for d in (nt_nefc, nt_ti, nt_nacon, nt_ncoll, nt_to, nt_ov))
+            ):
+                bit_nefc, bit_bp, bit_np, _ = _NEXT_TIME_REGISTRY[nt_info.func]
+                has_time = True
+            else:
+                nt_info = None
+
+        mx = max(nv, njnt)
+        lanes = 16 if mx <= 16 else (32 if mx <= 32 else (64 if mx <= 64 else 128))
+        wpb = 128 // lanes
+        free_val, ball_val = _NEXT_POS_REGISTRY[np_info.func]
+        fn_ptr = _compile_fused_advance(device, runtime, lanes, free_val, ball_val, same_qvel, has_time)
+        if not fn_ptr:
+            continue
+
+        args_obj = _FusedAdvanceArgs(
+            nworld=nworld, nv=nv, njnt=njnt, ts_len=int(nv_ts.shape[0]),
+            s0_qvel_in=int(nv_qvi.strides[0]) // 4, s0_qacc=int(nv_qa.strides[0]) // 4,
+            s0_qvel_out=int(nv_qvo.strides[0]) // 4,
+            s0_qpos_in=int(np_qpi.strides[0]) // 4, s0_qvel_pos=int(np_qvi.strides[0]) // 4,
+            s0_qpos_out=int(np_qpo.strides[0]) // 4,
+            qacc_scale=nv_scale, qvel_scale=np_scale,
+            naconmax=int(naconmax_v or 0), njmax=int(njmax_v or 0),
+            bit_nefc=bit_nefc, bit_bp=bit_bp, bit_np=bit_np, _pad=0,
+            opt_timestep=int(nv_ts.data), qvel_in=int(nv_qvi.data), qacc_in=int(nv_qa.data),
+            qvel_out=int(nv_qvo.data),
+            jnt_type=int(np_jt.data), jnt_qposadr=int(np_jq.data), jnt_dofadr=int(np_jd.data),
+            qpos_in=int(np_qpi.data), qvel_pos_in=int(np_qvi.data), qpos_out=int(np_qpo.data),
+            nefc_in=int(nt_nefc.data) if has_time else 0,
+            time_in=int(nt_ti.data) if has_time else 0,
+            nacon_in=int(nt_nacon.data) if has_time else 0,
+            ncollision_in=int(nt_ncoll.data) if has_time else 0,
+            time_out=int(nt_to.data) if has_time else 0,
+            overflow_out=int(nt_ov.data) if has_time else 0,
+        )
+        args_size = ctypes.sizeof(_FusedAdvanceArgs)
+        host_buf = core.wp_hip_graph_alloc_host_params(ctypes.c_void_p(root_graph), ctypes.c_size_t(16 + args_size))
+        if not host_buf:
+            continue
+        arg_addr = int(host_buf) + 16
+        ctypes.memmove(arg_addr, ctypes.byref(args_obj), args_size)
+        ctypes.c_uint64.from_address(int(host_buf)).value = arg_addr
+
+        grid = ((nworld + wpb - 1) // wpb, 1, 1)
+        if _set_kernel_node_info(core, nv_node, fn_ptr, grid, (128, 1, 1), 0, int(host_buf), ok_ret):
+            core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(root_graph), ctypes.c_void_p(np_node))
+            used_nodes.add(np_node)
+            if nt_info is not None:
+                core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(root_graph), ctypes.c_void_p(nt_info.node))
+                used_nodes.add(nt_info.node)
+            used_nodes.add(nv_node)
+            fused += 1
+
+    return fused
+
+
+def _append_crb_rne_fwdaccel_tags(adj, forward_body: str, writes_out: list[int]) -> None:
+    """Structurally match _qfrc_bias (Pass 8b), _crb_subtree/_M (Pass 26), and _qfrc_smooth/_apply_ft_scatter (Pass 28)."""
+    from warp._src import hip_stage_fusions as _hsf  # noqa: PLC0415
+    from warp._src.types import array, float32, int32, matches_array_class  # noqa: PLC0415
+
+    args = getattr(adj, "args", ())
+    nargs = len(args)
+    if adj.kernel_dim != 2:
+        return
+
+    def _is_1d(k: int, dt) -> bool:
+        return matches_array_class(args[k].type, array) and args[k].type.ndim == 1 and args[k].type.dtype == dt
+
+    def _is_2d(k: int, dt) -> bool:
+        return matches_array_class(args[k].type, array) and args[k].type.ndim == 2 and args[k].type.dtype == dt
+
+    # 1. _qfrc_bias: 2D, 4 args (dof_bodyid: 1d i32, cdof: 2d vec6f, cfrc_int: 2d vec6f, qfrc_bias_out: 2d f32)
+    if (
+        nargs == 4
+        and _is_1d(0, int32)
+        and _hsf._is_2d_array_of(args[1].type, lambda dt: _hsf._is_vec_f32(dt, 6))
+        and _hsf._is_2d_array_of(args[2].type, lambda dt: _hsf._is_vec_f32(dt, 6))
+        and _is_2d(3, float32)
+        and f"var_{args[0].label}" in forward_body
+        and f"var_{args[1].label}" in forward_body
+        and f"var_{args[2].label}" in forward_body
+        and f"wp::array_store(var_{args[3].label}," in forward_body
+        and "wp::dot(" in forward_body
+        and "for (" not in forward_body
+        and "while (" not in forward_body
+    ):
+        writes_out.extend([_RW_TAG_QFRC_BIAS, 0])
+        return
+
+    # 2. _crb_subtree (enable_sleep=False): 2D, 5 args
+    if (
+        nargs == 5
+        and _is_1d(0, int32)
+        and _is_1d(1, int32)
+        and _hsf._is_2d_array_of(args[2].type, lambda dt: _hsf._is_vec_f32(dt, 10))
+        and _is_2d(3, int32)
+        and _hsf._is_2d_array_of(args[4].type, lambda dt: _hsf._is_vec_f32(dt, 10))
+        and f"var_{args[3].label}" not in forward_body
+        and f"var_{args[1].label}" in forward_body
+        and f"var_{args[2].label}" in forward_body
+        and f"wp::array_store(var_{args[4].label}," in forward_body
+    ):
+        writes_out.extend([_RW_TAG_CRB_SUBTREE, 0])
+        return
+
+    # 3. _M (enable_sleep=False): 2D, 16 args
+    if (
+        nargs == 16
+        and all(_is_1d(k, int32) for k in (0, 1, 2, 3, 4, 6, 10, 11))
+        and matches_array_class(args[7].type, array)
+        and args[7].type.ndim == 1
+        and getattr(args[7].type.dtype, "_length_", 0) == 2
+        and all(_is_2d(k, float32) for k in (5, 8, 15))
+        and _hsf._is_2d_array_of(args[9].type, lambda dt: _hsf._is_vec_f32(dt, 6))
+        and _hsf._is_2d_array_of(args[12].type, lambda dt: _hsf._is_vec_f32(dt, 6))
+        and _hsf._is_2d_array_of(args[13].type, lambda dt: _hsf._is_vec_f32(dt, 10))
+        and _is_2d(14, int32)
+        and f"var_{args[14].label}" not in forward_body
+        and f"var_{args[10].label}" in forward_body
+        and f"var_{args[11].label}" in forward_body
+        and f"var_{args[12].label}" in forward_body
+        and f"var_{args[13].label}" in forward_body
+        and f"wp::array_store(var_{args[15].label}," in forward_body
+    ):
+        writes_out.extend([_RW_TAG_CRB_M, 0])
+        return
+
+    # 4. _qfrc_smooth (enable_sleep=False): 2D, 8 args
+    if (
+        nargs == 8
+        and _is_1d(0, int32)
+        and _is_1d(1, int32)
+        and _is_2d(2, float32)
+        and _is_2d(3, int32)
+        and all(_is_2d(k, float32) for k in (4, 5, 6, 7))
+        and f"var_{args[3].label}" not in forward_body
+        and all(f"var_{args[k].label}" in forward_body for k in (2, 4, 5, 6))
+        and f"wp::array_store(var_{args[7].label}," in forward_body
+        and "for (" not in forward_body
+        and "while (" not in forward_body
+    ):
+        writes_out.extend([_RW_TAG_QFRC_SMOOTH, 0])
+        return
+
+    # 5. _apply_ft_scatter (non-deterministic): 2D, 10 args
+    if (
+        nargs == 10
+        and all(_is_1d(k, int32) for k in (0, 1, 2, 3, 4))
+        and _hsf._is_2d_array_of(args[5].type, lambda dt: _hsf._is_vec_f32(dt, 3))
+        and _hsf._is_2d_array_of(args[6].type, lambda dt: _hsf._is_vec_f32(dt, 3))
+        and _hsf._is_2d_array_of(args[7].type, lambda dt: _hsf._is_vec_f32(dt, 6))
+        and _hsf._is_2d_array_of(args[8].type, lambda dt: _hsf._is_vec_f32(dt, 6))
+        and _is_2d(9, float32)
+        and f"var_{args[8].label}" in forward_body
+        and f"var_{args[9].label}" in forward_body
+        and "atomic_add" in forward_body
+    ):
+        writes_out.extend([_RW_TAG_APPLY_FT_SCATTER, 0])
+        return
+
+
+    # 6. Dense _solve_init_dof(warmstart=True, sparse=False, run_qacc_smooth=True): 2D, 5 args, arg4 unused
+    if (
+        nargs == 5
+        and _is_1d(0, int32)
+        and all(_is_2d(k, float32) for k in range(1, 5))
+        and "atomic" not in forward_body
+        and f"var_{args[0].label}" in forward_body
+        and f"var_{args[1].label}" in forward_body
+        and f"var_{args[2].label}" in forward_body
+        and f"var_{args[3].label}" in forward_body
+        and f"var_{args[4].label}" not in forward_body
+    ):
+        writes_out.extend([_RW_TAG_SOLVE_INIT_DOF_DENSE, 1, 5])
+        return
+
+
+class _FusedCrbArgs(ctypes.Structure):
+    _fields_ = [
+        ("nworld", ctypes.c_int32),
+        ("nbody", ctypes.c_int32),
+        ("nv", ctypes.c_int32),
+        ("nu", ctypes.c_int32),
+        ("da_len", ctypes.c_int32),
+        ("aa_len", ctypes.c_int32),
+        ("ag_len", ctypes.c_int32),
+        ("s0_cinert", ctypes.c_int32),
+        ("s0_crb", ctypes.c_int32),
+        ("s0_cdof", ctypes.c_int32),
+        ("s0_da", ctypes.c_int32),
+        ("s0_aa", ctypes.c_int32),
+        ("s0_ag", ctypes.c_int32),
+        ("s0_M", ctypes.c_int32),
+        ("body_subtreenum", ctypes.c_uint64),
+        ("cinert_in", ctypes.c_uint64),
+        ("crb_out", ctypes.c_uint64),
+        ("jnt_actuatorid", ctypes.c_uint64),
+        ("dof_bodyid", ctypes.c_uint64),
+        ("dof_jntid", ctypes.c_uint64),
+        ("dof_parentid", ctypes.c_uint64),
+        ("dof_armature", ctypes.c_uint64),
+        ("actuator_trntype", ctypes.c_uint64),
+        ("actuator_trnid", ctypes.c_uint64),
+        ("actuator_armature", ctypes.c_uint64),
+        ("actuator_gear", ctypes.c_uint64),
+        ("M_rownnz", ctypes.c_uint64),
+        ("M_rowadr", ctypes.c_uint64),
+        ("cdof_in", ctypes.c_uint64),
+        ("M_out", ctypes.c_uint64),
+    ]
+
+
+def _compile_fused_crb(device, runtime, lanes: int) -> int | None:
+    key = (device.ordinal, lanes)
+    cached = _FUSED_CRB_CACHE.get(key)
+    if cached is not None:
+        return cached[1]
+
+    import hashlib  # noqa: PLC0415
+    import warp as wp  # noqa: PLC0415
+
+    cache_dir = wp.config.kernel_cache_dir
+    if not cache_dir:
+        return None
+
+    blk_sz = max(128, lanes)
+    wpb = blk_sz // lanes
+    kernel_name = f"hip_fused_crb_l{lanes}"
+    src = f"""#include <hip/hip_runtime.h>
+#include <stdint.h>
+
+struct FusedCrbArgs {{
+    int nworld, nbody, nv, nu;
+    int da_len, aa_len, ag_len;
+    int s0_cinert, s0_crb, s0_cdof, s0_da, s0_aa, s0_ag, s0_M;
+    uint64_t body_subtreenum, cinert_in, crb_out;
+    uint64_t jnt_actuatorid, dof_bodyid, dof_jntid, dof_parentid;
+    uint64_t dof_armature, actuator_trntype, actuator_trnid, actuator_armature, actuator_gear;
+    uint64_t M_rownnz, M_rowadr, cdof_in, M_out;
+}};
+
+extern "C" __launch_bounds__({blk_sz}) __global__ void {kernel_name}(FusedCrbArgs a)
+{{
+    constexpr int LANES = {lanes};
+    constexpr int WPB = {wpb};
+    const int sub = static_cast<int>(threadIdx.x) / LANES;
+    const int lane = static_cast<int>(threadIdx.x) - sub * LANES;
+    const int w = static_cast<int>(blockIdx.x) * WPB + sub;
+    const bool valid_w = (w < a.nworld);
+
+    extern __shared__ float smem[];
+    const int world_floats = a.nbody * 10 + a.nv * 6;
+    float* __restrict__ s_crb = smem + sub * world_floats;
+    float* __restrict__ s_cdof = s_crb + a.nbody * 10;
+
+    if (valid_w) {{
+        const float* __restrict__ cin = reinterpret_cast<const float*>(a.cinert_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cinert);
+        for (int b = lane; b < a.nbody; b += LANES) {{
+            #pragma unroll
+            for (int k = 0; k < 10; ++k) s_crb[b * 10 + k] = cin[b * 10 + k];
+        }}
+        const float* __restrict__ cd = reinterpret_cast<const float*>(a.cdof_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cdof);
+        for (int d = lane; d < a.nv; d += LANES) {{
+            #pragma unroll
+            for (int k = 0; k < 6; ++k) s_cdof[d * 6 + k] = cd[d * 6 + k];
+        }}
+    }}
+    __syncthreads();
+
+    float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f, c4 = 0.0f;
+    float c5 = 0.0f, c6 = 0.0f, c7 = 0.0f, c8 = 0.0f, c9 = 0.0f;
+    if (valid_w && lane < a.nbody) {{
+        c0 = s_crb[lane * 10 + 0]; c1 = s_crb[lane * 10 + 1];
+        c2 = s_crb[lane * 10 + 2]; c3 = s_crb[lane * 10 + 3];
+        c4 = s_crb[lane * 10 + 4]; c5 = s_crb[lane * 10 + 5];
+        c6 = s_crb[lane * 10 + 6]; c7 = s_crb[lane * 10 + 7];
+        c8 = s_crb[lane * 10 + 8]; c9 = s_crb[lane * 10 + 9];
+        if (lane != 0) {{
+            const int end_b = lane + reinterpret_cast<const int*>(a.body_subtreenum)[lane];
+            for (int j = lane + 1; j < end_b; ++j) {{
+                c0 += s_crb[j * 10 + 0]; c1 += s_crb[j * 10 + 1];
+                c2 += s_crb[j * 10 + 2]; c3 += s_crb[j * 10 + 3];
+                c4 += s_crb[j * 10 + 4]; c5 += s_crb[j * 10 + 5];
+                c6 += s_crb[j * 10 + 6]; c7 += s_crb[j * 10 + 7];
+                c8 += s_crb[j * 10 + 8]; c9 += s_crb[j * 10 + 9];
+            }}
+        }}
+        float* __restrict__ cro = reinterpret_cast<float*>(a.crb_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_crb);
+        cro[lane * 10 + 0] = c0; cro[lane * 10 + 1] = c1;
+        cro[lane * 10 + 2] = c2; cro[lane * 10 + 3] = c3;
+        cro[lane * 10 + 4] = c4; cro[lane * 10 + 5] = c5;
+        cro[lane * 10 + 6] = c6; cro[lane * 10 + 7] = c7;
+        cro[lane * 10 + 8] = c8; cro[lane * 10 + 9] = c9;
+    }}
+    __syncthreads();
+
+    if (valid_w && lane < a.nbody) {{
+        s_crb[lane * 10 + 0] = c0; s_crb[lane * 10 + 1] = c1;
+        s_crb[lane * 10 + 2] = c2; s_crb[lane * 10 + 3] = c3;
+        s_crb[lane * 10 + 4] = c4; s_crb[lane * 10 + 5] = c5;
+        s_crb[lane * 10 + 6] = c6; s_crb[lane * 10 + 7] = c7;
+        s_crb[lane * 10 + 8] = c8; s_crb[lane * 10 + 9] = c9;
+    }}
+    __syncthreads();
+
+    if (valid_w && lane < a.nv) {{
+        const int bodyid = reinterpret_cast<const int*>(a.dof_bodyid)[lane];
+        const int rowadr = reinterpret_cast<const int*>(a.M_rowadr)[lane];
+        int madr_ij = rowadr + reinterpret_cast<const int*>(a.M_rownnz)[lane] - 1;
+        const float* __restrict__ ic = s_crb + bodyid * 10;
+        const float* __restrict__ v = s_cdof + lane * 6;
+        const float v0 = v[0], v1 = v[1], v2 = v[2], v3 = v[3], v4 = v[4], v5 = v[5];
+        const float b0 = ic[0] * v0 + ic[3] * v1 + ic[4] * v2 - ic[8] * v4 + ic[7] * v5;
+        const float b1 = ic[3] * v0 + ic[1] * v1 + ic[5] * v2 + ic[8] * v3 - ic[6] * v5;
+        const float b2 = ic[4] * v0 + ic[5] * v1 + ic[2] * v2 - ic[7] * v3 + ic[6] * v4;
+        const float b3 = ic[8] * v1 - ic[7] * v2 + ic[9] * v3;
+        const float b4 = ic[6] * v2 - ic[8] * v0 + ic[9] * v4;
+        const float b5 = ic[7] * v0 - ic[6] * v1 + ic[9] * v5;
+
+        const int jntid = reinterpret_cast<const int*>(a.dof_jntid)[lane];
+        const int actid = reinterpret_cast<const int*>(a.jnt_actuatorid)[jntid];
+        float arm = 0.0f;
+        const int w_ag = (a.ag_len == 1) ? 0 : (w % a.ag_len);
+        const int w_aa = (a.aa_len == 1) ? 0 : (w % a.aa_len);
+        const float* __restrict__ ag = reinterpret_cast<const float*>(a.actuator_gear) + static_cast<size_t>(w_ag) * static_cast<size_t>(a.s0_ag);
+        const float* __restrict__ aa = reinterpret_cast<const float*>(a.actuator_armature) + static_cast<size_t>(w_aa) * static_cast<size_t>(a.s0_aa);
+        if (actid >= 0) {{
+            const float g = ag[actid * 6];
+            arm = aa[actid] * g * g;
+        }} else if (actid < -1) {{
+            const int* __restrict__ trntype = reinterpret_cast<const int*>(a.actuator_trntype);
+            const int* __restrict__ trnid = reinterpret_cast<const int*>(a.actuator_trnid);
+            for (int k = 0; k < a.nu; ++k) {{
+                if (trnid[k * 2] != jntid) continue;
+                const int tt = trntype[k];
+                if (tt != 0 && tt != 1) continue;
+                const float g = ag[k * 6];
+                arm += aa[k] * g * g;
+            }}
+        }}
+        const int w_da = (a.da_len == 1) ? 0 : (w % a.da_len);
+        arm += reinterpret_cast<const float*>(a.dof_armature)[static_cast<size_t>(w_da) * static_cast<size_t>(a.s0_da) + lane];
+
+        float* __restrict__ Mo = reinterpret_cast<float*>(a.M_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_M);
+        Mo[madr_ij] = arm + (v0 * b0 + v1 * b1 + v2 * b2 + v3 * b3 + v4 * b4 + v5 * b5);
+        --madr_ij;
+        const int* __restrict__ dpar = reinterpret_cast<const int*>(a.dof_parentid);
+        int dofid = dpar[lane];
+        while (dofid >= 0 && madr_ij >= rowadr) {{
+            const float* __restrict__ vp = s_cdof + dofid * 6;
+            Mo[madr_ij] = vp[0] * b0 + vp[1] * b1 + vp[2] * b2 + vp[3] * b3 + vp[4] * b4 + vp[5] * b5;
+            --madr_ij;
+            dofid = dpar[dofid];
+        }}
+    }}
+}}
+"""
+    h = hashlib.sha256(src.encode("utf-8")).hexdigest()[:16]
+    out_dir = os.path.join(cache_dir, f"hip_fused_crb_{h}")
+    os.makedirs(out_dir, exist_ok=True)
+    cu_path = os.path.join(out_dir, f"{kernel_name}.cu")
+    hsaco_path = os.path.join(out_dir, f"{kernel_name}.hsaco")
+
+    if not os.path.exists(hsaco_path):
+        tmp_cu = f"{cu_path}.tmp.{os.getpid()}"
+        with open(tmp_cu, "w", encoding="utf-8") as f:
+            f.write(src)
+        os.replace(tmp_cu, cu_path)
+        tmp_hsaco = f"{hsaco_path}.tmp.{os.getpid()}"
+        from warp._src import build as _wp_build  # noqa: PLC0415
+
+        try:
+            _wp_build.build_cuda(
+                cu_path, device.arch_str, tmp_hsaco, pch_dir=None, config="release",
+                optimization_level=3, verify_fp=False, fast_math=True, fuse_fp=True,
+                use_precompiled_headers=False,
+            )
+            os.replace(tmp_hsaco, hsaco_path)
+        except Exception:
+            if os.path.exists(tmp_hsaco):
+                try:
+                    os.remove(tmp_hsaco)
+                except OSError:
+                    pass
+            return None
+
+    mod = runtime.core.wp_cuda_load_module(device.context, hsaco_path.encode("utf-8"))
+    if not mod:
+        return None
+    fn = runtime.core.wp_cuda_get_kernel(device.context, mod, kernel_name.encode("utf-8"))
+    if not fn:
+        return None
+    fn_int = int(fn.value) if hasattr(fn, "value") else int(fn)
+    mod_int = int(mod.value) if hasattr(mod, "value") else int(mod)
+    _FUSED_CRB_CACHE[key] = (mod_int, fn_int)
+    return fn_int
+
+
+def _plan_pass26_crb_fusion(core, device, runtime, parent_graph: int, ok_ret: int) -> int:
+    """Pass 26: Fuse _crb_subtree + _M into 1 multi-world LDS kernel."""
+    if not parent_graph or os.environ.get("WARP_HIP_CRB_FUSION", "1") == "0":
+        return 0
+    if not (_CRB_SUBTREE_REGISTRY and _CRB_M_REGISTRY):
+        return 0
+
+    p_nodes = _get_graph_nodes(core, parent_graph)
+    p_edges = _get_graph_edges(core, parent_graph)
+    if not p_nodes or p_edges is None:
+        return 0
+
+    p_kernels: dict[int, _KernelNodeInfo] = {}
+    for pn in p_nodes:
+        pki, _ = _inspect_kernel_node(core, pn)
+        if pki is not None:
+            p_kernels[pn] = pki
+
+    p_fwd, p_rev = _build_adj(p_edges)
+    _TRANSPARENT = (_NODE_TYPE_EMPTY, _NODE_TYPE_EVENT_RECORD)
+
+    fused = 0
+    used_nodes: set[int] = set()
+
+    for cs_node, cs_info in p_kernels.items():
+        if cs_node in used_nodes or cs_info.func not in _CRB_SUBTREE_REGISTRY:
+            continue
+        cur = cs_node
+        m_info: _KernelNodeInfo | None = None
+        for _ in range(8):
+            succs = p_fwd.get(cur, ())
+            if len(succs) != 1:
+                break
+            nxt = succs[0]
+            if len(p_rev.get(nxt, ())) != 1:
+                break
+            if nxt in p_kernels:
+                if nxt not in used_nodes and p_kernels[nxt].func in _CRB_M_REGISTRY:
+                    m_info = p_kernels[nxt]
+                break
+            if int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(nxt))) in _TRANSPARENT:
+                cur = nxt
+                continue
+            break
+        if m_info is None:
+            continue
+
+        b_cs = _read_launch_bounds(cs_info.kernel_params, 2)
+        b_m = _read_launch_bounds(m_info.kernel_params, 2)
+        if b_cs is None or b_m is None:
+            continue
+        nworld = int(b_cs.shape[0])
+        nbody = int(b_cs.shape[1])
+        nv = int(b_m.shape[1])
+        mx = max(nbody, nv)
+        if nworld <= 0 or nbody <= 0 or nv <= 0 or int(b_m.shape[0]) != nworld or mx > 256:
+            continue
+
+        bsub = _read_array_desc(cs_info.kernel_params, 1)
+        cinert = _read_array_desc(cs_info.kernel_params, 2)
+        crb_out = _read_array_desc(cs_info.kernel_params, 4)
+
+        jact = _read_array_desc(m_info.kernel_params, 0)
+        dbid = _read_array_desc(m_info.kernel_params, 1)
+        djid = _read_array_desc(m_info.kernel_params, 2)
+        dpar = _read_array_desc(m_info.kernel_params, 3)
+        darm = _read_array_desc(m_info.kernel_params, 5)
+        att = _read_array_desc(m_info.kernel_params, 6)
+        atid = _read_array_desc(m_info.kernel_params, 7)
+        aarm = _read_array_desc(m_info.kernel_params, 8)
+        agear = _read_array_desc(m_info.kernel_params, 9)
+        mrnnz = _read_array_desc(m_info.kernel_params, 10)
+        mradr = _read_array_desc(m_info.kernel_params, 11)
+        cdof = _read_array_desc(m_info.kernel_params, 12)
+        crb_in = _read_array_desc(m_info.kernel_params, 13)
+        M_out = _read_array_desc(m_info.kernel_params, 15)
+
+        if any(
+            d is None or not d.data
+            for d in (bsub, cinert, crb_out, jact, dbid, djid, dpar, darm, att, atid, aarm, agear, mrnnz, mradr, cdof, crb_in, M_out)
+        ):
+            continue
+        if int(crb_in.data) != int(crb_out.data):
+            continue
+        if int(cinert.strides[1]) != 40 or int(crb_out.strides[1]) != 40 or int(cdof.strides[1]) != 24 or int(agear.strides[1]) != 24:
+            continue
+        if any(int(d.strides[1]) != 4 for d in (darm, aarm, M_out)):
+            continue
+        if any(int(d.strides[0]) != 4 for d in (bsub, jact, dbid, djid, dpar, att, mrnnz, mradr)) or int(atid.strides[0]) != 8:
+            continue
+
+        lanes = 16 if mx <= 16 else (32 if mx <= 32 else (64 if mx <= 64 else (128 if mx <= 128 else 256)))
+        blk_sz = max(128, lanes)
+        wpb = blk_sz // lanes
+        smem_bytes = wpb * (nbody * 10 + nv * 6) * 4
+        if smem_bytes > 32768:
+            continue
+
+        fn_ptr = _compile_fused_crb(device, runtime, lanes)
+        if not fn_ptr:
+            continue
+
+        args_obj = _FusedCrbArgs(
+            nworld=nworld, nbody=nbody, nv=nv, nu=int(att.shape[0]),
+            da_len=int(darm.shape[0]), aa_len=int(aarm.shape[0]), ag_len=int(agear.shape[0]),
+            s0_cinert=int(cinert.strides[0]) // 4, s0_crb=int(crb_out.strides[0]) // 4,
+            s0_cdof=int(cdof.strides[0]) // 4, s0_da=int(darm.strides[0]) // 4,
+            s0_aa=int(aarm.strides[0]) // 4, s0_ag=int(agear.strides[0]) // 4,
+            s0_M=int(M_out.strides[0]) // 4,
+            body_subtreenum=int(bsub.data), cinert_in=int(cinert.data), crb_out=int(crb_out.data),
+            jnt_actuatorid=int(jact.data), dof_bodyid=int(dbid.data), dof_jntid=int(djid.data),
+            dof_parentid=int(dpar.data), dof_armature=int(darm.data),
+            actuator_trntype=int(att.data), actuator_trnid=int(atid.data),
+            actuator_armature=int(aarm.data), actuator_gear=int(agear.data),
+            M_rownnz=int(mrnnz.data), M_rowadr=int(mradr.data), cdof_in=int(cdof.data), M_out=int(M_out.data),
+        )
+        args_size = ctypes.sizeof(_FusedCrbArgs)
+        host_buf = core.wp_hip_graph_alloc_host_params(ctypes.c_void_p(parent_graph), ctypes.c_size_t(16 + args_size))
+        if not host_buf:
+            continue
+        arg_addr = int(host_buf) + 16
+        ctypes.memmove(arg_addr, ctypes.byref(args_obj), args_size)
+        ctypes.c_uint64.from_address(int(host_buf)).value = arg_addr
+
+        grid = ((nworld + wpb - 1) // wpb, 1, 1)
+        if _set_kernel_node_info(core, cs_node, fn_ptr, grid, (blk_sz, 1, 1), smem_bytes, int(host_buf), ok_ret):
+            core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(m_info.node))
+            used_nodes.add(cs_node)
+            used_nodes.add(m_info.node)
+            fused += 1
+
+    return fused
+
+
+class _FusedQfrcSmoothXfrcArgs(ctypes.Structure):
+    _fields_ = [
+        ("nworld", ctypes.c_int32),
+        ("nv", ctypes.c_int32),
+        ("nbody", ctypes.c_int32),
+        ("s0_qapp", ctypes.c_int32),
+        ("s0_qbias", ctypes.c_int32),
+        ("s0_qpass", ctypes.c_int32),
+        ("s0_qact", ctypes.c_int32),
+        ("s0_qsmooth", ctypes.c_int32),
+        ("s0_xipos", ctypes.c_int32),
+        ("s0_subcom", ctypes.c_int32),
+        ("s0_cdof", ctypes.c_int32),
+        ("s0_xfrc", ctypes.c_int32),
+        ("qfrc_applied", ctypes.c_uint64),
+        ("qfrc_bias", ctypes.c_uint64),
+        ("qfrc_passive", ctypes.c_uint64),
+        ("qfrc_actuator", ctypes.c_uint64),
+        ("qfrc_smooth_out", ctypes.c_uint64),
+        ("body_rootid", ctypes.c_uint64),
+        ("body_weldid", ctypes.c_uint64),
+        ("body_dofnum", ctypes.c_uint64),
+        ("body_dofadr", ctypes.c_uint64),
+        ("dof_parentid", ctypes.c_uint64),
+        ("xipos_in", ctypes.c_uint64),
+        ("subtree_com_in", ctypes.c_uint64),
+        ("cdof_in", ctypes.c_uint64),
+        ("xfrc_applied", ctypes.c_uint64),
+        # Optional Pass 28c (fwd_actuation: zero + _qfrc_actuator + _qfrc_actuator_gravcomp_limits)
+        ("nu", ctypes.c_int32),
+        ("gravity_enabled", ctypes.c_int32),
+        ("frcrange_len", ctypes.c_int32),
+        ("s0_mrnnz", ctypes.c_int32),
+        ("s0_mradr", ctypes.c_int32),
+        ("s0_mcol", ctypes.c_int32),
+        ("s0_amom", ctypes.c_int32),
+        ("s0_afrc", ctypes.c_int32),
+        ("s0_frcrng", ctypes.c_int32),
+        ("s0_qgrav", ctypes.c_int32),
+        ("moment_rownnz", ctypes.c_uint64),
+        ("moment_rowadr", ctypes.c_uint64),
+        ("moment_colind", ctypes.c_uint64),
+        ("actuator_moment", ctypes.c_uint64),
+        ("actuator_force", ctypes.c_uint64),
+        ("jnt_actfrclimited", ctypes.c_uint64),
+        ("jnt_actgravcomp", ctypes.c_uint64),
+        ("jnt_actfrcrange", ctypes.c_uint64),
+        ("dof_jntid", ctypes.c_uint64),
+        ("qfrc_gravcomp", ctypes.c_uint64),
+        # Optional Pass 28d (_actuator_force: na==0, dyntype==NONE, gaintype==FIXED, biastype in {NONE, AFFINE})
+        ("dsbl_clampctrl", ctypes.c_int32),
+        ("gp_len", ctypes.c_int32),
+        ("bp_len", ctypes.c_int32),
+        ("cr_len", ctypes.c_int32),
+        ("fr_len", ctypes.c_int32),
+        ("s0_gp", ctypes.c_int32),
+        ("s0_bp", ctypes.c_int32),
+        ("s0_cr", ctypes.c_int32),
+        ("s0_fr", ctypes.c_int32),
+        ("s0_ctrl", ctypes.c_int32),
+        ("s0_alen", ctypes.c_int32),
+        ("s0_avel", ctypes.c_int32),
+        ("actuator_biastype", ctypes.c_uint64),
+        ("actuator_gainprm", ctypes.c_uint64),
+        ("actuator_biasprm", ctypes.c_uint64),
+        ("actuator_forcelimited", ctypes.c_uint64),
+        ("actuator_forcerange", ctypes.c_uint64),
+        ("actuator_ctrllimited", ctypes.c_uint64),
+        ("actuator_ctrlrange", ctypes.c_uint64),
+        ("ctrl_in", ctypes.c_uint64),
+        ("actuator_length_in", ctypes.c_uint64),
+        ("actuator_velocity_in", ctypes.c_uint64),
+    ]
+
+
+def _compile_fused_qfrc_smooth_xfrc(device, runtime, lanes: int, has_act_fuse: bool = False, has_afrc_fuse: bool = False) -> int | None:
+    key = (device.ordinal, lanes, has_act_fuse, has_afrc_fuse)
+    cached = _FUSED_QFRC_SMOOTH_XFRC_CACHE.get(key)
+    if cached is not None:
+        return cached[1]
+
+    import hashlib  # noqa: PLC0415
+    import warp as wp  # noqa: PLC0415
+
+    cache_dir = wp.config.kernel_cache_dir
+    if not cache_dir:
+        return None
+
+    blk_sz = max(128, lanes)
+    wpb = blk_sz // lanes
+    kernel_name = f"hip_fused_qfrc_smooth_xfrc_l{lanes}_a{int(has_act_fuse)}_f{int(has_afrc_fuse)}"
+    sync_act = "__builtin_amdgcn_wave_barrier();" if lanes <= 32 else "__syncthreads();"
+    afrc_compute = (
+        """
+            float u_val = reinterpret_cast<const float*>(a.ctrl_in)[static_cast<size_t>(w) * static_cast<size_t>(a.s0_ctrl) + u];
+            if (!a.dsbl_clampctrl && reinterpret_cast<const uint8_t*>(a.actuator_ctrllimited)[u]) {
+                const size_t cr_r = (a.cr_len > 1) ? static_cast<size_t>(w % a.cr_len) : 0u;
+                const float* __restrict__ cr = reinterpret_cast<const float*>(a.actuator_ctrlrange) + cr_r * static_cast<size_t>(a.s0_cr) + u * 2;
+                u_val = fminf(fmaxf(u_val, cr[0]), cr[1]);
+            }
+            const size_t gp_r = (a.gp_len > 1) ? static_cast<size_t>(w % a.gp_len) : 0u;
+            const float gain = reinterpret_cast<const float*>(a.actuator_gainprm)[gp_r * static_cast<size_t>(a.s0_gp) + u * 10];
+            float bias = 0.0f;
+            if (reinterpret_cast<const int*>(a.actuator_biastype)[u] == 1) {
+                const size_t bp_r = (a.bp_len > 1) ? static_cast<size_t>(w % a.bp_len) : 0u;
+                const float* __restrict__ bp = reinterpret_cast<const float*>(a.actuator_biasprm) + bp_r * static_cast<size_t>(a.s0_bp) + u * 10;
+                const float alen = reinterpret_cast<const float*>(a.actuator_length_in)[static_cast<size_t>(w) * static_cast<size_t>(a.s0_alen) + u];
+                const float avel = reinterpret_cast<const float*>(a.actuator_velocity_in)[static_cast<size_t>(w) * static_cast<size_t>(a.s0_avel) + u];
+                bias = bp[0] + bp[1] * alen + bp[2] * avel;
+            }
+            float af = gain * u_val + bias;
+            if (reinterpret_cast<const uint8_t*>(a.actuator_forcelimited)[u]) {
+                const size_t fr_r = (a.fr_len > 1) ? static_cast<size_t>(w % a.fr_len) : 0u;
+                const float* __restrict__ fr = reinterpret_cast<const float*>(a.actuator_forcerange) + fr_r * static_cast<size_t>(a.s0_fr) + u * 2;
+                af = fminf(fmaxf(af, fr[0]), fr[1]);
+            }
+            afrc[u] = af;
+"""
+        if has_afrc_fuse
+        else "            const float af = afrc[u];\n"
+    )
+    act_block = (
+        f"""
+    if (valid_w) {{
+        sq[lane] = 0.0f;
+    }}
+    {sync_act}
+    if (valid_w) {{
+        const int* __restrict__ mrnnz = reinterpret_cast<const int*>(a.moment_rownnz) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_mrnnz);
+        const int* __restrict__ mradr = reinterpret_cast<const int*>(a.moment_rowadr) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_mradr);
+        const int* __restrict__ mcol = reinterpret_cast<const int*>(a.moment_colind) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_mcol);
+        const float* __restrict__ amom = reinterpret_cast<const float*>(a.actuator_moment) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_amom);
+        float* __restrict__ afrc = reinterpret_cast<float*>(a.actuator_force) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_afrc);
+        for (int u = lane; u < a.nu; u += LANES) {{
+            const int rnnz = mrnnz[u];
+            const int radr = mradr[u];
+{afrc_compute}
+            for (int i = 0; i < rnnz; ++i) {{
+                const int sid = radr + i;
+                atomicAdd(&sq[mcol[sid]], amom[sid] * af);
+            }}
+        }}
+    }}
+    {sync_act}
+    float qval = 0.0f;
+    if (valid_w) {{
+        const float* __restrict__ qpass = reinterpret_cast<const float*>(a.qfrc_passive) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qpass);
+        const float* __restrict__ qbias = reinterpret_cast<const float*>(a.qfrc_bias) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qbias);
+        float* __restrict__ qact = reinterpret_cast<float*>(a.qfrc_actuator) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qact);
+        const float* __restrict__ qapp = reinterpret_cast<const float*>(a.qfrc_applied) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qapp);
+        if (lane < a.nv) {{
+            float qa = sq[lane];
+            if (a.dof_jntid) {{
+                const int jid = reinterpret_cast<const int*>(a.dof_jntid)[lane];
+                if (a.gravity_enabled && reinterpret_cast<const int*>(a.jnt_actgravcomp)[jid]) {{
+                    const float* __restrict__ qgrav = reinterpret_cast<const float*>(a.qfrc_gravcomp) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qgrav);
+                    qa += qgrav[lane];
+                }}
+                if (reinterpret_cast<const uint8_t*>(a.jnt_actfrclimited)[jid]) {{
+                    const int r_row = (a.frcrange_len > 1) ? (w % a.frcrange_len) : 0;
+                    const float* __restrict__ rng = reinterpret_cast<const float*>(a.jnt_actfrcrange) + static_cast<size_t>(r_row) * static_cast<size_t>(a.s0_frcrng) + jid * 2;
+                    qa = fminf(fmaxf(qa, rng[0]), rng[1]);
+                }}
+            }}
+            qact[lane] = qa;
+            qval = qpass[lane] - qbias[lane] + qa + qapp[lane];
+            sq[lane] = qval;
+        }}
+    }}
+"""
+        if has_act_fuse
+        else """
+    float qval = 0.0f;
+    if (valid_w) {
+        const float* __restrict__ qpass = reinterpret_cast<const float*>(a.qfrc_passive) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qpass);
+        const float* __restrict__ qbias = reinterpret_cast<const float*>(a.qfrc_bias) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qbias);
+        const float* __restrict__ qact = reinterpret_cast<const float*>(a.qfrc_actuator) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qact);
+        const float* __restrict__ qapp = reinterpret_cast<const float*>(a.qfrc_applied) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qapp);
+        if (lane < a.nv) {
+            qval = qpass[lane] - qbias[lane] + qact[lane] + qapp[lane];
+            sq[lane] = qval;
+        }
+    }
+"""
+    )
+    src = f"""#include <hip/hip_runtime.h>
+#include <stdint.h>
+
+struct FusedQfrcSmoothXfrcArgs {{
+    int nworld, nv, nbody;
+    int s0_qapp, s0_qbias, s0_qpass, s0_qact, s0_qsmooth;
+    int s0_xipos, s0_subcom, s0_cdof, s0_xfrc;
+    uint64_t qfrc_applied, qfrc_bias, qfrc_passive, qfrc_actuator, qfrc_smooth_out;
+    uint64_t body_rootid, body_weldid, body_dofnum, body_dofadr, dof_parentid;
+    uint64_t xipos_in, subtree_com_in, cdof_in, xfrc_applied;
+    int nu, gravity_enabled, frcrange_len, s0_mrnnz, s0_mradr, s0_mcol, s0_amom, s0_afrc, s0_frcrng, s0_qgrav;
+    uint64_t moment_rownnz, moment_rowadr, moment_colind, actuator_moment, actuator_force;
+    uint64_t jnt_actfrclimited, jnt_actgravcomp, jnt_actfrcrange, dof_jntid, qfrc_gravcomp;
+    int dsbl_clampctrl, gp_len, bp_len, cr_len, fr_len, s0_gp, s0_bp, s0_cr, s0_fr, s0_ctrl, s0_alen, s0_avel;
+    uint64_t actuator_biastype, actuator_gainprm, actuator_biasprm, actuator_forcelimited, actuator_forcerange;
+    uint64_t actuator_ctrllimited, actuator_ctrlrange, ctrl_in, actuator_length_in, actuator_velocity_in;
+}};
+
+extern "C" __launch_bounds__({blk_sz}) __global__ void {kernel_name}(FusedQfrcSmoothXfrcArgs a)
+{{
+    constexpr int LANES = {lanes};
+    constexpr int WPB = {wpb};
+    const int sub = static_cast<int>(threadIdx.x) / LANES;
+    const int lane = static_cast<int>(threadIdx.x) - sub * LANES;
+    const int w = static_cast<int>(blockIdx.x) * WPB + sub;
+    const bool valid_w = (w < a.nworld);
+
+    __shared__ float s_qfrc[{blk_sz}];
+    float* __restrict__ sq = s_qfrc + sub * LANES;
+{act_block}
+
+    bool has_ft = false;
+    float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f, t0 = 0.0f, t1 = 0.0f, t2 = 0.0f;
+    if (valid_w && lane < a.nbody) {{
+        const float* __restrict__ xf = reinterpret_cast<const float*>(a.xfrc_applied) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_xfrc) + lane * 6;
+        f0 = xf[0]; f1 = xf[1]; f2 = xf[2]; t0 = xf[3]; t1 = xf[4]; t2 = xf[5];
+        has_ft = (f0 != 0.0f || f1 != 0.0f || f2 != 0.0f || t0 != 0.0f || t1 != 0.0f || t2 != 0.0f);
+    }}
+
+    const bool any_ft = (__syncthreads_or(has_ft ? 1 : 0) != 0);
+    if (!any_ft) {{
+        if (valid_w && lane < a.nv) {{
+            float* __restrict__ qo = reinterpret_cast<float*>(a.qfrc_smooth_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qsmooth);
+            qo[lane] = qval;
+        }}
+        return;
+    }}
+
+    if (has_ft) {{
+        const int weldid = reinterpret_cast<const int*>(a.body_weldid)[lane];
+        const int dofnum = reinterpret_cast<const int*>(a.body_dofnum)[weldid];
+        if (dofnum > 0) {{
+            const int rootid = reinterpret_cast<const int*>(a.body_rootid)[lane];
+            const float* __restrict__ xi = reinterpret_cast<const float*>(a.xipos_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_xipos) + lane * 3;
+            const float* __restrict__ sc = reinterpret_cast<const float*>(a.subtree_com_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_subcom) + rootid * 3;
+            const float ox = xi[0] - sc[0], oy = xi[1] - sc[1], oz = xi[2] - sc[2];
+            const float tx = t0 + (oy * f2 - oz * f1);
+            const float ty = t1 + (oz * f0 - ox * f2);
+            const float tz = t2 + (ox * f1 - oy * f0);
+            const float* __restrict__ cd = reinterpret_cast<const float*>(a.cdof_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cdof);
+            const int* __restrict__ dpar = reinterpret_cast<const int*>(a.dof_parentid);
+            int dofid = reinterpret_cast<const int*>(a.body_dofadr)[weldid] + dofnum - 1;
+            while (dofid >= 0) {{
+                const float* __restrict__ c = cd + dofid * 6;
+                const float qf = (c[3] * f0 + c[4] * f1 + c[5] * f2) + (c[0] * tx + c[1] * ty + c[2] * tz);
+                atomicAdd(&sq[dofid], qf);
+                dofid = dpar[dofid];
+            }}
+        }}
+    }}
+    __syncthreads();
+
+    if (valid_w && lane < a.nv) {{
+        float* __restrict__ qo = reinterpret_cast<float*>(a.qfrc_smooth_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qsmooth);
+        qo[lane] = sq[lane];
+    }}
+}}
+"""
+    h = hashlib.sha256(src.encode("utf-8")).hexdigest()[:16]
+    out_dir = os.path.join(cache_dir, f"hip_fused_qfrc_smooth_xfrc_{h}")
+    os.makedirs(out_dir, exist_ok=True)
+    cu_path = os.path.join(out_dir, f"{kernel_name}.cu")
+    hsaco_path = os.path.join(out_dir, f"{kernel_name}.hsaco")
+
+    if not os.path.exists(hsaco_path):
+        tmp_cu = f"{cu_path}.tmp.{os.getpid()}"
+        with open(tmp_cu, "w", encoding="utf-8") as f:
+            f.write(src)
+        os.replace(tmp_cu, cu_path)
+        tmp_hsaco = f"{hsaco_path}.tmp.{os.getpid()}"
+        from warp._src import build as _wp_build  # noqa: PLC0415
+
+        try:
+            _wp_build.build_cuda(
+                cu_path, device.arch_str, tmp_hsaco, pch_dir=None, config="release",
+                optimization_level=3, verify_fp=False, fast_math=True, fuse_fp=True,
+                use_precompiled_headers=False,
+            )
+            os.replace(tmp_hsaco, hsaco_path)
+        except Exception:
+            if os.path.exists(tmp_hsaco):
+                try:
+                    os.remove(tmp_hsaco)
+                except OSError:
+                    pass
+            return None
+
+    mod = runtime.core.wp_cuda_load_module(device.context, hsaco_path.encode("utf-8"))
+    if not mod:
+        return None
+    fn = runtime.core.wp_cuda_get_kernel(device.context, mod, kernel_name.encode("utf-8"))
+    if not fn:
+        return None
+    fn_int = int(fn.value) if hasattr(fn, "value") else int(fn)
+    mod_int = int(mod.value) if hasattr(mod, "value") else int(mod)
+    _FUSED_QFRC_SMOOTH_XFRC_CACHE[key] = (mod_int, fn_int)
+    return fn_int
+
+
+_FUSED_FWD_ACCEL_CHOL_CACHE: dict[tuple, tuple[int, int]] = {}
+
+
+class _FusedFwdAccelCholArgs(ctypes.Structure):
+    _fields_ = [
+        ("nworld", ctypes.c_int32),
+        ("nv", ctypes.c_int32),
+        ("nbody", ctypes.c_int32),
+        ("m_cols", ctypes.c_int32),
+        ("s0_qapp", ctypes.c_int32),
+        ("s0_qbias", ctypes.c_int32),
+        ("s0_qpass", ctypes.c_int32),
+        ("s0_qact", ctypes.c_int32),
+        ("s0_qsmooth", ctypes.c_int32),
+        ("s0_xipos", ctypes.c_int32),
+        ("s0_subcom", ctypes.c_int32),
+        ("s0_cdof", ctypes.c_int32),
+        ("s0_xfrc", ctypes.c_int32),
+        ("s0_M", ctypes.c_int32),
+        ("s0_qacc", ctypes.c_int32),
+        ("pad0", ctypes.c_int32),
+        ("qfrc_applied", ctypes.c_uint64),
+        ("qfrc_bias", ctypes.c_uint64),
+        ("qfrc_passive", ctypes.c_uint64),
+        ("qfrc_actuator", ctypes.c_uint64),
+        ("qfrc_smooth_out", ctypes.c_uint64),
+        ("body_rootid", ctypes.c_uint64),
+        ("body_weldid", ctypes.c_uint64),
+        ("body_dofnum", ctypes.c_uint64),
+        ("body_dofadr", ctypes.c_uint64),
+        ("dof_parentid", ctypes.c_uint64),
+        ("xipos_in", ctypes.c_uint64),
+        ("subtree_com_in", ctypes.c_uint64),
+        ("cdof_in", ctypes.c_uint64),
+        ("xfrc_applied", ctypes.c_uint64),
+        ("M_in", ctypes.c_uint64),
+        ("block_elemid", ctypes.c_uint64),
+        ("qacc_out", ctypes.c_uint64),
+        ("nu", ctypes.c_int32),
+        ("gravity_enabled", ctypes.c_int32),
+        ("frcrange_len", ctypes.c_int32),
+        ("s0_mrnnz", ctypes.c_int32),
+        ("s0_mradr", ctypes.c_int32),
+        ("s0_mcol", ctypes.c_int32),
+        ("s0_amom", ctypes.c_int32),
+        ("s0_afrc", ctypes.c_int32),
+        ("s0_frcrng", ctypes.c_int32),
+        ("s0_qgrav", ctypes.c_int32),
+        ("moment_rownnz", ctypes.c_uint64),
+        ("moment_rowadr", ctypes.c_uint64),
+        ("moment_colind", ctypes.c_uint64),
+        ("actuator_moment", ctypes.c_uint64),
+        ("actuator_force", ctypes.c_uint64),
+        ("jnt_actfrclimited", ctypes.c_uint64),
+        ("jnt_actgravcomp", ctypes.c_uint64),
+        ("jnt_actfrcrange", ctypes.c_uint64),
+        ("dof_jntid", ctypes.c_uint64),
+        ("qfrc_gravcomp", ctypes.c_uint64),
+    ]
+
+
+def _compile_fused_fwd_accel_chol(device, runtime, n: int, upper: bool, lanes: int, has_act_fuse: bool = False) -> int | None:
+    key = (device.ordinal, n, upper, lanes, has_act_fuse)
+    cached = _FUSED_FWD_ACCEL_CHOL_CACHE.get(key)
+    if cached is not None:
+        return cached[1]
+
+    import hashlib  # noqa: PLC0415
+    import warp as wp  # noqa: PLC0415
+
+    cache_dir = wp.config.kernel_cache_dir
+    if not cache_dir:
+        return None
+
+    wpb = 128 // lanes
+    kernel_name = f"hip_fused_fwd_accel_chol_n{n}_u{int(upper)}_l{lanes}_a{int(has_act_fuse)}"
+    if lanes <= 32:
+        chol_body = f"""
+    const int* __restrict__ elemid_blk = reinterpret_cast<const int*>(a.block_elemid);
+    const float* __restrict__ M_w = reinterpret_cast<const float*>(a.M_in) + static_cast<size_t>(valid_w ? w : 0) * static_cast<size_t>(a.s0_M);
+    float Lrow[N];
+    #pragma unroll
+    for (int c = 0; c < N; ++c) {{
+        float val = 0.0f;
+        if (valid_w && lane < N && c <= lane) {{
+            const int pos = UPPER ? (c * N + lane) : (lane * N + c);
+            const int eid = elemid_blk[pos];
+            if (eid >= 0 && eid < a.m_cols) val = M_w[eid];
+        }}
+        Lrow[c] = val;
+    }}
+    float x = (valid_w && lane < N) ? qval : 0.0f;
+    #pragma unroll
+    for (int k = 0; k < N; ++k) {{
+        const float diag = __shfl(Lrow[k], k, LANES);
+        const float d = sqrtf(fmaxf(diag, 1.0e-30f));
+        const float inv_d = 1.0f / d;
+        if (lane == k) Lrow[k] = d;
+        else if (lane > k && lane < N) Lrow[k] *= inv_d;
+        const float xk = __shfl(x, k, LANES) * inv_d;
+        if (lane == k) x = xk;
+        else if (lane > k && lane < N) x -= Lrow[k] * xk;
+        const float l_rk = (lane > k && lane < N) ? Lrow[k] : 0.0f;
+        #pragma unroll
+        for (int c = k + 1; c < N; ++c) {{
+            const float l_ck = __shfl(l_rk, c, LANES);
+            if (lane >= c && lane < N) Lrow[c] -= l_rk * l_ck;
+        }}
+    }}
+    #pragma unroll
+    for (int k = N - 1; k >= 0; --k) {{
+        const float l_kk = __shfl(Lrow[k], k, LANES);
+        float sum = (lane == k) ? x : 0.0f;
+        const float l_rk = (lane > k && lane < N) ? Lrow[k] : 0.0f;
+        const float term = (lane > k && lane < N) ? (l_rk * x) : 0.0f;
+        #pragma unroll
+        for (int c = k + 1; c < N; ++c) {{
+            sum -= __shfl(term, c, LANES);
+        }}
+        if (lane == k) x = sum / l_kk;
+    }}
+    if (valid_w && lane < N) {{
+        float* __restrict__ qao = reinterpret_cast<float*>(a.qacc_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qacc);
+        qao[lane] = x;
+    }}
+"""
+    else:
+        chol_body = f"""
+    extern __shared__ float smem[];
+    const int per_w = N * N + N + 1;
+    float* __restrict__ s_L = smem + sub * per_w;
+    float* __restrict__ s_x = s_L + N * N;
+    float* __restrict__ s_invd = s_x + N;
+
+    const int* __restrict__ elemid_blk = reinterpret_cast<const int*>(a.block_elemid);
+    const float* __restrict__ M_w = reinterpret_cast<const float*>(a.M_in) + static_cast<size_t>(valid_w ? w : 0) * static_cast<size_t>(a.s0_M);
+    float x = (valid_w && lane < N) ? qval : 0.0f;
+    if (valid_w && lane < N) {{
+        for (int c = 0; c <= lane; ++c) {{
+            const int pos = UPPER ? (c * N + lane) : (lane * N + c);
+            const int eid = elemid_blk[pos];
+            s_L[c * N + lane] = (eid >= 0 && eid < a.m_cols) ? M_w[eid] : 0.0f;
+        }}
+    }}
+    __syncthreads();
+    for (int k = 0; k < N; ++k) {{
+        if (valid_w && lane == k) {{
+            const float d = sqrtf(fmaxf(s_L[k * N + k], 1.0e-30f));
+            const float inv_d = 1.0f / d;
+            s_L[k * N + k] = d;
+            *s_invd = inv_d;
+            x *= inv_d;
+            s_x[k] = x;
+        }}
+        __syncthreads();
+        float l_rk = 0.0f;
+        if (valid_w && lane > k && lane < N) {{
+            l_rk = s_L[k * N + lane] * (*s_invd);
+            s_L[k * N + lane] = l_rk;
+            x -= l_rk * s_x[k];
+        }}
+        __syncthreads();
+        if (valid_w && lane > k && lane < N) {{
+            for (int c = k + 1; c <= lane; ++c) {{
+                s_L[c * N + lane] -= l_rk * s_L[k * N + c];
+            }}
+        }}
+        __syncthreads();
+    }}
+    for (int k = N - 1; k >= 0; --k) {{
+        if (valid_w && lane == k) {{
+            x /= s_L[k * N + k];
+            s_x[k] = x;
+        }}
+        __syncthreads();
+        if (valid_w && lane < k) {{
+            x -= s_L[lane * N + k] * s_x[k];
+        }}
+    }}
+    if (valid_w && lane < N) {{
+        float* __restrict__ qao = reinterpret_cast<float*>(a.qacc_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qacc);
+        qao[lane] = x;
+    }}
+"""
+
+    src = f"""#include <hip/hip_runtime.h>
+#include <stdint.h>
+
+struct FusedFwdAccelCholArgs {{
+    int nworld, nv, nbody, m_cols;
+    int s0_qapp, s0_qbias, s0_qpass, s0_qact, s0_qsmooth;
+    int s0_xipos, s0_subcom, s0_cdof, s0_xfrc, s0_M, s0_qacc, pad0;
+    uint64_t qfrc_applied, qfrc_bias, qfrc_passive, qfrc_actuator, qfrc_smooth_out;
+    uint64_t body_rootid, body_weldid, body_dofnum, body_dofadr, dof_parentid;
+    uint64_t xipos_in, subtree_com_in, cdof_in, xfrc_applied;
+    uint64_t M_in, block_elemid, qacc_out;
+    int nu, gravity_enabled, frcrange_len, s0_mrnnz, s0_mradr, s0_mcol, s0_amom, s0_afrc, s0_frcrng, s0_qgrav;
+    uint64_t moment_rownnz, moment_rowadr, moment_colind, actuator_moment, actuator_force;
+    uint64_t jnt_actfrclimited, jnt_actgravcomp, jnt_actfrcrange, dof_jntid, qfrc_gravcomp;
+}};
+
+extern "C" __launch_bounds__(128) __global__ void {kernel_name}(FusedFwdAccelCholArgs a)
+{{
+    constexpr int N = {n};
+    constexpr int LANES = {lanes};
+    constexpr int WPB = {wpb};
+    constexpr bool UPPER = {"true" if upper else "false"};
+    const int sub = static_cast<int>(threadIdx.x) / LANES;
+    const int lane = static_cast<int>(threadIdx.x) - sub * LANES;
+    const int w = static_cast<int>(blockIdx.x) * WPB + sub;
+    const bool valid_w = (w < a.nworld);
+
+    __shared__ float s_qfrc[128];
+    float* __restrict__ sq = s_qfrc + sub * LANES;
+
+    float qval = 0.0f;
+    if constexpr ({1 if has_act_fuse else 0}) {{
+        if (valid_w) sq[lane] = 0.0f;
+        {"__builtin_amdgcn_wave_barrier();" if lanes <= 32 else "__syncthreads();"}
+        if (valid_w) {{
+            const int* __restrict__ mrnnz = reinterpret_cast<const int*>(a.moment_rownnz) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_mrnnz);
+            const int* __restrict__ mradr = reinterpret_cast<const int*>(a.moment_rowadr) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_mradr);
+            const int* __restrict__ mcol = reinterpret_cast<const int*>(a.moment_colind) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_mcol);
+            const float* __restrict__ amom = reinterpret_cast<const float*>(a.actuator_moment) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_amom);
+            const float* __restrict__ afrc = reinterpret_cast<const float*>(a.actuator_force) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_afrc);
+            for (int u = lane; u < a.nu; u += LANES) {{
+                const int rnnz = mrnnz[u];
+                const int radr = mradr[u];
+                const float af = afrc[u];
+                for (int i = 0; i < rnnz; ++i) {{
+                    const int sid = radr + i;
+                    atomicAdd(&sq[mcol[sid]], amom[sid] * af);
+                }}
+            }}
+        }}
+        {"__builtin_amdgcn_wave_barrier();" if lanes <= 32 else "__syncthreads();"}
+        if (valid_w) {{
+            const float* __restrict__ qpass = reinterpret_cast<const float*>(a.qfrc_passive) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qpass);
+            const float* __restrict__ qbias = reinterpret_cast<const float*>(a.qfrc_bias) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qbias);
+            float* __restrict__ qact = reinterpret_cast<float*>(a.qfrc_actuator) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qact);
+            const float* __restrict__ qapp = reinterpret_cast<const float*>(a.qfrc_applied) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qapp);
+            if (lane < N) {{
+                float qa = sq[lane];
+                if (a.dof_jntid) {{
+                    const int jid = reinterpret_cast<const int*>(a.dof_jntid)[lane];
+                    if (a.gravity_enabled && reinterpret_cast<const int*>(a.jnt_actgravcomp)[jid]) {{
+                        const float* __restrict__ qgrav = reinterpret_cast<const float*>(a.qfrc_gravcomp) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qgrav);
+                        qa += qgrav[lane];
+                    }}
+                    if (reinterpret_cast<const uint8_t*>(a.jnt_actfrclimited)[jid]) {{
+                        const int r_row = (a.frcrange_len > 1) ? (w % a.frcrange_len) : 0;
+                        const float* __restrict__ rng = reinterpret_cast<const float*>(a.jnt_actfrcrange) + static_cast<size_t>(r_row) * static_cast<size_t>(a.s0_frcrng) + jid * 2;
+                        qa = fminf(fmaxf(qa, rng[0]), rng[1]);
+                    }}
+                }}
+                qact[lane] = qa;
+                qval = qpass[lane] - qbias[lane] + qa + qapp[lane];
+                sq[lane] = qval;
+            }}
+        }}
+    }} else {{
+        if (valid_w) {{
+            const float* __restrict__ qpass = reinterpret_cast<const float*>(a.qfrc_passive) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qpass);
+            const float* __restrict__ qbias = reinterpret_cast<const float*>(a.qfrc_bias) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qbias);
+            const float* __restrict__ qact = reinterpret_cast<const float*>(a.qfrc_actuator) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qact);
+            const float* __restrict__ qapp = reinterpret_cast<const float*>(a.qfrc_applied) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qapp);
+            if (lane < N) {{
+                qval = qpass[lane] - qbias[lane] + qact[lane] + qapp[lane];
+                sq[lane] = qval;
+            }}
+        }}
+    }}
+
+    bool has_ft = false;
+    float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f, t0 = 0.0f, t1 = 0.0f, t2 = 0.0f;
+    if (valid_w && lane < a.nbody) {{
+        const float* __restrict__ xf = reinterpret_cast<const float*>(a.xfrc_applied) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_xfrc) + lane * 6;
+        f0 = xf[0]; f1 = xf[1]; f2 = xf[2]; t0 = xf[3]; t1 = xf[4]; t2 = xf[5];
+        has_ft = (f0 != 0.0f || f1 != 0.0f || f2 != 0.0f || t0 != 0.0f || t1 != 0.0f || t2 != 0.0f);
+    }}
+
+    const bool any_ft = (__syncthreads_or(has_ft ? 1 : 0) != 0);
+    if (any_ft) {{
+        if (has_ft) {{
+            const int weldid = reinterpret_cast<const int*>(a.body_weldid)[lane];
+            const int dofnum = reinterpret_cast<const int*>(a.body_dofnum)[weldid];
+            if (dofnum > 0) {{
+                const int rootid = reinterpret_cast<const int*>(a.body_rootid)[lane];
+                const float* __restrict__ xi = reinterpret_cast<const float*>(a.xipos_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_xipos) + lane * 3;
+                const float* __restrict__ sc = reinterpret_cast<const float*>(a.subtree_com_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_subcom) + rootid * 3;
+                const float ox = xi[0] - sc[0], oy = xi[1] - sc[1], oz = xi[2] - sc[2];
+                const float tx = t0 + (oy * f2 - oz * f1);
+                const float ty = t1 + (oz * f0 - ox * f2);
+                const float tz = t2 + (ox * f1 - oy * f0);
+                const float* __restrict__ cd = reinterpret_cast<const float*>(a.cdof_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cdof);
+                const int* __restrict__ dpar = reinterpret_cast<const int*>(a.dof_parentid);
+                int dofid = reinterpret_cast<const int*>(a.body_dofadr)[weldid] + dofnum - 1;
+                while (dofid >= 0) {{
+                    const float* __restrict__ c = cd + dofid * 6;
+                    const float qf = (c[3] * f0 + c[4] * f1 + c[5] * f2) + (c[0] * tx + c[1] * ty + c[2] * tz);
+                    atomicAdd(&sq[dofid], qf);
+                    dofid = dpar[dofid];
+                }}
+            }}
+        }}
+        __syncthreads();
+        if (valid_w && lane < N) qval = sq[lane];
+    }}
+
+    if (valid_w && lane < N) {{
+        float* __restrict__ qo = reinterpret_cast<float*>(a.qfrc_smooth_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qsmooth);
+        qo[lane] = qval;
+    }}
+{chol_body}
+}}
+"""
+    h = hashlib.sha256(src.encode("utf-8")).hexdigest()[:16]
+    out_dir = os.path.join(cache_dir, f"hip_fused_fwd_accel_chol_{h}")
+    os.makedirs(out_dir, exist_ok=True)
+    cu_path = os.path.join(out_dir, f"{kernel_name}.cu")
+    hsaco_path = os.path.join(out_dir, f"{kernel_name}.hsaco")
+
+    if not os.path.exists(hsaco_path):
+        tmp_cu = f"{cu_path}.tmp.{os.getpid()}"
+        with open(tmp_cu, "w", encoding="utf-8") as f:
+            f.write(src)
+        os.replace(tmp_cu, cu_path)
+        tmp_hsaco = f"{hsaco_path}.tmp.{os.getpid()}"
+        from warp._src import build as _wp_build  # noqa: PLC0415
+
+        try:
+            _wp_build.build_cuda(
+                cu_path, device.arch_str, tmp_hsaco, pch_dir=None, config="release",
+                optimization_level=3, verify_fp=False, fast_math=True, fuse_fp=True,
+                use_precompiled_headers=False,
+            )
+            os.replace(tmp_hsaco, hsaco_path)
+        except Exception:
+            if os.path.exists(tmp_hsaco):
+                try:
+                    os.remove(tmp_hsaco)
+                except OSError:
+                    pass
+            return None
+
+    mod = runtime.core.wp_cuda_load_module(device.context, hsaco_path.encode("utf-8"))
+    if not mod:
+        return None
+    fn = runtime.core.wp_cuda_get_kernel(device.context, mod, kernel_name.encode("utf-8"))
+    if not fn:
+        return None
+    fn_int = int(fn.value) if hasattr(fn, "value") else int(fn)
+    mod_int = int(mod.value) if hasattr(mod, "value") else int(mod)
+    _FUSED_FWD_ACCEL_CHOL_CACHE[key] = (mod_int, fn_int)
+    return fn_int
+
+
+def _plan_pass28_fwd_accel_fusion(core, device, runtime, parent_graph: int, ok_ret: int) -> int:
+    """Pass 28: Fuse _qfrc_smooth + _apply_ft_scatter (xfrc_accumulate) in fwd_acceleration."""
+    if not parent_graph or os.environ.get("WARP_HIP_FWD_ACCEL_FUSION", "1") == "0":
+        return 0
+    if not (_QFRC_SMOOTH_REGISTRY and _APPLY_FT_SCATTER_REGISTRY):
+        return 0
+
+    p_nodes = _get_graph_nodes(core, parent_graph)
+    p_edges = _get_graph_edges(core, parent_graph)
+    if not p_nodes or p_edges is None:
+        return 0
+
+    p_kernels: dict[int, _KernelNodeInfo] = {}
+    for pn in p_nodes:
+        pki, _ = _inspect_kernel_node(core, pn)
+        if pki is not None:
+            p_kernels[pn] = pki
+
+    p_fwd, p_rev = _build_adj(p_edges)
+    _TRANSPARENT = (_NODE_TYPE_EMPTY, _NODE_TYPE_EVENT_RECORD)
+
+    fused = 0
+    used_nodes: set[int] = set()
+
+    for qs_node, qs_info in p_kernels.items():
+        if qs_node in used_nodes or qs_info.func not in _QFRC_SMOOTH_REGISTRY:
+            continue
+        cur = qs_node
+        xf_info: _KernelNodeInfo | None = None
+        for _ in range(8):
+            succs = p_fwd.get(cur, ())
+            if len(succs) != 1:
+                break
+            nxt = succs[0]
+            if len(p_rev.get(nxt, ())) != 1:
+                break
+            if nxt in p_kernels:
+                if nxt not in used_nodes and p_kernels[nxt].func in _APPLY_FT_SCATTER_REGISTRY:
+                    xf_info = p_kernels[nxt]
+                break
+            if int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(nxt))) in _TRANSPARENT:
+                cur = nxt
+                continue
+            break
+        if xf_info is None:
+            continue
+
+        b_qs = _read_launch_bounds(qs_info.kernel_params, 2)
+        b_xf = _read_launch_bounds(xf_info.kernel_params, 2)
+        if b_qs is None or b_xf is None:
+            continue
+        nworld = int(b_qs.shape[0])
+        nv = int(b_qs.shape[1])
+        nbody = int(b_xf.shape[1])
+        mx = max(nv, nbody)
+        if nworld <= 0 or nv <= 0 or nbody <= 0 or int(b_xf.shape[0]) != nworld or mx > 256:
+            continue
+
+        qapp = _read_array_desc(qs_info.kernel_params, 2)
+        qbias = _read_array_desc(qs_info.kernel_params, 4)
+        qpass = _read_array_desc(qs_info.kernel_params, 5)
+        qact = _read_array_desc(qs_info.kernel_params, 6)
+        qsmooth = _read_array_desc(qs_info.kernel_params, 7)
+
+        broot = _read_array_desc(xf_info.kernel_params, 0)
+        bweld = _read_array_desc(xf_info.kernel_params, 1)
+        bdnum = _read_array_desc(xf_info.kernel_params, 2)
+        bdadr = _read_array_desc(xf_info.kernel_params, 3)
+        dpar = _read_array_desc(xf_info.kernel_params, 4)
+        xipos = _read_array_desc(xf_info.kernel_params, 5)
+        subcom = _read_array_desc(xf_info.kernel_params, 6)
+        cdof = _read_array_desc(xf_info.kernel_params, 7)
+        xfrc = _read_array_desc(xf_info.kernel_params, 8)
+        xf_out = _read_array_desc(xf_info.kernel_params, 9)
+
+        if any(
+            d is None or not d.data
+            for d in (qapp, qbias, qpass, qact, qsmooth, broot, bweld, bdnum, bdadr, dpar, xipos, subcom, cdof, xfrc, xf_out)
+        ):
+            continue
+        if int(xf_out.data) != int(qsmooth.data):
+            continue
+        if any(int(d.strides[1]) != 4 for d in (qapp, qbias, qpass, qact, qsmooth)):
+            continue
+        if int(xipos.strides[1]) != 12 or int(subcom.strides[1]) != 12 or int(cdof.strides[1]) != 24 or int(xfrc.strides[1]) != 24:
+            continue
+        if any(int(d.strides[0]) != 4 for d in (broot, bweld, bdnum, bdadr, dpar)):
+            continue
+
+        lanes = 16 if mx <= 16 else (32 if mx <= 32 else (64 if mx <= 64 else (128 if mx <= 128 else 256)))
+        blk_sz = max(128, lanes)
+        wpb = blk_sz // lanes
+
+        # Pass 28c: optionally fuse immediately preceding fwd_actuation tail:
+        #   MEMSET(0, qfrc_actuator) -> _qfrc_actuator -> _qfrc_actuator_gravcomp_limits
+        act_fuse_kw: dict[str, int] = {
+            "nu": 0, "gravity_enabled": 0, "frcrange_len": 0,
+            "s0_mrnnz": 0, "s0_mradr": 0, "s0_mcol": 0, "s0_amom": 0, "s0_afrc": 0, "s0_frcrng": 0, "s0_qgrav": 0,
+            "moment_rownnz": 0, "moment_rowadr": 0, "moment_colind": 0, "actuator_moment": 0, "actuator_force": 0,
+            "jnt_actfrclimited": 0, "jnt_actgravcomp": 0, "jnt_actfrcrange": 0, "dof_jntid": 0, "qfrc_gravcomp": 0,
+            "dsbl_clampctrl": 0, "gp_len": 0, "bp_len": 0, "cr_len": 0, "fr_len": 0,
+            "s0_gp": 0, "s0_bp": 0, "s0_cr": 0, "s0_fr": 0, "s0_ctrl": 0, "s0_alen": 0, "s0_avel": 0,
+            "actuator_biastype": 0, "actuator_gainprm": 0, "actuator_biasprm": 0,
+            "actuator_forcelimited": 0, "actuator_forcerange": 0, "actuator_ctrllimited": 0, "actuator_ctrlrange": 0,
+            "ctrl_in": 0, "actuator_length_in": 0, "actuator_velocity_in": 0,
+        }
+        act_rm_nodes: list[int] = []
+        has_act_fuse = False
+        has_afrc_fuse = False
+        if lanes <= 64 and os.environ.get("WARP_HIP_FWD_ACT_ACCEL_FUSION", "1") != "0":
+            def _prev_k28(n_start: int) -> _KernelNodeInfo | None:
+                c_p = n_start
+                vis = {c_p}
+                for _ in range(8):
+                    ps = p_rev.get(c_p, ())
+                    if len(ps) != 1:
+                        return None
+                    pr = ps[0]
+                    if pr in vis or len(p_fwd.get(pr, ())) != 1:
+                        return None
+                    vis.add(pr)
+                    if pr in p_kernels:
+                        return p_kernels[pr]
+                    if int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(pr))) in _TRANSPARENT:
+                        c_p = pr
+                        continue
+                    return None
+                return None
+
+            prev0 = _prev_k28(qs_node)
+            lim_info: _KernelNodeInfo | None = None
+            qa_info: _KernelNodeInfo | None = None
+            l_ds: list[Any] | None = None
+            grav_en_val = 0
+            if prev0 is not None and prev0.node not in used_nodes:
+                rw0 = _RW_REGISTRY.get(prev0.func)
+                if rw0 == ((0, 1, 2, 3, 4, 5, 7), (7,)):
+                    b_lim = _read_launch_bounds(prev0.kernel_params, 2)
+                    cand_lds = [_read_array_desc(prev0.kernel_params, i) for i in (0, 1, 2, 3, 4, 5, 7)]
+                    grav_en_ptr = _read_param_ptr(prev0.kernel_params, 1 + 6)
+                    if (
+                        b_lim is not None
+                        and int(b_lim.coord_mult) == 1
+                        and int(b_lim.shape[0]) == nworld
+                        and int(b_lim.shape[1]) == nv
+                        and grav_en_ptr
+                        and all(d is not None and d.data for d in cand_lds)
+                        and int(cand_lds[5].data) == int(qact.data)
+                        and int(cand_lds[6].data) == int(qact.data)
+                        and int(cand_lds[0].strides[0]) == 1
+                        and int(cand_lds[1].strides[0]) == 4
+                        and int(cand_lds[2].strides[1]) == 8
+                        and int(cand_lds[3].strides[0]) == 4
+                        and int(cand_lds[4].strides[1]) == 4
+                    ):
+                        ci_lim = _lookup_warp_kernel_cu_info(device, prev0.func)
+                        if ci_lim is not None and len(ci_lim["arg_decls"]) == 8 and ci_lim["arg_decls"][6][0] == "bool" and "wp::clamp" in ci_lim["body"]:
+                            lim_info = prev0
+                            l_ds = cand_lds
+                            grav_en_val = 1 if ctypes.c_uint8.from_address(grav_en_ptr).value else 0
+                            qa_info = _prev_k28(lim_info.node)
+                elif rw0 == ((0, 1, 2, 3, 4, 5), (5,)):
+                    # Pass 15 already pruned _qfrc_actuator_gravcomp_limits; prev0 is directly _qfrc_actuator
+                    qa_info = prev0
+
+            if qa_info is not None and qa_info.node not in used_nodes:
+                rw_qa = _RW_REGISTRY.get(qa_info.func)
+                if rw_qa == ((0, 1, 2, 3, 4, 5), (5,)):
+                    is_qa_scatter = (
+                        qa_info.func in _ROW_LDS_ATOMIC_REGISTRY
+                        or (qa_info.meta is not None and qa_info.meta.role == "force_scatter_lds")
+                    )
+                    if is_qa_scatter:
+                        b_qa = _read_launch_bounds(qa_info.kernel_params, 2)
+                        q_ds = [_read_array_desc(qa_info.kernel_params, i) for i in range(6)]
+                        if (
+                            b_qa is not None
+                            and int(b_qa.coord_mult) in (0, 1)
+                            and int(b_qa.shape[0]) == nworld
+                            and 0 < int(b_qa.shape[1]) <= 32
+                            and all(d is not None and d.data for d in q_ds)
+                            and int(q_ds[5].data) == int(qact.data)
+                            and all(int(d.strides[1]) == 4 for d in q_ds)
+                        ):
+                            # Find preceding MEMSET(0) or zero_2d on qfrc_actuator
+                            m_node = 0
+                            c_m = qa_info.node
+                            vis_m = {c_m}
+                            for _ in range(6):
+                                ps_m = p_rev.get(c_m, ())
+                                if len(ps_m) != 1:
+                                    break
+                                pr_m = ps_m[0]
+                                if pr_m in vis_m or len(p_fwd.get(pr_m, ())) != 1:
+                                    break
+                                vis_m.add(pr_m)
+                                nt_m = int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(pr_m)))
+                                if nt_m in _TRANSPARENT:
+                                    c_m = pr_m
+                                    continue
+                                if nt_m == _NODE_TYPE_MEMSET:
+                                    mi = _get_hip_memset_node_info(pr_m)
+                                    if mi is not None and mi[2] == 0 and mi[0] == int(qact.data) and mi[1] == nworld * int(qact.strides[0]):
+                                        m_node = pr_m
+                                elif pr_m in p_kernels:
+                                    z_ki = p_kernels[pr_m]
+                                    if z_ki.meta is not None and z_ki.meta.role == "zero_2d":
+                                        zd = _read_array_desc(z_ki.kernel_params, int(z_ki.meta.info["out_idx"]))
+                                        if zd is not None and int(zd.data) == int(qact.data):
+                                            m_node = pr_m
+                                break
+                            if (m_node and m_node not in used_nodes) or int(b_qa.coord_mult) == 0:
+                                has_act_fuse = True
+                                act_rm_nodes = [qa_info.node]
+                                if m_node:
+                                    act_rm_nodes.append(m_node)
+                                if lim_info is not None:
+                                    act_rm_nodes.append(lim_info.node)
+                                act_fuse_kw.update({
+                                    "nu": int(b_qa.shape[1]),
+                                    "gravity_enabled": grav_en_val,
+                                    "frcrange_len": int(l_ds[2].shape[0]) if l_ds is not None else 0,
+                                    "s0_mrnnz": int(q_ds[0].strides[0]) // 4,
+                                    "s0_mradr": int(q_ds[1].strides[0]) // 4,
+                                    "s0_mcol": int(q_ds[2].strides[0]) // 4,
+                                    "s0_amom": int(q_ds[3].strides[0]) // 4,
+                                    "s0_afrc": int(q_ds[4].strides[0]) // 4,
+                                    "s0_frcrng": (int(l_ds[2].strides[0]) // 4) if l_ds is not None else 0,
+                                    "s0_qgrav": (int(l_ds[4].strides[0]) // 4) if l_ds is not None else 0,
+                                    "moment_rownnz": int(q_ds[0].data),
+                                    "moment_rowadr": int(q_ds[1].data),
+                                    "moment_colind": int(q_ds[2].data),
+                                    "actuator_moment": int(q_ds[3].data),
+                                    "actuator_force": int(q_ds[4].data),
+                                    "jnt_actfrclimited": int(l_ds[0].data) if l_ds is not None else 0,
+                                    "jnt_actgravcomp": int(l_ds[1].data) if l_ds is not None else 0,
+                                    "jnt_actfrcrange": int(l_ds[2].data) if l_ds is not None else 0,
+                                    "dof_jntid": int(l_ds[3].data) if l_ds is not None else 0,
+                                    "qfrc_gravcomp": int(l_ds[4].data) if l_ds is not None else 0,
+                                })
+                                # Pass 28d: optionally fold preceding _actuator_force (only for lanes >= 32 to avoid VGPR pressure in Lrow[N] chol16)
+                                af_info = _prev_k28(m_node if m_node else qa_info.node) if lanes >= 32 else None
+                                if af_info is not None and af_info.node not in used_nodes:
+                                    ci_af = _lookup_warp_kernel_cu_info(device, af_info.func)
+                                    if ci_af is not None and len(ci_af["arg_decls"]) == 34 and "_wrap_period" in ci_af["body"] and "clamp_ctrl" in ci_af["body"]:
+                                        b_af = _read_launch_bounds(af_info.kernel_params, 2)
+                                        na_v = _read_scalar_i32(af_info.kernel_params, 0)
+                                        dsbl_cc = _read_scalar_i32(af_info.kernel_params, 31)
+                                        nu_v = int(b_qa.shape[1])
+                                        if b_af is not None and int(b_af.shape[0]) == nworld and int(b_af.shape[1]) == nu_v and na_v == 0 and dsbl_cc is not None:
+                                            af_jt = _read_array_desc(af_info.kernel_params, 3)
+                                            af_tt = _read_array_desc(af_info.kernel_params, 4)
+                                            af_dt = _read_array_desc(af_info.kernel_params, 5)
+                                            af_gt = _read_array_desc(af_info.kernel_params, 6)
+                                            af_bt = _read_array_desc(af_info.kernel_params, 7)
+                                            af_ca = _read_array_desc(af_info.kernel_params, 8)
+                                            af_cn = _read_array_desc(af_info.kernel_params, 9)
+                                            af_tid = _read_array_desc(af_info.kernel_params, 13)
+                                            af_gp = _read_array_desc(af_info.kernel_params, 15)
+                                            af_bp = _read_array_desc(af_info.kernel_params, 16)
+                                            af_fl = _read_array_desc(af_info.kernel_params, 20)
+                                            af_fr = _read_array_desc(af_info.kernel_params, 21)
+                                            af_cl = _read_array_desc(af_info.kernel_params, 22)
+                                            af_cr = _read_array_desc(af_info.kernel_params, 23)
+                                            af_ctrl = _read_array_desc(af_info.kernel_params, 28)
+                                            af_len = _read_array_desc(af_info.kernel_params, 29)
+                                            af_vel = _read_array_desc(af_info.kernel_params, 30)
+                                            af_out = _read_array_desc(af_info.kernel_params, 33)
+                                            if (
+                                                all(d is not None and d.data for d in (af_jt, af_tt, af_dt, af_gt, af_bt, af_ca, af_cn, af_tid, af_gp, af_bp, af_fl, af_fr, af_cl, af_cr, af_ctrl, af_len, af_vel, af_out))
+                                                and int(af_out.data) == int(q_ds[4].data)
+                                                and all(int(d.strides[0]) == 4 for d in (af_jt, af_tt, af_dt, af_gt, af_bt, af_ca, af_cn))
+                                                and int(af_tid.strides[0]) == 8
+                                                and int(af_gp.strides[1]) == 40 and int(af_bp.strides[1]) == 40
+                                                and int(af_fl.strides[0]) == 1 and int(af_cl.strides[0]) == 1
+                                                and int(af_fr.strides[1]) == 8 and int(af_cr.strides[1]) == 8
+                                                and all(int(d.strides[1]) == 4 for d in (af_ctrl, af_len, af_vel))
+                                            ):
+                                                import struct as _st28d  # noqa: PLC0415
+
+                                                with _HipRelaxedCaptureMode():
+                                                    r_tt = _hip_memcpy_d2h(int(af_tt.data), nu_v * 4)
+                                                    r_dt = _hip_memcpy_d2h(int(af_dt.data), nu_v * 4)
+                                                    r_gt = _hip_memcpy_d2h(int(af_gt.data), nu_v * 4)
+                                                    r_bt = _hip_memcpy_d2h(int(af_bt.data), nu_v * 4)
+                                                    r_ca = _hip_memcpy_d2h(int(af_ca.data), nu_v * 4)
+                                                    r_cn = _hip_memcpy_d2h(int(af_cn.data), nu_v * 4)
+                                                    r_tid = _hip_memcpy_d2h(int(af_tid.data), nu_v * 8)
+                                                    nj_af = int(af_jt.shape[0])
+                                                    r_jt = _hip_memcpy_d2h(int(af_jt.data), nj_af * 4) if 0 < nj_af <= 512 else None
+                                                if all(r is not None for r in (r_tt, r_dt, r_gt, r_bt, r_ca, r_cn, r_tid, r_jt)):
+                                                    v_tt = _st28d.unpack(f"<{nu_v}i", r_tt)
+                                                    v_dt = _st28d.unpack(f"<{nu_v}i", r_dt)
+                                                    v_gt = _st28d.unpack(f"<{nu_v}i", r_gt)
+                                                    v_bt = _st28d.unpack(f"<{nu_v}i", r_bt)
+                                                    v_ca = _st28d.unpack(f"<{nu_v}i", r_ca)
+                                                    v_cn = _st28d.unpack(f"<{nu_v}i", r_cn)
+                                                    v_tid = _st28d.unpack(f"<{nu_v * 2}i", r_tid)
+                                                    v_jt = _st28d.unpack(f"<{nj_af}i", r_jt)
+                                                    if (
+                                                        all(x == 0 for x in v_dt)
+                                                        and all(x == 0 for x in v_gt)
+                                                        and all(x in (0, 1) for x in v_bt)
+                                                        and all(v_ca[u] == u and v_cn[u] == 1 for u in range(nu_v))
+                                                        and all(v_tt[u] in (0, 1) and 0 <= v_tid[2 * u] < nj_af and v_jt[v_tid[2 * u]] != 1 for u in range(nu_v))
+                                                    ):
+                                                        has_afrc_fuse = True
+                                                        act_rm_nodes.append(af_info.node)
+                                                        act_fuse_kw.update({
+                                                            "dsbl_clampctrl": int(dsbl_cc),
+                                                            "gp_len": int(af_gp.shape[0]),
+                                                            "bp_len": int(af_bp.shape[0]),
+                                                            "cr_len": int(af_cr.shape[0]),
+                                                            "fr_len": int(af_fr.shape[0]),
+                                                            "s0_gp": int(af_gp.strides[0]) // 4,
+                                                            "s0_bp": int(af_bp.strides[0]) // 4,
+                                                            "s0_cr": int(af_cr.strides[0]) // 4,
+                                                            "s0_fr": int(af_fr.strides[0]) // 4,
+                                                            "s0_ctrl": int(af_ctrl.strides[0]) // 4,
+                                                            "s0_alen": int(af_len.strides[0]) // 4,
+                                                            "s0_avel": int(af_vel.strides[0]) // 4,
+                                                            "actuator_biastype": int(af_bt.data),
+                                                            "actuator_gainprm": int(af_gp.data),
+                                                            "actuator_biasprm": int(af_bp.data),
+                                                            "actuator_forcelimited": int(af_fl.data),
+                                                            "actuator_forcerange": int(af_fr.data),
+                                                            "actuator_ctrllimited": int(af_cl.data),
+                                                            "actuator_ctrlrange": int(af_cr.data),
+                                                            "ctrl_in": int(af_ctrl.data),
+                                                            "actuator_length_in": int(af_len.data),
+                                                            "actuator_velocity_in": int(af_vel.data),
+                                                        })
+
+        # Pass 28b: optionally fuse immediately following single-block chol_solve (nv <= 16, qacc_smooth = M \ qfrc_smooth)
+        ch_info: _KernelNodeInfo | None = None
+        if _CHOL_SOLVE_BLOCK_REGISTRY and lanes <= 16 and os.environ.get("WARP_HIP_FWD_ACCEL_CHOL_FUSION", "1") != "0":
+            cur_c = xf_info.node
+            for _ in range(8):
+                succs_c = p_fwd.get(cur_c, ())
+                if len(succs_c) != 1:
+                    break
+                nxt_c = succs_c[0]
+                if len(p_rev.get(nxt_c, ())) != 1:
+                    break
+                if nxt_c in p_kernels:
+                    cand_c = p_kernels[nxt_c]
+                    if nxt_c not in used_nodes and cand_c.func in _CHOL_SOLVE_BLOCK_REGISTRY:
+                        cm = _CHOL_SOLVE_BLOCK_REGISTRY[cand_c.func]
+                        b_ch = _read_launch_bounds(cand_c.kernel_params, 2)
+                        ch_M = _read_array_desc(cand_c.kernel_params, 2)
+                        ch_beid = _read_array_desc(cand_c.kernel_params, 4)
+                        ch_bdof = _read_array_desc(cand_c.kernel_params, 5)
+                        ch_y = _read_array_desc(cand_c.kernel_params, 6)
+                        ch_x = _read_array_desc(cand_c.kernel_params, 7)
+                        if (
+                            cm["n"] == nv
+                            and b_ch is not None
+                            and int(b_ch.shape[0]) == nworld
+                            and int(b_ch.shape[1]) == 1
+                            and all(d is not None and d.data for d in (ch_M, ch_beid, ch_bdof, ch_y, ch_x))
+                            and int(ch_y.data) == int(qsmooth.data)
+                            and int(ch_M.strides[1]) == 4
+                            and int(ch_M.strides[0]) >= 4 * int(ch_M.shape[1])
+                            and int(ch_x.strides[1]) == 4
+                            and int(ch_beid.strides[0]) == 4
+                            and int(ch_bdof.strides[0]) == 4
+                        ):
+                            import struct as _struct  # noqa: PLC0415
+
+                            bdof_b = _hip_memcpy_d2h(int(ch_bdof.data), 4)
+                            if bdof_b and _struct.unpack("<i", bdof_b)[0] == 0:
+                                fn_chol = _compile_fused_fwd_accel_chol(device, runtime, nv, cm["upper"], lanes, has_act_fuse)
+                                if fn_chol:
+                                    _chol_act_kw = {k: v for k, v in act_fuse_kw.items() if k in {f[0] for f in _FusedFwdAccelCholArgs._fields_}}
+                                    c_args = _FusedFwdAccelCholArgs(
+                                        nworld=nworld, nv=nv, nbody=nbody, m_cols=int(ch_M.shape[1]),
+                                        s0_qapp=int(qapp.strides[0]) // 4, s0_qbias=int(qbias.strides[0]) // 4,
+                                        s0_qpass=int(qpass.strides[0]) // 4, s0_qact=int(qact.strides[0]) // 4,
+                                        s0_qsmooth=int(qsmooth.strides[0]) // 4,
+                                        s0_xipos=int(xipos.strides[0]) // 4, s0_subcom=int(subcom.strides[0]) // 4,
+                                        s0_cdof=int(cdof.strides[0]) // 4, s0_xfrc=int(xfrc.strides[0]) // 4,
+                                        s0_M=int(ch_M.strides[0]) // 4, s0_qacc=int(ch_x.strides[0]) // 4, pad0=0,
+                                        qfrc_applied=int(qapp.data), qfrc_bias=int(qbias.data),
+                                        qfrc_passive=int(qpass.data), qfrc_actuator=int(qact.data),
+                                        qfrc_smooth_out=int(qsmooth.data),
+                                        body_rootid=int(broot.data), body_weldid=int(bweld.data),
+                                        body_dofnum=int(bdnum.data), body_dofadr=int(bdadr.data),
+                                        dof_parentid=int(dpar.data), xipos_in=int(xipos.data),
+                                        subtree_com_in=int(subcom.data), cdof_in=int(cdof.data),
+                                        xfrc_applied=int(xfrc.data), M_in=int(ch_M.data),
+                                        block_elemid=int(ch_beid.data), qacc_out=int(ch_x.data),
+                                        **_chol_act_kw,
+                                    )
+                                    c_sz = ctypes.sizeof(_FusedFwdAccelCholArgs)
+                                    c_buf = core.wp_hip_graph_alloc_host_params(ctypes.c_void_p(parent_graph), ctypes.c_size_t(16 + c_sz))
+                                    if c_buf:
+                                        c_addr = int(c_buf) + 16
+                                        ctypes.memmove(c_addr, ctypes.byref(c_args), c_sz)
+                                        ctypes.c_uint64.from_address(int(c_buf)).value = c_addr
+                                        c_smem = (2 * (nv * nv + nv + 1) * 4) if lanes == 64 else 0
+                                        c_grid = ((nworld + wpb - 1) // wpb, 1, 1)
+                                        if _set_kernel_node_info(core, qs_node, fn_chol, c_grid, (128, 1, 1), c_smem, int(c_buf), ok_ret):
+                                            core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(xf_info.node))
+                                            core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(cand_c.node))
+                                            for arn in act_rm_nodes:
+                                                core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(arn))
+                                                used_nodes.add(arn)
+                                            used_nodes.add(qs_node)
+                                            used_nodes.add(xf_info.node)
+                                            used_nodes.add(cand_c.node)
+                                            ch_info = cand_c
+                                            fused += 1
+                    break
+                if int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(nxt_c))) in _TRANSPARENT:
+                    cur_c = nxt_c
+                    continue
+                break
+        if ch_info is not None:
+            continue
+
+        fn_ptr = _compile_fused_qfrc_smooth_xfrc(device, runtime, lanes, has_act_fuse, has_afrc_fuse)
+        if not fn_ptr:
+            continue
+
+        args_obj = _FusedQfrcSmoothXfrcArgs(
+            nworld=nworld, nv=nv, nbody=nbody,
+            s0_qapp=int(qapp.strides[0]) // 4, s0_qbias=int(qbias.strides[0]) // 4,
+            s0_qpass=int(qpass.strides[0]) // 4, s0_qact=int(qact.strides[0]) // 4,
+            s0_qsmooth=int(qsmooth.strides[0]) // 4,
+            s0_xipos=int(xipos.strides[0]) // 4, s0_subcom=int(subcom.strides[0]) // 4,
+            s0_cdof=int(cdof.strides[0]) // 4, s0_xfrc=int(xfrc.strides[0]) // 4,
+            qfrc_applied=int(qapp.data), qfrc_bias=int(qbias.data), qfrc_passive=int(qpass.data),
+            qfrc_actuator=int(qact.data), qfrc_smooth_out=int(qsmooth.data),
+            body_rootid=int(broot.data), body_weldid=int(bweld.data), body_dofnum=int(bdnum.data),
+            body_dofadr=int(bdadr.data), dof_parentid=int(dpar.data),
+            xipos_in=int(xipos.data), subtree_com_in=int(subcom.data),
+            cdof_in=int(cdof.data), xfrc_applied=int(xfrc.data),
+            **act_fuse_kw,
+        )
+        args_size = ctypes.sizeof(_FusedQfrcSmoothXfrcArgs)
+        host_buf = core.wp_hip_graph_alloc_host_params(ctypes.c_void_p(parent_graph), ctypes.c_size_t(16 + args_size))
+        if not host_buf:
+            continue
+        arg_addr = int(host_buf) + 16
+        ctypes.memmove(arg_addr, ctypes.byref(args_obj), args_size)
+        ctypes.c_uint64.from_address(int(host_buf)).value = arg_addr
+
+        grid = ((nworld + wpb - 1) // wpb, 1, 1)
+        if _set_kernel_node_info(core, qs_node, fn_ptr, grid, (blk_sz, 1, 1), 0, int(host_buf), ok_ret):
+            core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(xf_info.node))
+            for arn in act_rm_nodes:
+                core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(arn))
+                used_nodes.add(arn)
+            used_nodes.add(qs_node)
+            used_nodes.add(xf_info.node)
+            fused += 1
+
+    return fused
+
+
+class _SparseContactJacUpdateArgs(ctypes.Structure):
+    _fields_ = [
+        ("body_rootid", ctypes.c_uint64),
+        ("body_weldid", ctypes.c_uint64),
+        ("body_dofnum", ctypes.c_uint64),
+        ("body_dofadr", ctypes.c_uint64),
+        ("dof_parentid", ctypes.c_uint64),
+        ("geom_bodyid", ctypes.c_uint64),
+        ("qvel_in", ctypes.c_uint64),
+        ("subtree_com_in", ctypes.c_uint64),
+        ("cdof_in", ctypes.c_uint64),
+        ("contact_efc_address_in", ctypes.c_uint64),
+        ("efc_J_rownnz_in", ctypes.c_uint64),
+        ("efc_J_rowadr_in", ctypes.c_uint64),
+        ("nacon_in", ctypes.c_uint64),
+        ("condim_in", ctypes.c_uint64),
+        ("geom_in", ctypes.c_uint64),
+        ("pos_in", ctypes.c_uint64),
+        ("frame_in", ctypes.c_uint64),
+        ("friction_in", ctypes.c_uint64),
+        ("worldid_in", ctypes.c_uint64),
+        ("efc_J_colind_out", ctypes.c_uint64),
+        ("efc_J_out", ctypes.c_uint64),
+        ("efc_Jqvel_out", ctypes.c_uint64),
+        ("opt_timestep", ctypes.c_uint64),
+        ("opt_impratio_invsqrt", ctypes.c_uint64),
+        ("body_invweight0", ctypes.c_uint64),
+        ("dist_in", ctypes.c_uint64),
+        ("includemargin_in", ctypes.c_uint64),
+        ("solref_in", ctypes.c_uint64),
+        ("solreffriction_in", ctypes.c_uint64),
+        ("solimp_in", ctypes.c_uint64),
+        ("efc_type_out", ctypes.c_uint64),
+        ("efc_id_out", ctypes.c_uint64),
+        ("efc_pos_out", ctypes.c_uint64),
+        ("efc_margin_out", ctypes.c_uint64),
+        ("efc_D_out", ctypes.c_uint64),
+        ("efc_vel_out", ctypes.c_uint64),
+        ("efc_aref_out", ctypes.c_uint64),
+        ("efc_frictionloss_out", ctypes.c_uint64),
+        ("naconmax", ctypes.c_int32),
+        ("njmax", ctypes.c_int32),
+        ("opt_disableflags", ctypes.c_int32),
+        ("ts_len", ctypes.c_int32),
+        ("impr_len", ctypes.c_int32),
+        ("invw_len", ctypes.c_int32),
+        ("s0_qvel", ctypes.c_int32),
+        ("s0_subcom", ctypes.c_int32),
+        ("s0_cdof", ctypes.c_int32),
+        ("s0_cea", ctypes.c_int32),
+        ("s0_rownnz", ctypes.c_int32),
+        ("s0_rowadr", ctypes.c_int32),
+        ("s0_frame", ctypes.c_int32),
+        ("s0_fric", ctypes.c_int32),
+        ("s0_colind", ctypes.c_int32),
+        ("s0_J", ctypes.c_int32),
+        ("s0_Jqvel", ctypes.c_int32),
+        ("s0_invw", ctypes.c_int32),
+        ("s0_etype", ctypes.c_int32),
+        ("s0_eid", ctypes.c_int32),
+        ("s0_epos", ctypes.c_int32),
+        ("s0_emargin", ctypes.c_int32),
+        ("s0_eD", ctypes.c_int32),
+        ("s0_evel", ctypes.c_int32),
+        ("s0_earef", ctypes.c_int32),
+        ("s0_efloss", ctypes.c_int32),
+    ]
+
+
+def _compile_fused_sparse_cjac_cupdate(
+    device,
+    runtime,
+    is_elliptic: bool,
+    nmaxdim: int,
+    ct_frictionless: int,
+    ct_pyramidal: int,
+    ct_elliptic: int,
+    refsafe_bit: int,
+) -> int | None:
+    key = (device.ordinal, is_elliptic, nmaxdim, ct_frictionless, ct_pyramidal, ct_elliptic, refsafe_bit)
+    cached = _FUSED_SPARSE_CJAC_CUPDATE_CACHE.get(key)
+    if cached is not None:
+        return cached[1]
+
+    import hashlib  # noqa: PLC0415
+    import warp as wp  # noqa: PLC0415
+
+    cache_dir = wp.config.kernel_cache_dir
+    if not cache_dir:
+        return None
+
+    kernel_name = f"hip_fused_sparse_cjac_cupdate_{int(is_elliptic)}_{nmaxdim}"
+    src = f"""#include <hip/hip_runtime.h>
+#include <stdint.h>
+
+struct SparseContactJacUpdateArgs {{
+    uint64_t body_rootid, body_weldid, body_dofnum, body_dofadr, dof_parentid, geom_bodyid;
+    uint64_t qvel_in, subtree_com_in, cdof_in, contact_efc_address_in;
+    uint64_t efc_J_rownnz_in, efc_J_rowadr_in, nacon_in;
+    uint64_t condim_in, geom_in, pos_in, frame_in, friction_in, worldid_in;
+    uint64_t efc_J_colind_out, efc_J_out, efc_Jqvel_out;
+    uint64_t opt_timestep, opt_impratio_invsqrt, body_invweight0;
+    uint64_t dist_in, includemargin_in, solref_in, solreffriction_in, solimp_in;
+    uint64_t efc_type_out, efc_id_out, efc_pos_out, efc_margin_out;
+    uint64_t efc_D_out, efc_vel_out, efc_aref_out, efc_frictionloss_out;
+    int32_t naconmax, njmax, opt_disableflags, ts_len, impr_len, invw_len;
+    int32_t s0_qvel, s0_subcom, s0_cdof, s0_cea, s0_rownnz, s0_rowadr;
+    int32_t s0_frame, s0_fric, s0_colind, s0_J, s0_Jqvel, s0_invw;
+    int32_t s0_etype, s0_eid, s0_epos, s0_emargin, s0_eD, s0_evel, s0_earef, s0_efloss;
+}};
+
+static inline __device__ void _kbimp_sp(
+    int32_t disableflags, float timestep, float sr0, float sr1,
+    float dmin, float dmax, float width_raw, float mid, float power,
+    float pos_imp, float& out_k, float& out_b, float& out_imp)
+{{
+    constexpr float MJ_MINVAL = 1.0e-15f;
+    constexpr float MJ_MINIMP = 0.0001f;
+    constexpr float MJ_MAXIMP = 0.9999f;
+    float timeconst = sr0;
+    float dampratio = sr1;
+    if (!(disableflags & {refsafe_bit})) {{
+        timeconst = fmaxf(timeconst, 2.0f * timestep);
+    }}
+    dmin = fminf(fmaxf(dmin, MJ_MINIMP), MJ_MAXIMP);
+    dmax = fminf(fmaxf(dmax, MJ_MINIMP), MJ_MAXIMP);
+    float width = fmaxf(MJ_MINVAL, width_raw);
+    mid = fminf(fmaxf(mid, MJ_MINIMP), MJ_MAXIMP);
+    power = fmaxf(1.0f, power);
+    float dmax_sq = dmax * dmax;
+    out_k = (sr0 <= 0.0f) ? (-sr0 / fmaxf(MJ_MINVAL, dmax_sq))
+                          : (1.0f / fmaxf(MJ_MINVAL, dmax_sq * timeconst * timeconst * dampratio * dampratio));
+    out_b = (sr1 <= 0.0f) ? (-sr1 / fmaxf(MJ_MINVAL, dmax))
+                          : (2.0f / fmaxf(MJ_MINVAL, dmax * timeconst));
+    float imp_x = fabsf(pos_imp) / width;
+    float imp;
+    if (dmin == dmax || width_raw <= MJ_MINVAL) {{
+        imp = 0.5f * (dmin + dmax);
+    }} else if (imp_x <= 0.0f) {{
+        imp = dmin;
+    }} else if (imp_x >= 1.0f) {{
+        imp = dmax;
+    }} else if (power == 1.0f) {{
+        imp = dmin + imp_x * (dmax - dmin);
+    }} else if (imp_x <= mid) {{
+        float imp_y = (1.0f / powf(mid, power - 1.0f)) * powf(imp_x, power);
+        imp = fminf(fmaxf(dmin + imp_y * (dmax - dmin), dmin), dmax);
+    }} else {{
+        float imp_y = 1.0f - (1.0f / powf(1.0f - mid, power - 1.0f)) * powf(1.0f - imp_x, power);
+        imp = fminf(fmaxf(dmin + imp_y * (dmax - dmin), dmin), dmax);
+    }}
+    out_imp = imp;
+}}
+
+static inline __device__ void _dof_chain_adv(const int* __restrict__ dpar, int& da1, int& da2, int n)
+{{
+    for (int i = 0; i < n; ++i) {{
+        const int da = (da1 > da2) ? da1 : da2;
+        if (da < 0 || da1 == da2) break;
+        if (da1 == da) da1 = dpar[da1];
+        if (da2 == da) da2 = dpar[da2];
+    }}
+}}
+
+// 8 lanes per contact (4 contacts/wave32, 16 contacts/128-thread block), 0 global atomics!
+extern "C" __launch_bounds__(128) __global__ void {kernel_name}(SparseContactJacUpdateArgs a)
+{{
+    constexpr int NMAXDIM = {nmaxdim};
+    constexpr bool IS_ELLIPTIC = {"true" if is_elliptic else "false"};
+
+    const int nacon_raw = reinterpret_cast<const int*>(a.nacon_in)[0];
+    const int nacon = (nacon_raw < a.naconmax) ? nacon_raw : a.naconmax;
+    const int lane = static_cast<int>(threadIdx.x & 7u);
+    const int sub_in_blk = static_cast<int>(threadIdx.x >> 3);
+    const int con_start = static_cast<int>(blockIdx.x) * 16 + sub_in_blk;
+    const int con_stride = static_cast<int>(gridDim.x) * 16;
+
+    const int* __restrict__ body_rootid = reinterpret_cast<const int*>(a.body_rootid);
+    const int* __restrict__ body_weldid = reinterpret_cast<const int*>(a.body_weldid);
+    const int* __restrict__ body_dofnum = reinterpret_cast<const int*>(a.body_dofnum);
+    const int* __restrict__ body_dofadr = reinterpret_cast<const int*>(a.body_dofadr);
+    const int* __restrict__ dof_parentid = reinterpret_cast<const int*>(a.dof_parentid);
+    const int* __restrict__ geom_bodyid = reinterpret_cast<const int*>(a.geom_bodyid);
+    const int* __restrict__ cea_all = reinterpret_cast<const int*>(a.contact_efc_address_in);
+    const int* __restrict__ condim_in = reinterpret_cast<const int*>(a.condim_in);
+    const int* __restrict__ geom_in = reinterpret_cast<const int*>(a.geom_in);
+    const float* __restrict__ pos_in = reinterpret_cast<const float*>(a.pos_in);
+    const float* __restrict__ frame_in = reinterpret_cast<const float*>(a.frame_in);
+    const float* __restrict__ fric_in = reinterpret_cast<const float*>(a.friction_in);
+    const int* __restrict__ worldid_in = reinterpret_cast<const int*>(a.worldid_in);
+
+    for (int conid = con_start; conid < nacon; conid += con_stride) {{
+        const int* __restrict__ cea = cea_all + static_cast<size_t>(conid) * static_cast<size_t>(a.s0_cea);
+        const int efcid0 = cea[0];
+        if (efcid0 < 0) continue;
+
+        const int w = worldid_in[conid];
+        const int rownnz = reinterpret_cast<const int*>(a.efc_J_rownnz_in)[static_cast<size_t>(w) * static_cast<size_t>(a.s0_rownnz) + efcid0];
+        const int* __restrict__ rowadr_w = reinterpret_cast<const int*>(a.efc_J_rowadr_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_rowadr);
+        const int cdim = condim_in[conid];
+        const int g0 = geom_in[conid * 2 + 0];
+        const int g1 = geom_in[conid * 2 + 1];
+        const int b1_raw = geom_bodyid[g0];
+        const int b2_raw = geom_bodyid[g1];
+
+        float Jqvel[NMAXDIM];
+        #pragma unroll
+        for (int d = 0; d < NMAXDIM; ++d) Jqvel[d] = 0.0f;
+
+        if (lane < rownnz) {{
+            const int body1 = body_weldid[b1_raw];
+            const int body2 = body_weldid[b2_raw];
+            const float px = pos_in[conid * 3 + 0];
+            const float py = pos_in[conid * 3 + 1];
+            const float pz = pos_in[conid * 3 + 2];
+            const float* __restrict__ subcom_w = reinterpret_cast<const float*>(a.subtree_com_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_subcom);
+            const int r1 = body_rootid[body1];
+            const int r2 = body_rootid[body2];
+            const float o1x = px - subcom_w[r1 * 3 + 0], o1y = py - subcom_w[r1 * 3 + 1], o1z = pz - subcom_w[r1 * 3 + 2];
+            const float o2x = px - subcom_w[r2 * 3 + 0], o2y = py - subcom_w[r2 * 3 + 1], o2z = pz - subcom_w[r2 * 3 + 2];
+
+            const float* __restrict__ frm = frame_in + static_cast<size_t>(conid) * static_cast<size_t>(a.s0_frame);
+            const float* __restrict__ fri = fric_in + static_cast<size_t>(conid) * static_cast<size_t>(a.s0_fric);
+            const float f0x = frm[0], f0y = frm[1], f0z = frm[2];
+
+            int da1 = body_dofadr[body1] + body_dofnum[body1] - 1;
+            int da2 = body_dofadr[body2] + body_dofnum[body2] - 1;
+            _dof_chain_adv(dof_parentid, da1, da2, lane);
+
+            const float* __restrict__ cdof_w = reinterpret_cast<const float*>(a.cdof_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cdof);
+            const float* __restrict__ qvel_w = reinterpret_cast<const float*>(a.qvel_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qvel);
+            int* __restrict__ colind_w = reinterpret_cast<int*>(a.efc_J_colind_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_colind);
+            float* __restrict__ J_w = reinterpret_cast<float*>(a.efc_J_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_J);
+
+            for (int nnz = lane; nnz < rownnz; nnz += 8) {{
+                const int dofid = (da1 > da2) ? da1 : da2;
+                const bool from1 = (da1 == dofid);
+                const float ox = from1 ? o1x : o2x;
+                const float oy = from1 ? o1y : o2y;
+                const float oz = from1 ? o1z : o2z;
+                const float* __restrict__ cd = cdof_w + dofid * 6;
+                const float rx = cd[0], ry = cd[1], rz = cd[2];
+                const float lx = cd[3] + (ry * oz - rz * oy);
+                const float ly = cd[4] + (rz * ox - rx * oz);
+                const float lz = cd[5] + (rx * oy - ry * ox);
+                const float sgn = from1 ? -1.0f : 1.0f;
+                const float jpx = sgn * lx, jpy = sgn * ly, jpz = sgn * lz;
+                const float jrx = sgn * rx, jry = sgn * ry, jrz = sgn * rz;
+                const float qv = qvel_w[dofid];
+
+                #pragma unroll
+                for (int dimid = 0; dimid < NMAXDIM; ++dimid) {{
+                    const int efcid = cea[dimid];
+                    if (efcid < 0) continue;
+                    float J = 0.0f;
+                    if constexpr (IS_ELLIPTIC) {{
+                        if (dimid < 3) {{
+                            const float* fr = frm + dimid * 3;
+                            J = fr[0] * jpx + fr[1] * jpy + fr[2] * jpz;
+                        }} else {{
+                            const float* fr = frm + (dimid - 3) * 3;
+                            J = fr[0] * jrx + fr[1] * jry + fr[2] * jrz;
+                        }}
+                    }} else {{
+                        J = f0x * jpx + f0y * jpy + f0z * jpz;
+                        if (cdim > 1) {{
+                            const int dimid2 = (dimid >> 1) + 1;
+                            float Ji = 0.0f;
+                            if (dimid2 < 3) {{
+                                const float* fr = frm + dimid2 * 3;
+                                Ji = fr[0] * jpx + fr[1] * jpy + fr[2] * jpz;
+                            }} else {{
+                                const float* fr = frm + (dimid2 - 3) * 3;
+                                Ji = fr[0] * jrx + fr[1] * jry + fr[2] * jrz;
+                            }}
+                            const float frii = fri[dimid2 - 1];
+                            J = ((dimid & 1) == 0) ? (J + Ji * frii) : (J - Ji * frii);
+                        }}
+                    }}
+                    const int sparseid = rowadr_w[efcid] + nnz;
+                    colind_w[sparseid] = dofid;
+                    J_w[sparseid] = J;
+                    Jqvel[dimid] += J * qv;
+                }}
+
+                if (nnz + 8 < rownnz) {{
+                    _dof_chain_adv(dof_parentid, da1, da2, 8);
+                }}
+            }}
+        }}
+
+        // Warp-shuffle reduce Jqvel across 8 lanes (ZERO global atomics!)
+        #pragma unroll
+        for (int d = 0; d < NMAXDIM; ++d) {{
+            float v = Jqvel[d];
+            v += __shfl_xor(v, 4, 8);
+            v += __shfl_xor(v, 2, 8);
+            v += __shfl_xor(v, 1, 8);
+            Jqvel[d] = v;
+        }}
+
+        // Fused _efc_contact_update across the 8 lanes for this contact
+        const float* __restrict__ ts_arr = reinterpret_cast<const float*>(a.opt_timestep);
+        const float timestep = (a.ts_len == 1) ? ts_arr[0] : ts_arr[w % a.ts_len];
+        const float* __restrict__ impr_arr = reinterpret_cast<const float*>(a.opt_impratio_invsqrt);
+        const float impratio_invsqrt = (a.impr_len == 1) ? impr_arr[0] : impr_arr[w % a.impr_len];
+        const int invw_row = (a.invw_len == 1) ? 0 : (w % a.invw_len);
+        const float* __restrict__ invw_w = reinterpret_cast<const float*>(a.body_invweight0) + static_cast<size_t>(invw_row) * static_cast<size_t>(a.s0_invw);
+        const float base_invw = invw_w[b1_raw * 2] + invw_w[b2_raw * 2];
+
+        const float incl = reinterpret_cast<const float*>(a.includemargin_in)[conid];
+        const float pos = reinterpret_cast<const float*>(a.dist_in)[conid] - incl;
+        const float* __restrict__ sr = reinterpret_cast<const float*>(a.solref_in) + conid * 2;
+        const float sr0 = sr[0], sr1 = sr[1];
+        const float* __restrict__ si = reinterpret_cast<const float*>(a.solimp_in) + conid * 5;
+        const float si0 = si[0], si1 = si[1], si2 = si[2], si3 = si[3], si4 = si[4];
+        const float* __restrict__ fri = fric_in + static_cast<size_t>(conid) * static_cast<size_t>(a.s0_fric);
+
+        float* __restrict__ efc_Jqvel_w = reinterpret_cast<float*>(a.efc_Jqvel_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_Jqvel);
+        int* __restrict__ efc_type_w = reinterpret_cast<int*>(a.efc_type_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_etype);
+        int* __restrict__ efc_id_w = reinterpret_cast<int*>(a.efc_id_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_eid);
+        float* __restrict__ efc_pos_w = reinterpret_cast<float*>(a.efc_pos_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_epos);
+        float* __restrict__ efc_margin_w = reinterpret_cast<float*>(a.efc_margin_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_emargin);
+        float* __restrict__ efc_D_w = reinterpret_cast<float*>(a.efc_D_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_eD);
+        float* __restrict__ efc_vel_w = reinterpret_cast<float*>(a.efc_vel_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_evel);
+        float* __restrict__ efc_aref_w = reinterpret_cast<float*>(a.efc_aref_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_earef);
+        float* __restrict__ efc_floss_w = reinterpret_cast<float*>(a.efc_frictionloss_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_efloss);
+
+        const int etype = (cdim == 1) ? {ct_frictionless} : ({ct_elliptic if is_elliptic else ct_pyramidal});
+
+        for (int dimid = lane; dimid < NMAXDIM; dimid += 8) {{
+            const int efcid = cea[dimid];
+            if (efcid < 0 || efcid >= a.njmax) continue;
+            const float jqv = Jqvel[dimid];
+            efc_Jqvel_w[efcid] = jqv;
+
+            float invweight = base_invw;
+            float invweight_scale = 1.0f;
+            float ref0 = sr0, ref1 = sr1;
+            float pos_aref = pos;
+            if constexpr (IS_ELLIPTIC) {{
+                if (dimid > 0) {{
+                    const float* __restrict__ sf = reinterpret_cast<const float*>(a.solreffriction_in) + conid * 2;
+                    if (sf[0] != 0.0f || sf[1] != 0.0f) {{ ref0 = sf[0]; ref1 = sf[1]; }}
+                    invweight_scale = impratio_invsqrt * impratio_invsqrt;
+                    if (dimid > 1) {{
+                        const float fri0 = fri[0];
+                        const float frii = fri[dimid - 1];
+                        invweight_scale *= (fri0 * fri0) / (frii * frii);
+                    }}
+                    pos_aref = 0.0f;
+                }}
+            }} else {{
+                if (cdim > 1) {{
+                    const float fri0 = fri[0];
+                    invweight = invweight + fri0 * fri0 * invweight;
+                    invweight = invweight * 2.0f * fri0 * fri0 * impratio_invsqrt * impratio_invsqrt;
+                }}
+            }}
+
+            float k, b, imp;
+            _kbimp_sp(a.opt_disableflags, timestep, sr0, sr1, si0, si1, si2, si3, si4, pos, k, b, imp);
+            float D_val = 1.0f / fmaxf(invweight * (1.0f - imp) / imp, 1.0e-15f);
+            float aref_val = -k * imp * pos_aref - b * jqv;
+            if constexpr (IS_ELLIPTIC) {{
+                if (dimid > 0) {{
+                    D_val /= invweight_scale;
+                    float bf = b;
+                    if (ref0 != sr0 || ref1 != sr1) {{
+                        float kf, impf;
+                        _kbimp_sp(a.opt_disableflags, timestep, ref0, ref1, si0, si1, si2, si3, si4, pos, kf, bf, impf);
+                    }}
+                    aref_val = -bf * jqv;
+                }}
+            }}
+
+            efc_D_w[efcid] = D_val;
+            efc_aref_w[efcid] = aref_val;
+            efc_vel_w[efcid] = jqv;
+            efc_pos_w[efcid] = pos_aref + incl;
+            efc_margin_w[efcid] = incl;
+            efc_floss_w[efcid] = 0.0f;
+            efc_type_w[efcid] = etype;
+            efc_id_w[efcid] = conid;
+        }}
+    }}
+}}
+"""
+    h = hashlib.sha256((device.arch_str + "\n" + src).encode("utf-8")).hexdigest()[:16]
+    out_dir = os.path.join(cache_dir, f"hip_fused_sparse_cjac_{h}")
+    os.makedirs(out_dir, exist_ok=True)
+    cu_path = os.path.join(out_dir, f"{kernel_name}.cu")
+    hsaco_path = os.path.join(out_dir, f"{kernel_name}.hsaco")
+
+    if not os.path.exists(hsaco_path):
+        tmp_cu = f"{cu_path}.tmp.{os.getpid()}"
+        with open(tmp_cu, "w", encoding="utf-8") as f:
+            f.write(src)
+        os.replace(tmp_cu, cu_path)
+        tmp_hsaco = f"{hsaco_path}.tmp.{os.getpid()}"
+        from warp._src import build as _wp_build  # noqa: PLC0415
+
+        try:
+            _wp_build.build_cuda(
+                cu_path, device.arch_str, tmp_hsaco, pch_dir=None, config="release",
+                optimization_level=3, verify_fp=False, fast_math=True, fuse_fp=True,
+                use_precompiled_headers=False,
+            )
+            os.replace(tmp_hsaco, hsaco_path)
+        except Exception:
+            if os.path.exists(tmp_hsaco):
+                try:
+                    os.remove(tmp_hsaco)
+                except OSError:
+                    pass
+            return None
+
+    mod = runtime.core.wp_cuda_load_module(device.context, hsaco_path.encode("utf-8"))
+    if not mod:
+        return None
+    fn = runtime.core.wp_cuda_get_kernel(device.context, mod, kernel_name.encode("utf-8"))
+    if not fn:
+        return None
+    fn_int = int(fn.value) if hasattr(fn, "value") else int(fn)
+    mod_int = int(mod.value) if hasattr(mod, "value") else int(mod)
+    _FUSED_SPARSE_CJAC_CUPDATE_CACHE[key] = (mod_int, fn_int)
+    return fn_int
+
+
+def _plan_pass18b_sparse_contact_jac_update_fusion(
+    core,
+    device,
+    runtime,
+    parent_graph: int,
+    ok_ret: int,
+) -> int:
+    """Pass 18b: Fuse sparse _efc_contact_jac_sparse + _efc_contact_update into 1 zero-atomic 8-lane/contact kernel.
+
+    Disabled by default: fusing _kbimp/_efc_contact_update into the sparse contact Jacobian loop
+    increases VGPR pressure and regresses unitree_g1_flat make_constraint (+2.89 ns).
+    """
+    if not parent_graph or os.environ.get("WARP_HIP_SPARSE_CJAC_CUPDATE_FUSION", "0") != "1":
+        return 0
+    if not _CONTACT_JAC_SPARSE_REGISTRY or not _CONTACT_UPDATE_REGISTRY:
+        return 0
+
+    p_nodes = _get_graph_nodes(core, parent_graph)
+    p_edges = _get_graph_edges(core, parent_graph)
+    if not p_nodes or p_edges is None:
+        return 0
+
+    p_kernels: dict[int, _KernelNodeInfo] = {}
+    for pn in p_nodes:
+        pki, _ = _inspect_kernel_node(core, pn)
+        if pki is not None:
+            p_kernels[pn] = pki
+
+    p_fwd, p_rev = _build_adj(p_edges)
+    _TRANSPARENT = (_NODE_TYPE_EMPTY, _NODE_TYPE_EVENT_RECORD)
+
+    fused = 0
+    used_nodes: set[int] = set()
+
+    for j_node, j_info in p_kernels.items():
+        if j_node in used_nodes or j_info.func not in _CONTACT_JAC_SPARSE_REGISTRY:
+            continue
+        jm = _CONTACT_JAC_SPARSE_REGISTRY[j_info.func]
+
+        cur = j_node
+        u_info: _KernelNodeInfo | None = None
+        visited = {cur}
+        for _ in range(8):
+            succs = p_fwd.get(cur, ())
+            if len(succs) != 1:
+                break
+            nxt = succs[0]
+            if nxt in visited or len(p_rev.get(nxt, ())) != 1:
+                break
+            visited.add(nxt)
+            if nxt in p_kernels:
+                if nxt not in used_nodes and p_kernels[nxt].func in _CONTACT_UPDATE_REGISTRY:
+                    u_info = p_kernels[nxt]
+                break
+            if int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(nxt))) in _TRANSPARENT:
+                cur = nxt
+                continue
+            break
+        if u_info is None:
+            continue
+
+        um = _CONTACT_UPDATE_REGISTRY[u_info.func]
+        if jm["is_elliptic"] != um["is_elliptic"]:
+            continue
+
+        def _rd(ki, idx):
+            return _read_array_desc(ki.kernel_params, idx)
+
+        j_broot = _rd(j_info, 0)
+        j_bweld = _rd(j_info, 1)
+        j_bdnum = _rd(j_info, 2)
+        j_bdadr = _rd(j_info, 3)
+        j_dpar = _rd(j_info, 4)
+        j_gbody = _rd(j_info, 5)
+        j_qvel = _rd(j_info, 6)
+        j_subcom = _rd(j_info, 7)
+        j_cdof = _rd(j_info, 8)
+        j_cea = _rd(j_info, 9)
+        j_rnnz = _rd(j_info, 10)
+        j_radr = _rd(j_info, 11)
+        j_naconmax = _read_scalar_i32(j_info.kernel_params, 12)
+        j_nacon = _rd(j_info, 13)
+        j_condim = _rd(j_info, 14)
+        j_geom = _rd(j_info, 15)
+        j_pos = _rd(j_info, 16)
+        j_frame = _rd(j_info, 17)
+        j_fric = _rd(j_info, 18)
+        j_wid = _rd(j_info, 19)
+        j_ncpp = _read_scalar_i32(j_info.kernel_params, 20)
+        j_colind = _rd(j_info, 21)
+        j_J = _rd(j_info, 22)
+        j_Jqvel = _rd(j_info, 23)
+
+        u_ts = _rd(u_info, 0)
+        u_dflags = _read_scalar_i32(u_info.kernel_params, 1)
+        u_impr = _rd(u_info, 2)
+        u_invw = _rd(u_info, 3)
+        u_gbody = _rd(u_info, 4)
+        u_cea = _rd(u_info, 9)
+        u_Jqvel = _rd(u_info, 10)
+        u_njmax = _read_scalar_i32(u_info.kernel_params, 11)
+        u_dist = _rd(u_info, 12)
+        u_condim = _rd(u_info, 13)
+        u_incl = _rd(u_info, 14)
+        u_geom = _rd(u_info, 15)
+        u_fric = _rd(u_info, 16)
+        u_solref = _rd(u_info, 17)
+        u_solreffri = _rd(u_info, 18)
+        u_solimp = _rd(u_info, 19)
+        u_etype = _rd(u_info, 22)
+        u_eid = _rd(u_info, 23)
+        u_epos = _rd(u_info, 24)
+        u_emargin = _rd(u_info, 25)
+        u_eD = _rd(u_info, 26)
+        u_evel = _rd(u_info, 27)
+        u_earef = _rd(u_info, 28)
+        u_efloss = _rd(u_info, 29)
+
+        all_d = (
+            j_broot, j_bweld, j_bdnum, j_bdadr, j_dpar, j_gbody, j_qvel, j_subcom, j_cdof,
+            j_cea, j_rnnz, j_radr, j_nacon, j_condim, j_geom, j_pos, j_frame, j_fric, j_wid,
+            j_colind, j_J, j_Jqvel, u_ts, u_impr, u_invw, u_gbody, u_cea, u_Jqvel,
+            u_dist, u_condim, u_incl, u_geom, u_fric, u_solref, u_solreffri, u_solimp,
+            u_etype, u_eid, u_epos, u_emargin, u_eD, u_evel, u_earef, u_efloss,
+        )
+        if any(d is None or not d.data for d in all_d):
+            continue
+        if any(v is None for v in (j_naconmax, j_ncpp, u_dflags, u_njmax)) or j_naconmax <= 0 or u_njmax <= 0:
+            continue
+        if (
+            int(j_gbody.data) != int(u_gbody.data)
+            or int(j_cea.data) != int(u_cea.data)
+            or int(j_Jqvel.data) != int(u_Jqvel.data)
+            or int(j_condim.data) != int(u_condim.data)
+            or int(j_geom.data) != int(u_geom.data)
+            or int(j_fric.data) != int(u_fric.data)
+        ):
+            continue
+        if (
+            int(j_colind.strides[2]) != 4
+            or int(j_J.strides[2]) != 4
+            or int(j_frame.strides[1]) != 12
+            or int(j_fric.strides[1]) != 4
+            or int(j_cdof.strides[1]) != 24
+            or int(j_subcom.strides[1]) != 12
+            or int(u_invw.strides[1]) != 8
+        ):
+            continue
+
+        fn_ptr = _compile_fused_sparse_cjac_cupdate(
+            device, runtime, jm["is_elliptic"], jm["nmaxdim"],
+            um["ct_frictionless"], um["ct_pyramidal"], um["ct_elliptic"], um["refsafe_bit"],
+        )
+        if not fn_ptr:
+            continue
+
+        args_obj = _SparseContactJacUpdateArgs(
+            body_rootid=int(j_broot.data), body_weldid=int(j_bweld.data),
+            body_dofnum=int(j_bdnum.data), body_dofadr=int(j_bdadr.data),
+            dof_parentid=int(j_dpar.data), geom_bodyid=int(j_gbody.data),
+            qvel_in=int(j_qvel.data), subtree_com_in=int(j_subcom.data),
+            cdof_in=int(j_cdof.data), contact_efc_address_in=int(j_cea.data),
+            efc_J_rownnz_in=int(j_rnnz.data), efc_J_rowadr_in=int(j_radr.data),
+            nacon_in=int(j_nacon.data), condim_in=int(j_condim.data),
+            geom_in=int(j_geom.data), pos_in=int(j_pos.data),
+            frame_in=int(j_frame.data), friction_in=int(j_fric.data),
+            worldid_in=int(j_wid.data),
+            efc_J_colind_out=int(j_colind.data), efc_J_out=int(j_J.data),
+            efc_Jqvel_out=int(j_Jqvel.data),
+            opt_timestep=int(u_ts.data), opt_impratio_invsqrt=int(u_impr.data),
+            body_invweight0=int(u_invw.data), dist_in=int(u_dist.data),
+            includemargin_in=int(u_incl.data), solref_in=int(u_solref.data),
+            solreffriction_in=int(u_solreffri.data), solimp_in=int(u_solimp.data),
+            efc_type_out=int(u_etype.data), efc_id_out=int(u_eid.data),
+            efc_pos_out=int(u_epos.data), efc_margin_out=int(u_emargin.data),
+            efc_D_out=int(u_eD.data), efc_vel_out=int(u_evel.data),
+            efc_aref_out=int(u_earef.data), efc_frictionloss_out=int(u_efloss.data),
+            naconmax=int(j_naconmax), njmax=int(u_njmax), opt_disableflags=int(u_dflags),
+            ts_len=int(u_ts.shape[0]), impr_len=int(u_impr.shape[0]), invw_len=int(u_invw.shape[0]),
+            s0_qvel=int(j_qvel.strides[0]) // 4, s0_subcom=int(j_subcom.strides[0]) // 4,
+            s0_cdof=int(j_cdof.strides[0]) // 4, s0_cea=int(j_cea.strides[0]) // 4,
+            s0_rownnz=int(j_rnnz.strides[0]) // 4, s0_rowadr=int(j_radr.strides[0]) // 4,
+            s0_frame=int(j_frame.strides[0]) // 4, s0_fric=int(j_fric.strides[0]) // 4,
+            s0_colind=int(j_colind.strides[0]) // 4, s0_J=int(j_J.strides[0]) // 4,
+            s0_Jqvel=int(j_Jqvel.strides[0]) // 4, s0_invw=int(u_invw.strides[0]) // 4,
+            s0_etype=int(u_etype.strides[0]) // 4, s0_eid=int(u_eid.strides[0]) // 4,
+            s0_epos=int(u_epos.strides[0]) // 4, s0_emargin=int(u_emargin.strides[0]) // 4,
+            s0_eD=int(u_eD.strides[0]) // 4, s0_evel=int(u_evel.strides[0]) // 4,
+            s0_earef=int(u_earef.strides[0]) // 4, s0_efloss=int(u_efloss.strides[0]) // 4,
+        )
+        args_size = ctypes.sizeof(_SparseContactJacUpdateArgs)
+        host_buf = core.wp_hip_graph_alloc_host_params(ctypes.c_void_p(parent_graph), ctypes.c_size_t(16 + args_size))
+        if not host_buf:
+            continue
+        arg_addr = int(host_buf) + 16
+        ctypes.memmove(arg_addr, ctypes.byref(args_obj), args_size)
+        ctypes.c_uint64.from_address(int(host_buf)).value = arg_addr
+
+        nc_stride = max(int(j_ncpp), 1)
+        grid = ((nc_stride + 15) // 16, 1, 1)
+        if _set_kernel_node_info(core, j_node, fn_ptr, grid, (128, 1, 1), 0, int(host_buf), ok_ret):
+            core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(u_info.node))
+            used_nodes.add(j_node)
+            used_nodes.add(u_info.node)
+            fused += 1
+
+    return fused
+
+
+class _SparseNonContactEfcArgs(ctypes.Structure):
+    _fields_ = [
+        ("nworld", ctypes.c_int32),
+        ("nv", ctypes.c_int32),
+        ("njmax", ctypes.c_int32),
+        ("njmax_nnz", ctypes.c_int32),
+        ("opt_disableflags", ctypes.c_int32),
+        ("neq_jnt", ctypes.c_int32),
+        ("nlim_sh", ctypes.c_int32),
+        ("ts_len", ctypes.c_int32),
+        ("invw_len", ctypes.c_int32),
+        ("qpos0_len", ctypes.c_int32),
+        ("eq_sr_len", ctypes.c_int32),
+        ("eq_si_len", ctypes.c_int32),
+        ("eq_data_len", ctypes.c_int32),
+        ("dof_sr_len", ctypes.c_int32),
+        ("dof_si_len", ctypes.c_int32),
+        ("dof_fl_len", ctypes.c_int32),
+        ("jnt_sr_len", ctypes.c_int32),
+        ("jnt_si_len", ctypes.c_int32),
+        ("jnt_rng_len", ctypes.c_int32),
+        ("jnt_mrg_len", ctypes.c_int32),
+        ("s0_invw", ctypes.c_int32),
+        ("s0_qpos", ctypes.c_int32),
+        ("s0_qvel", ctypes.c_int32),
+        ("s0_qpos0", ctypes.c_int32),
+        ("s0_eq_sr", ctypes.c_int32),
+        ("s0_eq_si", ctypes.c_int32),
+        ("s0_eq_data", ctypes.c_int32),
+        ("s0_eq_act", ctypes.c_int32),
+        ("s0_dof_sr", ctypes.c_int32),
+        ("s0_dof_si", ctypes.c_int32),
+        ("s0_dof_fl", ctypes.c_int32),
+        ("s0_dof_fadr", ctypes.c_int32),
+        ("s0_jnt_sr", ctypes.c_int32),
+        ("s0_jnt_si", ctypes.c_int32),
+        ("s0_jnt_rng", ctypes.c_int32),
+        ("s0_jnt_mrg", ctypes.c_int32),
+        ("s0_etype", ctypes.c_int32),
+        ("s0_eid", ctypes.c_int32),
+        ("s0_jtdaj_adr", ctypes.c_int32),
+        ("s0_jtdaj_nrow", ctypes.c_int32),
+        ("s0_rownnz", ctypes.c_int32),
+        ("s0_rowadr", ctypes.c_int32),
+        ("s0_colind", ctypes.c_int32),
+        ("s0_J", ctypes.c_int32),
+        ("s0_epos", ctypes.c_int32),
+        ("s0_emrg", ctypes.c_int32),
+        ("s0_eD", ctypes.c_int32),
+        ("s0_evel", ctypes.c_int32),
+        ("s0_earef", ctypes.c_int32),
+        ("s0_efl", ctypes.c_int32),
+        ("opt_timestep", ctypes.c_uint64),
+        ("dof_invweight0", ctypes.c_uint64),
+        ("qpos_in", ctypes.c_uint64),
+        ("qvel_in", ctypes.c_uint64),
+        ("jnt_qposadr", ctypes.c_uint64),
+        ("jnt_dofadr", ctypes.c_uint64),
+        ("ne_out", ctypes.c_uint64),
+        ("nf_out", ctypes.c_uint64),
+        ("nl_out", ctypes.c_uint64),
+        ("nefc_out", ctypes.c_uint64),
+        ("jtdaj_nblock_out", ctypes.c_uint64),
+        ("efc_nnz_out", ctypes.c_uint64),
+        ("efc_type_out", ctypes.c_uint64),
+        ("efc_id_out", ctypes.c_uint64),
+        ("efc_jtdaj_adr_out", ctypes.c_uint64),
+        ("efc_jtdaj_nrow_out", ctypes.c_uint64),
+        ("efc_J_rownnz_out", ctypes.c_uint64),
+        ("efc_J_rowadr_out", ctypes.c_uint64),
+        ("efc_J_colind_out", ctypes.c_uint64),
+        ("efc_J_out", ctypes.c_uint64),
+        ("efc_pos_out", ctypes.c_uint64),
+        ("efc_margin_out", ctypes.c_uint64),
+        ("efc_D_out", ctypes.c_uint64),
+        ("efc_vel_out", ctypes.c_uint64),
+        ("efc_aref_out", ctypes.c_uint64),
+        ("efc_floss_out", ctypes.c_uint64),
+        ("qpos0", ctypes.c_uint64),
+        ("eq_obj1id", ctypes.c_uint64),
+        ("eq_obj2id", ctypes.c_uint64),
+        ("eq_solref", ctypes.c_uint64),
+        ("eq_solimp", ctypes.c_uint64),
+        ("eq_data", ctypes.c_uint64),
+        ("eq_jnt_adr", ctypes.c_uint64),
+        ("eq_active_in", ctypes.c_uint64),
+        ("dof_solref", ctypes.c_uint64),
+        ("dof_solimp", ctypes.c_uint64),
+        ("dof_frictionloss", ctypes.c_uint64),
+        ("dof_frictionadr_out", ctypes.c_uint64),
+        ("jnt_solref", ctypes.c_uint64),
+        ("jnt_solimp", ctypes.c_uint64),
+        ("jnt_range", ctypes.c_uint64),
+        ("jnt_margin", ctypes.c_uint64),
+        ("jnt_lim_sh_adr", ctypes.c_uint64),
+    ]
+
+
+def _compile_fused_sparse_noncontact_efc(
+    device,
+    runtime,
+    has_eq: bool,
+    has_fric: bool,
+    has_lim: bool,
+    is_newton: bool,
+    ct_eq: int,
+    ct_fric: int,
+    ct_lim: int,
+    refsafe_bit: int,
+) -> int | None:
+    key = (device.ordinal, has_eq, has_fric, has_lim, is_newton, ct_eq, ct_fric, ct_lim, refsafe_bit)
+    cached = _FUSED_SPARSE_NC_EFC_CACHE.get(key)
+    if cached is not None:
+        return cached[1]
+
+    import hashlib  # noqa: PLC0415
+    import warp as wp  # noqa: PLC0415
+
+    cache_dir = wp.config.kernel_cache_dir
+    if not cache_dir:
+        return None
+
+    kernel_name = f"hip_fused_sparse_nc_efc_{int(has_eq)}_{int(has_fric)}_{int(has_lim)}_n{int(is_newton)}"
+    src = f"""#include <hip/hip_runtime.h>
+#include <stdint.h>
+
+struct SparseNonContactEfcArgs {{
+    int32_t nworld, nv, njmax, njmax_nnz, opt_disableflags, neq_jnt, nlim_sh;
+    int32_t ts_len, invw_len, qpos0_len, eq_sr_len, eq_si_len, eq_data_len;
+    int32_t dof_sr_len, dof_si_len, dof_fl_len, jnt_sr_len, jnt_si_len, jnt_rng_len, jnt_mrg_len;
+    int32_t s0_invw, s0_qpos, s0_qvel, s0_qpos0, s0_eq_sr, s0_eq_si, s0_eq_data, s0_eq_act;
+    int32_t s0_dof_sr, s0_dof_si, s0_dof_fl, s0_dof_fadr, s0_jnt_sr, s0_jnt_si, s0_jnt_rng, s0_jnt_mrg;
+    int32_t s0_etype, s0_eid, s0_jtdaj_adr, s0_jtdaj_nrow, s0_rownnz, s0_rowadr, s0_colind, s0_J;
+    int32_t s0_epos, s0_emrg, s0_eD, s0_evel, s0_earef, s0_efl;
+    uint64_t opt_timestep, dof_invweight0, qpos_in, qvel_in, jnt_qposadr, jnt_dofadr;
+    uint64_t ne_out, nf_out, nl_out, nefc_out, jtdaj_nblock_out, efc_nnz_out;
+    uint64_t efc_type_out, efc_id_out, efc_jtdaj_adr_out, efc_jtdaj_nrow_out;
+    uint64_t efc_J_rownnz_out, efc_J_rowadr_out, efc_J_colind_out, efc_J_out;
+    uint64_t efc_pos_out, efc_margin_out, efc_D_out, efc_vel_out, efc_aref_out, efc_floss_out;
+    uint64_t qpos0, eq_obj1id, eq_obj2id, eq_solref, eq_solimp, eq_data, eq_jnt_adr, eq_active_in;
+    uint64_t dof_solref, dof_solimp, dof_frictionloss, dof_frictionadr_out;
+    uint64_t jnt_solref, jnt_solimp, jnt_range, jnt_margin, jnt_lim_sh_adr;
+}};
+
+static inline __device__ void _kbimp_snc(
+    int32_t disableflags, float timestep, float sr0, float sr1,
+    float dmin, float dmax, float width_raw, float mid, float power,
+    float pos_imp, float& out_k, float& out_b, float& out_imp)
+{{
+    constexpr float MJ_MINVAL = 1.0e-15f;
+    constexpr float MJ_MINIMP = 0.0001f;
+    constexpr float MJ_MAXIMP = 0.9999f;
+    float timeconst = sr0;
+    float dampratio = sr1;
+    if (!(disableflags & {refsafe_bit})) {{
+        timeconst = fmaxf(timeconst, 2.0f * timestep);
+    }}
+    dmin = fminf(fmaxf(dmin, MJ_MINIMP), MJ_MAXIMP);
+    dmax = fminf(fmaxf(dmax, MJ_MINIMP), MJ_MAXIMP);
+    float width = fmaxf(MJ_MINVAL, width_raw);
+    mid = fminf(fmaxf(mid, MJ_MINIMP), MJ_MAXIMP);
+    power = fmaxf(1.0f, power);
+    float dmax_sq = dmax * dmax;
+    out_k = (sr0 <= 0.0f) ? (-sr0 / fmaxf(MJ_MINVAL, dmax_sq))
+                          : (1.0f / fmaxf(MJ_MINVAL, dmax_sq * timeconst * timeconst * dampratio * dampratio));
+    out_b = (sr1 <= 0.0f) ? (-sr1 / fmaxf(MJ_MINVAL, dmax))
+                          : (2.0f / fmaxf(MJ_MINVAL, dmax * timeconst));
+    float imp_x = fabsf(pos_imp) / width;
+    float imp;
+    if (dmin == dmax || width_raw <= MJ_MINVAL) {{
+        imp = 0.5f * (dmin + dmax);
+    }} else if (imp_x <= 0.0f) {{
+        imp = dmin;
+    }} else if (imp_x >= 1.0f) {{
+        imp = dmax;
+    }} else if (power == 1.0f) {{
+        imp = dmin + imp_x * (dmax - dmin);
+    }} else if (imp_x <= mid) {{
+        float imp_y = (1.0f / powf(mid, power - 1.0f)) * powf(imp_x, power);
+        imp = fminf(fmaxf(dmin + imp_y * (dmax - dmin), dmin), dmax);
+    }} else {{
+        float imp_y = 1.0f - (1.0f / powf(1.0f - mid, power - 1.0f)) * powf(1.0f - imp_x, power);
+        imp = fminf(fmaxf(dmin + imp_y * (dmax - dmin), dmin), dmax);
+    }}
+    out_imp = imp;
+}}
+
+// Wave32-per-world (4 worlds per 128-thread block), 0 atomics, 0 LDS!
+static inline __device__ int _wave32_excl_scan(int v, int lane)
+{{
+    int x = v;
+    #pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {{
+        int n = __shfl_up(x, d, 32);
+        if (lane >= d) x += n;
+    }}
+    return x - v;
+}}
+
+extern "C" __launch_bounds__(128) __global__ void {kernel_name}(SparseNonContactEfcArgs a)
+{{
+    constexpr bool HAS_EQ = {"true" if has_eq else "false"};
+    constexpr bool HAS_FRIC = {"true" if has_fric else "false"};
+    constexpr bool HAS_LIM = {"true" if has_lim else "false"};
+    constexpr bool IS_NEWTON = {"true" if is_newton else "false"};
+
+    const int w = static_cast<int>(blockIdx.x) * 4 + static_cast<int>(threadIdx.x >> 5);
+    if (w >= a.nworld) return;
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+
+    const float* __restrict__ ts_arr = reinterpret_cast<const float*>(a.opt_timestep);
+    const float timestep = (a.ts_len == 1) ? ts_arr[0] : ts_arr[w % a.ts_len];
+    const int invw_row = (a.invw_len == 1) ? 0 : (w % a.invw_len);
+    const float* __restrict__ invw_w = reinterpret_cast<const float*>(a.dof_invweight0) + static_cast<size_t>(invw_row) * static_cast<size_t>(a.s0_invw);
+    const float* __restrict__ qvel_w = reinterpret_cast<const float*>(a.qvel_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qvel);
+
+    int* __restrict__ efc_type_w = reinterpret_cast<int*>(a.efc_type_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_etype);
+    int* __restrict__ efc_id_w = reinterpret_cast<int*>(a.efc_id_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_eid);
+    int* __restrict__ jtdaj_adr_w = IS_NEWTON ? (reinterpret_cast<int*>(a.efc_jtdaj_adr_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_jtdaj_adr)) : nullptr;
+    int* __restrict__ jtdaj_nrow_w = IS_NEWTON ? (reinterpret_cast<int*>(a.efc_jtdaj_nrow_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_jtdaj_nrow)) : nullptr;
+    int* __restrict__ rownnz_w = reinterpret_cast<int*>(a.efc_J_rownnz_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_rownnz);
+    int* __restrict__ rowadr_w = reinterpret_cast<int*>(a.efc_J_rowadr_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_rowadr);
+    int* __restrict__ colind_w = reinterpret_cast<int*>(a.efc_J_colind_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_colind);
+    float* __restrict__ efc_J_w = reinterpret_cast<float*>(a.efc_J_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_J);
+    float* __restrict__ efc_pos_w = reinterpret_cast<float*>(a.efc_pos_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_epos);
+    float* __restrict__ efc_mrg_w = reinterpret_cast<float*>(a.efc_margin_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_emrg);
+    float* __restrict__ efc_D_w = reinterpret_cast<float*>(a.efc_D_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_eD);
+    float* __restrict__ efc_vel_w = reinterpret_cast<float*>(a.efc_vel_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_evel);
+    float* __restrict__ efc_aref_w = reinterpret_cast<float*>(a.efc_aref_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_earef);
+    float* __restrict__ efc_fl_w = reinterpret_cast<float*>(a.efc_floss_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_efl);
+
+    int ne = 0, nf = 0, nl = 0, nefc = 0, nblock = 0, nnz = 0;
+    const int njmax = a.njmax;
+    const int njmax_nnz = a.njmax_nnz;
+
+    if constexpr (HAS_EQ) {{
+        const float* __restrict__ qpos_w = reinterpret_cast<const float*>(a.qpos_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qpos);
+        const int qp0_row = (a.qpos0_len == 1) ? 0 : (w % a.qpos0_len);
+        const float* __restrict__ qpos0_w = reinterpret_cast<const float*>(a.qpos0) + static_cast<size_t>(qp0_row) * static_cast<size_t>(a.s0_qpos0);
+        const int* __restrict__ jqadr = reinterpret_cast<const int*>(a.jnt_qposadr);
+        const int* __restrict__ jdadr = reinterpret_cast<const int*>(a.jnt_dofadr);
+        const int* __restrict__ obj1 = reinterpret_cast<const int*>(a.eq_obj1id);
+        const int* __restrict__ obj2 = reinterpret_cast<const int*>(a.eq_obj2id);
+        const int* __restrict__ eq_adr = reinterpret_cast<const int*>(a.eq_jnt_adr);
+        const uint8_t* __restrict__ eq_act = reinterpret_cast<const uint8_t*>(a.eq_active_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_eq_act);
+        const int sr_r = (a.eq_sr_len == 1) ? 0 : (w % a.eq_sr_len);
+        const float* __restrict__ eq_sr = reinterpret_cast<const float*>(a.eq_solref) + static_cast<size_t>(sr_r) * static_cast<size_t>(a.s0_eq_sr);
+        const int si_r = (a.eq_si_len == 1) ? 0 : (w % a.eq_si_len);
+        const float* __restrict__ eq_si = reinterpret_cast<const float*>(a.eq_solimp) + static_cast<size_t>(si_r) * static_cast<size_t>(a.s0_eq_si);
+        const int ed_r = (a.eq_data_len == 1) ? 0 : (w % a.eq_data_len);
+        const float* __restrict__ eq_d = reinterpret_cast<const float*>(a.eq_data) + static_cast<size_t>(ed_r) * static_cast<size_t>(a.s0_eq_data);
+
+        for (int base = 0; base < a.neq_jnt; base += 32) {{
+            const int idx = base + lane;
+            const bool valid = (idx < a.neq_jnt);
+            int eqid = 0, j1 = 0, j2 = -1, rnz = 0;
+            bool active = false;
+            if (valid) {{
+                eqid = eq_adr[idx];
+                if (eq_act[eqid]) {{
+                    active = true;
+                    j1 = obj1[eqid];
+                    j2 = obj2[eqid];
+                    rnz = (j2 > -1) ? 2 : 1;
+                }}
+            }}
+            const uint32_t mask = static_cast<uint32_t>(__ballot(active));
+            const int cnt = __popc(mask);
+            if (cnt == 0) continue;
+            const int rank = __popc(mask & ((1u << lane) - 1u));
+            const int nnz_off = _wave32_excl_scan(rnz, lane);
+            const int tot_nnz = __shfl(nnz_off + rnz, 31, 32);
+            const int efcid = nefc + rank;
+            const int rowadr = nnz + nnz_off;
+            if (active && efcid < njmax && rowadr + rnz <= njmax_nnz) {{
+                if constexpr (IS_NEWTON) {{
+                    const int jgid = nblock + rank;
+                    jtdaj_adr_w[jgid] = efcid;
+                    jtdaj_nrow_w[jgid] = 1;
+                }}
+                const float* __restrict__ d = eq_d + eqid * 12;
+                const int d1 = jdadr[j1];
+                const int qp1 = jqadr[j1];
+                const float pos1 = qpos_w[qp1] - qpos0_w[qp1];
+                rownnz_w[efcid] = rnz;
+                rowadr_w[efcid] = rowadr;
+                colind_w[rowadr] = d1;
+                efc_J_w[rowadr] = 1.0f;
+                float pos, invw, Jqvel;
+                if (j2 > -1) {{
+                    const int d2 = jdadr[j2];
+                    const int qp2 = jqadr[j2];
+                    const float dif = qpos_w[qp2] - qpos0_w[qp2];
+                    const float dif2 = dif * dif;
+                    const float dif3 = dif2 * dif;
+                    const float dif4 = dif3 * dif;
+                    pos = pos1 - (d[0] + d[1] * dif + d[2] * dif2 + d[3] * dif3 + d[4] * dif4);
+                    const float deriv = d[1] + 2.0f * d[2] * dif + 3.0f * d[3] * dif2 + 4.0f * d[4] * dif3;
+                    colind_w[rowadr + 1] = d2;
+                    efc_J_w[rowadr + 1] = -deriv;
+                    invw = invw_w[d1] + invw_w[d2];
+                    Jqvel = qvel_w[d1] - deriv * qvel_w[d2];
+                }} else {{
+                    pos = pos1 - d[0];
+                    invw = invw_w[d1];
+                    Jqvel = qvel_w[d1];
+                }}
+                float kk, bb, imp;
+                _kbimp_snc(a.opt_disableflags, timestep, eq_sr[eqid * 2], eq_sr[eqid * 2 + 1],
+                    eq_si[eqid * 5], eq_si[eqid * 5 + 1], eq_si[eqid * 5 + 2], eq_si[eqid * 5 + 3], eq_si[eqid * 5 + 4],
+                    pos, kk, bb, imp);
+                efc_D_w[efcid] = 1.0f / fmaxf(invw * (1.0f - imp) / imp, 1.0e-15f);
+                efc_aref_w[efcid] = -kk * imp * pos - bb * Jqvel;
+                efc_vel_w[efcid] = Jqvel;
+                efc_pos_w[efcid] = pos;
+                efc_mrg_w[efcid] = 0.0f;
+                efc_fl_w[efcid] = 0.0f;
+                efc_type_w[efcid] = {ct_eq};
+                efc_id_w[efcid] = eqid;
+            }}
+            const int valid_rows = __popc(static_cast<uint32_t>(__ballot(active && efcid < njmax && rowadr + rnz <= njmax_nnz)));
+            ne += valid_rows;
+            nefc += valid_rows;
+            if constexpr (IS_NEWTON) nblock += valid_rows;
+            nnz += tot_nnz;
+        }}
+    }}
+
+    if constexpr (HAS_FRIC) {{
+        const int sr_r = (a.dof_sr_len == 1) ? 0 : (w % a.dof_sr_len);
+        const float* __restrict__ d_sr = reinterpret_cast<const float*>(a.dof_solref) + static_cast<size_t>(sr_r) * static_cast<size_t>(a.s0_dof_sr);
+        const int si_r = (a.dof_si_len == 1) ? 0 : (w % a.dof_si_len);
+        const float* __restrict__ d_si = reinterpret_cast<const float*>(a.dof_solimp) + static_cast<size_t>(si_r) * static_cast<size_t>(a.s0_dof_si);
+        const int fl_r = (a.dof_fl_len == 1) ? 0 : (w % a.dof_fl_len);
+        const float* __restrict__ d_fl = reinterpret_cast<const float*>(a.dof_frictionloss) + static_cast<size_t>(fl_r) * static_cast<size_t>(a.s0_dof_fl);
+        int* __restrict__ fadr_w = reinterpret_cast<int*>(a.dof_frictionadr_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_dof_fadr);
+
+        for (int base = 0; base < a.nv; base += 32) {{
+            const int d = base + lane;
+            const bool valid = (d < a.nv);
+            const float floss = valid ? d_fl[d] : 0.0f;
+            const bool active = valid && (floss > 0.0f);
+            const uint32_t mask = static_cast<uint32_t>(__ballot(active));
+            const int cnt = __popc(mask);
+            const int rank = __popc(mask & ((1u << lane) - 1u));
+            const int efcid = nefc + rank;
+            const int rowadr = nnz + rank;
+            const bool ok_row = active && (efcid < njmax) && (rowadr + 1 <= njmax_nnz);
+            if (valid) {{
+                fadr_w[d] = ok_row ? efcid : -1;
+            }}
+            if (ok_row) {{
+                rownnz_w[efcid] = 1;
+                rowadr_w[efcid] = rowadr;
+                colind_w[rowadr] = d;
+                efc_J_w[rowadr] = 1.0f;
+                const float Jqvel = qvel_w[d];
+                float kk, bb, imp;
+                _kbimp_snc(a.opt_disableflags, timestep, d_sr[d * 2], d_sr[d * 2 + 1],
+                    d_si[d * 5], d_si[d * 5 + 1], d_si[d * 5 + 2], d_si[d * 5 + 3], d_si[d * 5 + 4],
+                    0.0f, kk, bb, imp);
+                efc_D_w[efcid] = 1.0f / fmaxf(invw_w[d] * (1.0f - imp) / imp, 1.0e-15f);
+                efc_aref_w[efcid] = -bb * Jqvel;
+                efc_vel_w[efcid] = Jqvel;
+                efc_pos_w[efcid] = 0.0f;
+                efc_mrg_w[efcid] = 0.0f;
+                efc_fl_w[efcid] = floss;
+                efc_type_w[efcid] = {ct_fric};
+                efc_id_w[efcid] = d;
+            }}
+            const int valid_rows = __popc(static_cast<uint32_t>(__ballot(ok_row)));
+            nf += valid_rows;
+            nefc += valid_rows;
+            nnz += cnt;
+        }}
+    }}
+
+    if constexpr (HAS_LIM) {{
+        const float* __restrict__ qpos_w = reinterpret_cast<const float*>(a.qpos_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qpos);
+        const int* __restrict__ jqadr = reinterpret_cast<const int*>(a.jnt_qposadr);
+        const int* __restrict__ jdadr = reinterpret_cast<const int*>(a.jnt_dofadr);
+        const int* __restrict__ lim_adr = reinterpret_cast<const int*>(a.jnt_lim_sh_adr);
+        const int sr_r = (a.jnt_sr_len == 1) ? 0 : (w % a.jnt_sr_len);
+        const float* __restrict__ j_sr = reinterpret_cast<const float*>(a.jnt_solref) + static_cast<size_t>(sr_r) * static_cast<size_t>(a.s0_jnt_sr);
+        const int si_r = (a.jnt_si_len == 1) ? 0 : (w % a.jnt_si_len);
+        const float* __restrict__ j_si = reinterpret_cast<const float*>(a.jnt_solimp) + static_cast<size_t>(si_r) * static_cast<size_t>(a.s0_jnt_si);
+        const int rng_r = (a.jnt_rng_len == 1) ? 0 : (w % a.jnt_rng_len);
+        const float* __restrict__ j_rng = reinterpret_cast<const float*>(a.jnt_range) + static_cast<size_t>(rng_r) * static_cast<size_t>(a.s0_jnt_rng);
+        const int mrg_r = (a.jnt_mrg_len == 1) ? 0 : (w % a.jnt_mrg_len);
+        const float* __restrict__ j_mrg = reinterpret_cast<const float*>(a.jnt_margin) + static_cast<size_t>(mrg_r) * static_cast<size_t>(a.s0_jnt_mrg);
+
+        for (int base = 0; base < a.nlim_sh; base += 32) {{
+            const int idx = base + lane;
+            const bool valid = (idx < a.nlim_sh);
+            int jntid = 0, nrow = 0;
+            bool lower = false;
+            float dmin = 0.0f, dmax = 0.0f, jmrg = 0.0f;
+            if (valid) {{
+                jntid = lim_adr[idx];
+                const float qp = qpos_w[jqadr[jntid]];
+                jmrg = j_mrg[jntid];
+                dmin = qp - j_rng[jntid * 2 + 0];
+                dmax = j_rng[jntid * 2 + 1] - qp;
+                lower = (dmin < jmrg);
+                nrow = (lower ? 1 : 0) + ((dmax < jmrg) ? 1 : 0);
+            }}
+            const uint32_t mask = static_cast<uint32_t>(__ballot(nrow > 0));
+            if (mask == 0u) continue;
+            const int row_off = _wave32_excl_scan(nrow, lane);
+            const int tot_rows = __shfl(row_off + nrow, 31, 32);
+            const int efcadr = nefc + row_off;
+            const int base_rowadr = nnz + row_off;
+            const bool ok_blk = (nrow > 0) && (efcadr < njmax) && (base_rowadr + nrow <= njmax_nnz);
+            const uint32_t ok_mask = static_cast<uint32_t>(__ballot(ok_blk));
+            if (ok_blk) {{
+                const int act_nrow = (nrow < (njmax - efcadr)) ? nrow : (njmax - efcadr);
+                if constexpr (IS_NEWTON) {{
+                    const int jgid = nblock + __popc(ok_mask & ((1u << lane) - 1u));
+                    jtdaj_adr_w[jgid] = efcadr;
+                    jtdaj_nrow_w[jgid] = act_nrow;
+                }}
+                const int dofadr = jdadr[jntid];
+                const float qv = qvel_w[dofadr];
+                const float invw = invw_w[dofadr];
+                for (int k = 0; k < act_nrow; ++k) {{
+                    const int efcid = efcadr + k;
+                    const int rowadr = base_rowadr + k;
+                    const float Jval = (lower && k == 0) ? 1.0f : -1.0f;
+                    const float pos = ((lower && k == 0) ? dmin : dmax) - jmrg;
+                    rownnz_w[efcid] = 1;
+                    rowadr_w[efcid] = rowadr;
+                    colind_w[rowadr] = dofadr;
+                    efc_J_w[rowadr] = Jval;
+                    const float Jqvel = Jval * qv;
+                    float kk, bb, imp;
+                    _kbimp_snc(a.opt_disableflags, timestep, j_sr[jntid * 2], j_sr[jntid * 2 + 1],
+                        j_si[jntid * 5], j_si[jntid * 5 + 1], j_si[jntid * 5 + 2], j_si[jntid * 5 + 3], j_si[jntid * 5 + 4],
+                        pos, kk, bb, imp);
+                    efc_D_w[efcid] = 1.0f / fmaxf(invw * (1.0f - imp) / imp, 1.0e-15f);
+                    efc_aref_w[efcid] = -kk * imp * pos - bb * Jqvel;
+                    efc_vel_w[efcid] = Jqvel;
+                    efc_pos_w[efcid] = pos + jmrg;
+                    efc_mrg_w[efcid] = jmrg;
+                    efc_fl_w[efcid] = 0.0f;
+                    efc_type_w[efcid] = {ct_lim};
+                    efc_id_w[efcid] = jntid;
+                }}
+            }}
+            const int ok_rows = _wave32_excl_scan(ok_blk ? nrow : 0, lane);
+            const int add_rows = __shfl(ok_rows + (ok_blk ? nrow : 0), 31, 32);
+            nl += add_rows;
+            nefc += add_rows;
+            if constexpr (IS_NEWTON) nblock += __popc(ok_mask);
+            nnz += tot_rows;
+        }}
+    }}
+
+    if (lane == 0) {{
+        reinterpret_cast<int*>(a.ne_out)[w] = ne;
+        reinterpret_cast<int*>(a.nf_out)[w] = nf;
+        reinterpret_cast<int*>(a.nl_out)[w] = nl;
+        reinterpret_cast<int*>(a.nefc_out)[w] = nefc;
+        reinterpret_cast<int*>(a.jtdaj_nblock_out)[w] = nblock;
+        reinterpret_cast<int*>(a.efc_nnz_out)[w] = nnz;
+    }}
+}}
+"""
+    h = hashlib.sha256((device.arch_str + "\n" + src).encode("utf-8")).hexdigest()[:16]
+    out_dir = os.path.join(cache_dir, f"hip_fused_sparse_nc_{h}")
+    os.makedirs(out_dir, exist_ok=True)
+    cu_path = os.path.join(out_dir, f"{kernel_name}.cu")
+    hsaco_path = os.path.join(out_dir, f"{kernel_name}.hsaco")
+
+    if not os.path.exists(hsaco_path):
+        tmp_cu = f"{cu_path}.tmp.{os.getpid()}"
+        with open(tmp_cu, "w", encoding="utf-8") as f:
+            f.write(src)
+        os.replace(tmp_cu, cu_path)
+        tmp_hsaco = f"{hsaco_path}.tmp.{os.getpid()}"
+        from warp._src import build as _wp_build  # noqa: PLC0415
+
+        try:
+            _wp_build.build_cuda(
+                cu_path, device.arch_str, tmp_hsaco, pch_dir=None, config="release",
+                optimization_level=3, verify_fp=False, fast_math=True, fuse_fp=True,
+                use_precompiled_headers=False,
+            )
+            os.replace(tmp_hsaco, hsaco_path)
+        except Exception:
+            if os.path.exists(tmp_hsaco):
+                try:
+                    os.remove(tmp_hsaco)
+                except OSError:
+                    pass
+            return None
+
+    mod = runtime.core.wp_cuda_load_module(device.context, hsaco_path.encode("utf-8"))
+    if not mod:
+        return None
+    fn = runtime.core.wp_cuda_get_kernel(device.context, mod, kernel_name.encode("utf-8"))
+    if not fn:
+        return None
+    fn_int = int(fn.value) if hasattr(fn, "value") else int(fn)
+    mod_int = int(mod.value) if hasattr(mod, "value") else int(mod)
+    _FUSED_SPARSE_NC_EFC_CACHE[key] = (mod_int, fn_int)
+    return fn_int
+
+
+def _plan_pass19b_sparse_noncontact_efc_fusion(
+    core,
+    device,
+    runtime,
+    parent_graph: int,
+    ok_ret: int,
+) -> int:
+    """Pass 19b: Fuse _zero_constraint_counts + sparse {_equality_joint, _friction_dof, _limit_slide_hinge}."""
+    if not parent_graph or os.environ.get("WARP_HIP_SPARSE_NC_EFC_FUSION", "1") == "0":
+        return 0
+    if not _ZERO_EFC_COUNTS_REGISTRY:
+        return 0
+    if not (_EQ_JOINT_SPARSE_REGISTRY or _FRIC_DOF_SPARSE_REGISTRY or _LIM_SH_SPARSE_REGISTRY):
+        return 0
+
+    p_nodes = _get_graph_nodes(core, parent_graph)
+    p_edges = _get_graph_edges(core, parent_graph)
+    if not p_nodes or p_edges is None:
+        return 0
+
+    p_kernels: dict[int, _KernelNodeInfo] = {}
+    for pn in p_nodes:
+        pki, _ = _inspect_kernel_node(core, pn)
+        if pki is not None:
+            p_kernels[pn] = pki
+
+    p_fwd, p_rev = _build_adj(p_edges)
+    _TRANSPARENT = (_NODE_TYPE_EMPTY, _NODE_TYPE_EVENT_RECORD)
+
+    def _next_kernel(node: int) -> _KernelNodeInfo | None:
+        cur = node
+        visited = {cur}
+        for _ in range(8):
+            succs = p_fwd.get(cur, ())
+            if len(succs) != 1:
+                return None
+            nxt = succs[0]
+            if nxt in visited or len(p_rev.get(nxt, ())) != 1:
+                return None
+            visited.add(nxt)
+            if nxt in p_kernels:
+                return p_kernels[nxt]
+            if int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(nxt))) in _TRANSPARENT:
+                cur = nxt
+                continue
+            return None
+        return None
+
+    fused = 0
+    used_nodes: set[int] = set()
+
+    for z_node, z_info in p_kernels.items():
+        if z_node in used_nodes or z_info.func not in _ZERO_EFC_COUNTS_REGISTRY:
+            continue
+        z_bounds = _read_launch_bounds(z_info.kernel_params, 1)
+        if z_bounds is None:
+            continue
+        nworld = int(z_bounds.shape[0])
+        if nworld <= 0:
+            continue
+
+        eq_info: _KernelNodeInfo | None = None
+        fric_info: _KernelNodeInfo | None = None
+        lim_info: _KernelNodeInfo | None = None
+        chain_nodes: list[int] = []
+        cur_node = z_node
+        stage = 0
+        while stage < 3:
+            nxt = _next_kernel(cur_node)
+            if nxt is None or nxt.node in used_nodes:
+                break
+            if stage < 1 and nxt.func in _EQ_JOINT_SPARSE_REGISTRY:
+                eq_info = nxt
+                chain_nodes.append(nxt.node)
+                cur_node = nxt.node
+                stage = 1
+            elif stage < 2 and nxt.func in _FRIC_DOF_SPARSE_REGISTRY:
+                fric_info = nxt
+                chain_nodes.append(nxt.node)
+                cur_node = nxt.node
+                stage = 2
+            elif stage < 3 and nxt.func in _LIM_SH_SPARSE_REGISTRY:
+                lim_info = nxt
+                chain_nodes.append(nxt.node)
+                cur_node = nxt.node
+                stage = 3
+            else:
+                break
+
+        if not chain_nodes:
+            continue
+
+        def _rd(ki, idx):
+            return _read_array_desc(ki.kernel_params, idx)
+
+        z_ne = _rd(z_info, 0)
+        z_nf = _rd(z_info, 1)
+        z_nl = _rd(z_info, 2)
+        z_nefc = _rd(z_info, 3)
+        z_nb = _rd(z_info, 4)
+        z_nnz = _rd(z_info, 5)
+        if any(d is None or not d.data for d in (z_ne, z_nf, z_nl, z_nefc, z_nb, z_nnz)):
+            continue
+
+        nv = njmax = njmax_nnz = dflags = refsafe_bit = None
+        is_newton = False
+        ts_d = invw_d = qpos_d = qvel_d = jqpos_d = jdof_d = None
+        etype_d = eid_d = jadr_d = jnrow_d = rnnz_d = radr_d = colind_d = eJ_d = None
+        epos_d = emrg_d = eD_d = evel_d = earef_d = efl_d = None
+        ok = True
+        neq_jnt = nlim_sh = 0
+        ct_eq = ct_fric = ct_lim = 0
+
+        def _check_common(
+            c_nv, c_njmax, c_njmax_nnz, c_dflags, c_rs, c_ts, c_invw, c_qvel, c_nefc, c_nnz,
+            c_et, c_ei, c_rnz, c_radr, c_col, c_eJ, c_ep, c_em, c_eD, c_ev, c_ea, c_ef,
+        ):
+            nonlocal nv, njmax, njmax_nnz, dflags, refsafe_bit, ts_d, invw_d, qvel_d
+            nonlocal etype_d, eid_d, rnnz_d, radr_d, colind_d, eJ_d, epos_d, emrg_d, eD_d, evel_d, earef_d, efl_d
+            if any(x is None for x in (c_nv, c_njmax, c_njmax_nnz, c_dflags)) or any(
+                x is None or not x.data
+                for x in (c_ts, c_invw, c_qvel, c_nefc, c_nnz, c_et, c_ei, c_rnz, c_radr, c_col, c_eJ, c_ep, c_em, c_eD, c_ev, c_ea, c_ef)
+            ):
+                return False
+            if c_nv <= 0 or c_njmax <= 0 or c_njmax_nnz <= 0:
+                return False
+            if int(c_nefc.data) != int(z_nefc.data) or int(c_nnz.data) != int(z_nnz.data):
+                return False
+            if int(c_col.strides[2]) != 4 or int(c_eJ.strides[2]) != 4:
+                return False
+            if nv is None:
+                nv, njmax, njmax_nnz, dflags, refsafe_bit = c_nv, c_njmax, c_njmax_nnz, c_dflags, c_rs
+                ts_d, invw_d, qvel_d = c_ts, c_invw, c_qvel
+                etype_d, eid_d, rnnz_d, radr_d, colind_d, eJ_d = c_et, c_ei, c_rnz, c_radr, c_col, c_eJ
+                epos_d, emrg_d, eD_d, evel_d, earef_d, efl_d = c_ep, c_em, c_eD, c_ev, c_ea, c_ef
+            else:
+                if (c_nv, c_njmax, c_njmax_nnz, c_dflags, c_rs) != (nv, njmax, njmax_nnz, dflags, refsafe_bit):
+                    return False
+                if (c_ts.data, c_invw.data, c_qvel.data, c_et.data, c_ei.data, c_rnz.data, c_radr.data, c_col.data, c_eJ.data, c_ep.data, c_em.data, c_eD.data, c_ev.data, c_ea.data, c_ef.data) != (
+                    ts_d.data, invw_d.data, qvel_d.data, etype_d.data, eid_d.data, rnnz_d.data, radr_d.data, colind_d.data, eJ_d.data, epos_d.data, emrg_d.data, eD_d.data, evel_d.data, earef_d.data, efl_d.data
+                ):
+                    return False
+            return True
+
+        qpos0_d = eq_o1 = eq_o2 = eq_sr = eq_si = eq_da = eq_ja = eq_ac = None
+        if eq_info is not None:
+            em = _EQ_JOINT_SPARSE_REGISTRY[eq_info.func]
+            ct_eq = em["ct_eq"]
+            is_newton = is_newton or em["is_newton"]
+            eb = _read_launch_bounds(eq_info.kernel_params, 2)
+            if eb is None or int(eb.shape[0]) != nworld or int(eb.shape[1]) <= 0:
+                ok = False
+            else:
+                neq_jnt = int(eb.shape[1])
+                ok = _check_common(
+                    _read_scalar_i32(eq_info.kernel_params, 0),
+                    _read_scalar_i32(eq_info.kernel_params, 16),
+                    _read_scalar_i32(eq_info.kernel_params, 17),
+                    _read_scalar_i32(eq_info.kernel_params, 2),
+                    em["refsafe_bit"],
+                    _rd(eq_info, 1), _rd(eq_info, 6), _rd(eq_info, 14), _rd(eq_info, 19), _rd(eq_info, 35),
+                    _rd(eq_info, 20), _rd(eq_info, 21), _rd(eq_info, 25), _rd(eq_info, 26), _rd(eq_info, 27),
+                    _rd(eq_info, 28), _rd(eq_info, 29), _rd(eq_info, 30), _rd(eq_info, 31), _rd(eq_info, 32),
+                    _rd(eq_info, 33), _rd(eq_info, 34),
+                )
+                if ok:
+                    e_ne = _rd(eq_info, 18)
+                    qpos0_d, jqpos_d, jdof_d = _rd(eq_info, 3), _rd(eq_info, 4), _rd(eq_info, 5)
+                    eq_o1, eq_o2, eq_sr, eq_si, eq_da, eq_ja = (_rd(eq_info, k) for k in range(7, 13))
+                    qpos_d, eq_ac = _rd(eq_info, 13), _rd(eq_info, 15)
+                    jadr_d, jnrow_d, jnb_d = _rd(eq_info, 22), _rd(eq_info, 23), _rd(eq_info, 24)
+                    if (
+                        any(d is None or not d.data for d in (e_ne, qpos0_d, jqpos_d, jdof_d, eq_o1, eq_o2, eq_sr, eq_si, eq_da, eq_ja, qpos_d, eq_ac))
+                        or int(e_ne.data) != int(z_ne.data)
+                        or (em["is_newton"] and (any(d is None or not d.data for d in (jadr_d, jnrow_d, jnb_d)) or int(jnb_d.data) != int(z_nb.data)))
+                    ):
+                        ok = False
+
+        dof_sr = dof_si = dof_fl = dof_fadr = None
+        if ok and fric_info is not None:
+            fm = _FRIC_DOF_SPARSE_REGISTRY[fric_info.func]
+            ct_fric = fm["ct_fric"]
+            fb = _read_launch_bounds(fric_info.kernel_params, 2)
+            c_nv = _read_scalar_i32(fric_info.kernel_params, 0)
+            if fb is None or int(fb.shape[0]) != nworld or c_nv is None or int(fb.shape[1]) != c_nv:
+                ok = False
+            else:
+                ok = _check_common(
+                    c_nv,
+                    _read_scalar_i32(fric_info.kernel_params, 8),
+                    _read_scalar_i32(fric_info.kernel_params, 9),
+                    _read_scalar_i32(fric_info.kernel_params, 2),
+                    fm["refsafe_bit"],
+                    _rd(fric_info, 1), _rd(fric_info, 6), _rd(fric_info, 7), _rd(fric_info, 11), _rd(fric_info, 25),
+                    _rd(fric_info, 12), _rd(fric_info, 13), _rd(fric_info, 14), _rd(fric_info, 15), _rd(fric_info, 16),
+                    _rd(fric_info, 17), _rd(fric_info, 18), _rd(fric_info, 19), _rd(fric_info, 20), _rd(fric_info, 21),
+                    _rd(fric_info, 22), _rd(fric_info, 23),
+                )
+                if ok:
+                    f_nf = _rd(fric_info, 10)
+                    dof_sr, dof_si, dof_fl, dof_fadr = _rd(fric_info, 3), _rd(fric_info, 4), _rd(fric_info, 5), _rd(fric_info, 24)
+                    if any(d is None or not d.data for d in (f_nf, dof_sr, dof_si, dof_fl, dof_fadr)) or int(f_nf.data) != int(z_nf.data):
+                        ok = False
+
+        jnt_sr = jnt_si = jnt_rng = jnt_mrg = jnt_lim_adr = None
+        if ok and lim_info is not None:
+            lm = _LIM_SH_SPARSE_REGISTRY[lim_info.func]
+            ct_lim = lm["ct_lim"]
+            if eq_info is not None and lm["is_newton"] != is_newton:
+                ok = False
+            else:
+                is_newton = is_newton or lm["is_newton"]
+                lb = _read_launch_bounds(lim_info.kernel_params, 2)
+                if lb is None or int(lb.shape[0]) != nworld or int(lb.shape[1]) <= 0:
+                    ok = False
+                else:
+                    nlim_sh = int(lb.shape[1])
+                    ok = _check_common(
+                        _read_scalar_i32(lim_info.kernel_params, 0),
+                        _read_scalar_i32(lim_info.kernel_params, 13),
+                        _read_scalar_i32(lim_info.kernel_params, 14),
+                        _read_scalar_i32(lim_info.kernel_params, 2),
+                        lm["refsafe_bit"],
+                        _rd(lim_info, 1), _rd(lim_info, 9), _rd(lim_info, 12), _rd(lim_info, 16), _rd(lim_info, 32),
+                        _rd(lim_info, 17), _rd(lim_info, 18), _rd(lim_info, 22), _rd(lim_info, 23), _rd(lim_info, 24),
+                        _rd(lim_info, 25), _rd(lim_info, 26), _rd(lim_info, 27), _rd(lim_info, 28), _rd(lim_info, 29),
+                        _rd(lim_info, 30), _rd(lim_info, 31),
+                    )
+                    if ok:
+                        l_nl = _rd(lim_info, 15)
+                        l_jq, l_jd = _rd(lim_info, 3), _rd(lim_info, 4)
+                        jnt_sr, jnt_si, jnt_rng, jnt_mrg, jnt_lim_adr = (
+                            _rd(lim_info, 5), _rd(lim_info, 6), _rd(lim_info, 7), _rd(lim_info, 8), _rd(lim_info, 10),
+                        )
+                        l_qpos = _rd(lim_info, 11)
+                        l_jadr, l_jnrow, l_jnb = _rd(lim_info, 19), _rd(lim_info, 20), _rd(lim_info, 21)
+                        if any(d is None or not d.data for d in (l_nl, l_jq, l_jd, jnt_sr, jnt_si, jnt_rng, jnt_mrg, jnt_lim_adr, l_qpos)) or int(l_nl.data) != int(z_nl.data):
+                            ok = False
+                        elif lm["is_newton"] and (any(d is None or not d.data for d in (l_jadr, l_jnrow, l_jnb)) or int(l_jnb.data) != int(z_nb.data)):
+                            ok = False
+                        else:
+                            if qpos_d is None:
+                                qpos_d, jqpos_d, jdof_d = l_qpos, l_jq, l_jd
+                            elif (qpos_d.data, jqpos_d.data, jdof_d.data) != (l_qpos.data, l_jq.data, l_jd.data):
+                                ok = False
+                            if lm["is_newton"]:
+                                if jadr_d is None:
+                                    jadr_d, jnrow_d = l_jadr, l_jnrow
+                                elif (jadr_d.data, jnrow_d.data) != (l_jadr.data, l_jnrow.data):
+                                    ok = False
+
+        if not ok or nv is None:
+            continue
+
+        fn_ptr = _compile_fused_sparse_noncontact_efc(
+            device, runtime,
+            eq_info is not None, fric_info is not None, lim_info is not None, is_newton,
+            ct_eq, ct_fric, ct_lim, int(refsafe_bit),
+        )
+        if not fn_ptr:
+            continue
+
+        args_obj = _SparseNonContactEfcArgs(
+            nworld=nworld, nv=int(nv), njmax=int(njmax), njmax_nnz=int(njmax_nnz),
+            opt_disableflags=int(dflags), neq_jnt=neq_jnt, nlim_sh=nlim_sh,
+            ts_len=int(ts_d.shape[0]), invw_len=int(invw_d.shape[0]),
+            qpos0_len=int(qpos0_d.shape[0]) if qpos0_d else 0,
+            eq_sr_len=int(eq_sr.shape[0]) if eq_sr else 0,
+            eq_si_len=int(eq_si.shape[0]) if eq_si else 0,
+            eq_data_len=int(eq_da.shape[0]) if eq_da else 0,
+            dof_sr_len=int(dof_sr.shape[0]) if dof_sr else 0,
+            dof_si_len=int(dof_si.shape[0]) if dof_si else 0,
+            dof_fl_len=int(dof_fl.shape[0]) if dof_fl else 0,
+            jnt_sr_len=int(jnt_sr.shape[0]) if jnt_sr else 0,
+            jnt_si_len=int(jnt_si.shape[0]) if jnt_si else 0,
+            jnt_rng_len=int(jnt_rng.shape[0]) if jnt_rng else 0,
+            jnt_mrg_len=int(jnt_mrg.shape[0]) if jnt_mrg else 0,
+            s0_invw=int(invw_d.strides[0]) // 4,
+            s0_qpos=(int(qpos_d.strides[0]) // 4) if qpos_d else 0,
+            s0_qvel=int(qvel_d.strides[0]) // 4,
+            s0_qpos0=(int(qpos0_d.strides[0]) // 4) if qpos0_d else 0,
+            s0_eq_sr=(int(eq_sr.strides[0]) // 4) if eq_sr else 0,
+            s0_eq_si=(int(eq_si.strides[0]) // 4) if eq_si else 0,
+            s0_eq_data=(int(eq_da.strides[0]) // 4) if eq_da else 0,
+            s0_eq_act=int(eq_ac.strides[0]) if eq_ac else 0,
+            s0_dof_sr=(int(dof_sr.strides[0]) // 4) if dof_sr else 0,
+            s0_dof_si=(int(dof_si.strides[0]) // 4) if dof_si else 0,
+            s0_dof_fl=(int(dof_fl.strides[0]) // 4) if dof_fl else 0,
+            s0_dof_fadr=(int(dof_fadr.strides[0]) // 4) if dof_fadr else 0,
+            s0_jnt_sr=(int(jnt_sr.strides[0]) // 4) if jnt_sr else 0,
+            s0_jnt_si=(int(jnt_si.strides[0]) // 4) if jnt_si else 0,
+            s0_jnt_rng=(int(jnt_rng.strides[0]) // 4) if jnt_rng else 0,
+            s0_jnt_mrg=(int(jnt_mrg.strides[0]) // 4) if jnt_mrg else 0,
+            s0_etype=int(etype_d.strides[0]) // 4,
+            s0_eid=int(eid_d.strides[0]) // 4,
+            s0_jtdaj_adr=(int(jadr_d.strides[0]) // 4) if jadr_d else 0,
+            s0_jtdaj_nrow=(int(jnrow_d.strides[0]) // 4) if jnrow_d else 0,
+            s0_rownnz=int(rnnz_d.strides[0]) // 4,
+            s0_rowadr=int(radr_d.strides[0]) // 4,
+            s0_colind=int(colind_d.strides[0]) // 4,
+            s0_J=int(eJ_d.strides[0]) // 4,
+            s0_epos=int(epos_d.strides[0]) // 4,
+            s0_emrg=int(emrg_d.strides[0]) // 4,
+            s0_eD=int(eD_d.strides[0]) // 4,
+            s0_evel=int(evel_d.strides[0]) // 4,
+            s0_earef=int(earef_d.strides[0]) // 4,
+            s0_efl=int(efl_d.strides[0]) // 4,
+            opt_timestep=int(ts_d.data), dof_invweight0=int(invw_d.data),
+            qpos_in=int(qpos_d.data) if qpos_d else 0, qvel_in=int(qvel_d.data),
+            jnt_qposadr=int(jqpos_d.data) if jqpos_d else 0, jnt_dofadr=int(jdof_d.data) if jdof_d else 0,
+            ne_out=int(z_ne.data), nf_out=int(z_nf.data), nl_out=int(z_nl.data),
+            nefc_out=int(z_nefc.data), jtdaj_nblock_out=int(z_nb.data), efc_nnz_out=int(z_nnz.data),
+            efc_type_out=int(etype_d.data), efc_id_out=int(eid_d.data),
+            efc_jtdaj_adr_out=int(jadr_d.data) if jadr_d else 0,
+            efc_jtdaj_nrow_out=int(jnrow_d.data) if jnrow_d else 0,
+            efc_J_rownnz_out=int(rnnz_d.data), efc_J_rowadr_out=int(radr_d.data),
+            efc_J_colind_out=int(colind_d.data), efc_J_out=int(eJ_d.data),
+            efc_pos_out=int(epos_d.data), efc_margin_out=int(emrg_d.data),
+            efc_D_out=int(eD_d.data), efc_vel_out=int(evel_d.data),
+            efc_aref_out=int(earef_d.data), efc_floss_out=int(efl_d.data),
+            qpos0=int(qpos0_d.data) if qpos0_d else 0,
+            eq_obj1id=int(eq_o1.data) if eq_o1 else 0, eq_obj2id=int(eq_o2.data) if eq_o2 else 0,
+            eq_solref=int(eq_sr.data) if eq_sr else 0, eq_solimp=int(eq_si.data) if eq_si else 0,
+            eq_data=int(eq_da.data) if eq_da else 0, eq_jnt_adr=int(eq_ja.data) if eq_ja else 0,
+            eq_active_in=int(eq_ac.data) if eq_ac else 0,
+            dof_solref=int(dof_sr.data) if dof_sr else 0, dof_solimp=int(dof_si.data) if dof_si else 0,
+            dof_frictionloss=int(dof_fl.data) if dof_fl else 0,
+            dof_frictionadr_out=int(dof_fadr.data) if dof_fadr else 0,
+            jnt_solref=int(jnt_sr.data) if jnt_sr else 0, jnt_solimp=int(jnt_si.data) if jnt_si else 0,
+            jnt_range=int(jnt_rng.data) if jnt_rng else 0, jnt_margin=int(jnt_mrg.data) if jnt_mrg else 0,
+            jnt_lim_sh_adr=int(jnt_lim_adr.data) if jnt_lim_adr else 0,
+        )
+        args_size = ctypes.sizeof(_SparseNonContactEfcArgs)
+        host_buf = core.wp_hip_graph_alloc_host_params(ctypes.c_void_p(parent_graph), ctypes.c_size_t(16 + args_size))
+        if not host_buf:
+            continue
+        arg_addr = int(host_buf) + 16
+        ctypes.memmove(arg_addr, ctypes.byref(args_obj), args_size)
+        ctypes.c_uint64.from_address(int(host_buf)).value = arg_addr
+
+        grid = ((nworld + 3) // 4, 1, 1)
+        if _set_kernel_node_info(core, z_node, fn_ptr, grid, (128, 1, 1), 0, int(host_buf), ok_ret):
+            for cn in chain_nodes:
+                core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(cn))
+                used_nodes.add(cn)
+            used_nodes.add(z_node)
+            fused += 1
+
+    return fused
+
+
+class _ComvelCaccRneArgs(ctypes.Structure):
+    _fields_ = [
+        ("nworld", ctypes.c_int32),
+        ("ntopo", ctypes.c_int32),
+        ("nbody", ctypes.c_int32),
+        ("nv", ctypes.c_int32),
+        ("jt_free", ctypes.c_int32),
+        ("jt_ball", ctypes.c_int32),
+        ("grav_len", ctypes.c_int32),
+        ("pad0", ctypes.c_int32),
+        ("s0_qvel", ctypes.c_int32),
+        ("s0_qacc", ctypes.c_int32),
+        ("s0_cdof", ctypes.c_int32),
+        ("s0_cdofdot", ctypes.c_int32),
+        ("s0_cvel", ctypes.c_int32),
+        ("s0_cacc", ctypes.c_int32),
+        ("s0_cinert", ctypes.c_int32),
+        ("s0_cfrcext", ctypes.c_int32),
+        ("s0_cfrcint", ctypes.c_int32),
+        ("s0_qbias", ctypes.c_int32),
+        ("topo_tbl", ctypes.c_uint64),
+        ("body_parentid", ctypes.c_uint64),
+        ("body_jntnum", ctypes.c_uint64),
+        ("body_jntadr", ctypes.c_uint64),
+        ("body_dofnum", ctypes.c_uint64),
+        ("body_dofadr", ctypes.c_uint64),
+        ("body_subtreenum", ctypes.c_uint64),
+        ("jnt_type", ctypes.c_uint64),
+        ("dof_bodyid", ctypes.c_uint64),
+        ("qvel_in", ctypes.c_uint64),
+        ("qacc_in", ctypes.c_uint64),
+        ("cdof_in", ctypes.c_uint64),
+        ("cdof_dot_io", ctypes.c_uint64),
+        ("gravity_in", ctypes.c_uint64),
+        ("cinert_in", ctypes.c_uint64),
+        ("cfrc_ext_in", ctypes.c_uint64),
+        ("cvel_io", ctypes.c_uint64),
+        ("cacc_out", ctypes.c_uint64),
+        ("cfrc_int_out", ctypes.c_uint64),
+        ("qfrc_bias_out", ctypes.c_uint64),
+    ]
+
+
+def _compile_fused_comvel_cacc_rne_wave32(
+    device,
+    runtime,
+    has_comvel: bool,
+    flg_acc: bool,
+    has_world: bool,
+    has_comvel_root: bool,
+    flg_ext: bool,
+    has_qfrc_bias: bool,
+) -> int | None:
+    kernel_name = (
+        f"hip_ccr_w32_{int(has_comvel)}_{int(flg_acc)}_{int(has_world)}_"
+        f"{int(has_comvel_root)}_{int(flg_ext)}_{int(has_qfrc_bias)}"
+    )
+    src = f"""#include <hip/hip_runtime.h>
+#include <stdint.h>
+
+struct ComvelCaccRneArgs {{
+    int nworld, ntopo, nbody, nv, jt_free, jt_ball, grav_len, pad0;
+    int s0_qvel, s0_qacc, s0_cdof, s0_cdofdot, s0_cvel, s0_cacc, s0_cinert, s0_cfrcext, s0_cfrcint, s0_qbias;
+    uint64_t topo_tbl, body_parentid, body_jntnum, body_jntadr, body_dofnum, body_dofadr, body_subtreenum, jnt_type, dof_bodyid;
+    uint64_t qvel_in, qacc_in, cdof_in, cdof_dot_io, gravity_in, cinert_in, cfrc_ext_in, cvel_io, cacc_out, cfrc_int_out, qfrc_bias_out;
+}};
+
+__device__ __forceinline__ void _ccr_mcross(
+    float u0, float u1, float u2, float u3, float u4, float u5,
+    float v0, float v1, float v2, float v3, float v4, float v5,
+    float &o0, float &o1, float &o2, float &o3, float &o4, float &o5
+) {{
+    o0 = u1 * v2 - u2 * v1;
+    o1 = u2 * v0 - u0 * v2;
+    o2 = u0 * v1 - u1 * v0;
+    o3 = (u4 * v2 - u5 * v1) + (u1 * v5 - u2 * v4);
+    o4 = (u5 * v0 - u3 * v2) + (u2 * v3 - u0 * v5);
+    o5 = (u3 * v1 - u4 * v0) + (u0 * v4 - u1 * v3);
+}}
+
+__device__ __forceinline__ void _ccr_inert_vec(
+    const float* __restrict__ ci,
+    float v0, float v1, float v2, float v3, float v4, float v5,
+    float &o0, float &o1, float &o2, float &o3, float &o4, float &o5
+) {{
+    const float i0 = ci[0], i1 = ci[1], i2 = ci[2], i3 = ci[3], i4 = ci[4];
+    const float i5 = ci[5], i6 = ci[6], i7 = ci[7], i8 = ci[8], i9 = ci[9];
+    o0 = i0 * v0 + i3 * v1 + i4 * v2 - i8 * v4 + i7 * v5;
+    o1 = i3 * v0 + i1 * v1 + i5 * v2 + i8 * v3 - i6 * v5;
+    o2 = i4 * v0 + i5 * v1 + i2 * v2 - i7 * v3 + i6 * v4;
+    o3 = i8 * v1 - i7 * v2 + i9 * v3;
+    o4 = i6 * v2 - i8 * v0 + i9 * v4;
+    o5 = i7 * v0 - i6 * v1 + i9 * v5;
+}}
+
+extern "C" __launch_bounds__(128) __global__ void {kernel_name}(ComvelCaccRneArgs a)
+{{
+    const int sub = static_cast<int>(threadIdx.x >> 5);
+    const int tid = static_cast<int>(threadIdx.x & 31u);
+    const int w = static_cast<int>(blockIdx.x * 4u + sub);
+    if (w >= a.nworld) return;
+
+    const int nbody = a.nbody;
+    const int nv = a.nv;
+    const int cdof_n = nv * 6;
+    const int body6 = nbody * 6;
+
+    extern __shared__ float smem[];
+    float* __restrict__ s_cdof = nullptr;
+    float* __restrict__ s_cdofdot = nullptr;
+    float* __restrict__ s_cvel = nullptr;
+    float* __restrict__ s_cacc = nullptr;
+    float* __restrict__ s_qvel = nullptr;
+    float* __restrict__ s_qacc = nullptr;
+    float* __restrict__ s_cfrc_int = nullptr;
+
+    if constexpr ({1 if has_comvel else 0}) {{
+        const int per_w = cdof_n + body6 * 2 + nv;
+        s_cdof = smem + sub * per_w;
+        s_cvel = s_cdof + cdof_n;
+        s_cacc = s_cvel + body6;
+        s_qvel = s_cacc + body6;
+        s_cfrc_int = s_cvel;
+    }} else {{
+        const int per_w = ({2 if flg_acc else 1}) * (cdof_n + nv) + ({2 if has_qfrc_bias else 1}) * body6;
+        s_cdofdot = smem + sub * per_w;
+        s_cacc = s_cdofdot + cdof_n;
+        s_qvel = s_cacc + body6;
+        float* ptr = s_qvel + nv;
+        if constexpr ({1 if flg_acc else 0}) {{
+            s_cdof = ptr;
+            s_qacc = s_cdof + cdof_n;
+            ptr = s_qacc + nv;
+        }}
+        if constexpr ({1 if has_qfrc_bias else 0}) {{
+            s_cfrc_int = ptr;
+        }}
+    }}
+
+    const float* __restrict__ g_qvel = reinterpret_cast<const float*>(a.qvel_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qvel);
+    const float* __restrict__ g_cdof = reinterpret_cast<const float*>(a.cdof_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cdof);
+    float* __restrict__ g_cdofdot = reinterpret_cast<float*>(a.cdof_dot_io) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cdofdot);
+    float* __restrict__ g_cvel = reinterpret_cast<float*>(a.cvel_io) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cvel);
+    float* __restrict__ g_cacc = reinterpret_cast<float*>(a.cacc_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cacc);
+
+    for (int idx = tid; idx < nv; idx += 32) s_qvel[idx] = g_qvel[idx];
+    if constexpr ({1 if has_comvel else 0}) {{
+        for (int idx = tid; idx < cdof_n; idx += 32) s_cdof[idx] = g_cdof[idx];
+        if (tid < 6) {{
+            if constexpr ({1 if has_comvel_root else 0}) {{
+                s_cvel[tid] = 0.0f;
+            }} else {{
+                s_cvel[tid] = g_cvel[tid];
+            }}
+        }}
+    }} else {{
+        for (int idx = tid; idx < cdof_n; idx += 32) s_cdofdot[idx] = g_cdofdot[idx];
+        if constexpr ({1 if flg_acc else 0}) {{
+            const float* __restrict__ g_qacc = reinterpret_cast<const float*>(a.qacc_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qacc);
+            for (int idx = tid; idx < cdof_n; idx += 32) s_cdof[idx] = g_cdof[idx];
+            for (int idx = tid; idx < nv; idx += 32) s_qacc[idx] = g_qacc[idx];
+        }}
+    }}
+    if (tid < 6) {{
+        if constexpr ({1 if has_world else 0}) {{
+            if (tid < 3) {{
+                s_cacc[tid] = 0.0f;
+            }} else {{
+                const float* __restrict__ grav = reinterpret_cast<const float*>(a.gravity_in) + ((a.grav_len > 1) ? (w % a.grav_len) : 0) * 3;
+                s_cacc[tid] = -grav[tid - 3];
+            }}
+        }} else {{
+            s_cacc[tid] = g_cacc[tid];
+        }}
+    }}
+    __builtin_amdgcn_wave_barrier();
+
+    const int* __restrict__ level_starts = reinterpret_cast<const int*>(a.topo_tbl);
+    const int* __restrict__ level_bodies = level_starts + (a.ntopo + 1);
+    const int* __restrict__ body_parentid = reinterpret_cast<const int*>(a.body_parentid);
+
+    if constexpr ({1 if has_comvel else 0}) {{
+        const int* __restrict__ body_jntnum = reinterpret_cast<const int*>(a.body_jntnum);
+        const int* __restrict__ body_jntadr = reinterpret_cast<const int*>(a.body_jntadr);
+        const int* __restrict__ body_dofadr = reinterpret_cast<const int*>(a.body_dofadr);
+        const int* __restrict__ jnt_type = reinterpret_cast<const int*>(a.jnt_type);
+
+        for (int d = 0; d < a.ntopo; ++d) {{
+            const int st = level_starts[d];
+            const int en = level_starts[d + 1];
+            const int idx = st + tid;
+            if (idx < en) {{
+                const int bodyid = level_bodies[idx];
+                const int pid = body_parentid[bodyid];
+                const float* __restrict__ pcv = s_cvel + pid * 6;
+                const float* __restrict__ pca = s_cacc + pid * 6;
+                float cv0 = pcv[0], cv1 = pcv[1], cv2 = pcv[2], cv3 = pcv[3], cv4 = pcv[4], cv5 = pcv[5];
+                float ca0 = pca[0], ca1 = pca[1], ca2 = pca[2], ca3 = pca[3], ca4 = pca[4], ca5 = pca[5];
+                int dofid = body_dofadr[bodyid];
+                const int jntid = body_jntadr[bodyid];
+                const int jntnum = body_jntnum[bodyid];
+                for (int j = jntid; j < jntid + jntnum; ++j) {{
+                    const int jt = jnt_type[j];
+                    if (jt == a.jt_free) {{
+                        for (int k = 0; k < 3; ++k) {{
+                            const float qv = s_qvel[dofid + k];
+                            const float* __restrict__ cd = s_cdof + (dofid + k) * 6;
+                            cv0 += cd[0] * qv; cv1 += cd[1] * qv; cv2 += cd[2] * qv;
+                            cv3 += cd[3] * qv; cv4 += cd[4] * qv; cv5 += cd[5] * qv;
+                            float* __restrict__ cdd = g_cdofdot + (dofid + k) * 6;
+                            cdd[0] = 0.0f; cdd[1] = 0.0f; cdd[2] = 0.0f;
+                            cdd[3] = 0.0f; cdd[4] = 0.0f; cdd[5] = 0.0f;
+                        }}
+                        float nv0 = cv0, nv1 = cv1, nv2 = cv2, nv3 = cv3, nv4 = cv4, nv5 = cv5;
+                        for (int k = 3; k < 6; ++k) {{
+                            const float qv = s_qvel[dofid + k];
+                            const float* __restrict__ cd = s_cdof + (dofid + k) * 6;
+                            float o0, o1, o2, o3, o4, o5;
+                            _ccr_mcross(cv0, cv1, cv2, cv3, cv4, cv5, cd[0], cd[1], cd[2], cd[3], cd[4], cd[5], o0, o1, o2, o3, o4, o5);
+                            float* __restrict__ cdd = g_cdofdot + (dofid + k) * 6;
+                            cdd[0] = o0; cdd[1] = o1; cdd[2] = o2; cdd[3] = o3; cdd[4] = o4; cdd[5] = o5;
+                            ca0 += o0 * qv; ca1 += o1 * qv; ca2 += o2 * qv;
+                            ca3 += o3 * qv; ca4 += o4 * qv; ca5 += o5 * qv;
+                            nv0 += cd[0] * qv; nv1 += cd[1] * qv; nv2 += cd[2] * qv;
+                            nv3 += cd[3] * qv; nv4 += cd[4] * qv; nv5 += cd[5] * qv;
+                        }}
+                        cv0 = nv0; cv1 = nv1; cv2 = nv2; cv3 = nv3; cv4 = nv4; cv5 = nv5;
+                        dofid += 6;
+                    }} else if (jt == a.jt_ball) {{
+                        float nv0 = cv0, nv1 = cv1, nv2 = cv2, nv3 = cv3, nv4 = cv4, nv5 = cv5;
+                        for (int k = 0; k < 3; ++k) {{
+                            const float qv = s_qvel[dofid + k];
+                            const float* __restrict__ cd = s_cdof + (dofid + k) * 6;
+                            float o0, o1, o2, o3, o4, o5;
+                            _ccr_mcross(cv0, cv1, cv2, cv3, cv4, cv5, cd[0], cd[1], cd[2], cd[3], cd[4], cd[5], o0, o1, o2, o3, o4, o5);
+                            float* __restrict__ cdd = g_cdofdot + (dofid + k) * 6;
+                            cdd[0] = o0; cdd[1] = o1; cdd[2] = o2; cdd[3] = o3; cdd[4] = o4; cdd[5] = o5;
+                            ca0 += o0 * qv; ca1 += o1 * qv; ca2 += o2 * qv;
+                            ca3 += o3 * qv; ca4 += o4 * qv; ca5 += o5 * qv;
+                            nv0 += cd[0] * qv; nv1 += cd[1] * qv; nv2 += cd[2] * qv;
+                            nv3 += cd[3] * qv; nv4 += cd[4] * qv; nv5 += cd[5] * qv;
+                        }}
+                        cv0 = nv0; cv1 = nv1; cv2 = nv2; cv3 = nv3; cv4 = nv4; cv5 = nv5;
+                        dofid += 3;
+                    }} else {{
+                        const float qv = s_qvel[dofid];
+                        const float* __restrict__ cd = s_cdof + dofid * 6;
+                        float o0, o1, o2, o3, o4, o5;
+                        _ccr_mcross(cv0, cv1, cv2, cv3, cv4, cv5, cd[0], cd[1], cd[2], cd[3], cd[4], cd[5], o0, o1, o2, o3, o4, o5);
+                        float* __restrict__ cdd = g_cdofdot + dofid * 6;
+                        cdd[0] = o0; cdd[1] = o1; cdd[2] = o2; cdd[3] = o3; cdd[4] = o4; cdd[5] = o5;
+                        ca0 += o0 * qv; ca1 += o1 * qv; ca2 += o2 * qv;
+                        ca3 += o3 * qv; ca4 += o4 * qv; ca5 += o5 * qv;
+                        cv0 += cd[0] * qv; cv1 += cd[1] * qv; cv2 += cd[2] * qv;
+                        cv3 += cd[3] * qv; cv4 += cd[4] * qv; cv5 += cd[5] * qv;
+                        dofid += 1;
+                    }}
+                }}
+                float* __restrict__ cvo = s_cvel + bodyid * 6;
+                cvo[0] = cv0; cvo[1] = cv1; cvo[2] = cv2; cvo[3] = cv3; cvo[4] = cv4; cvo[5] = cv5;
+                float* __restrict__ cao = s_cacc + bodyid * 6;
+                cao[0] = ca0; cao[1] = ca1; cao[2] = ca2; cao[3] = ca3; cao[4] = ca4; cao[5] = ca5;
+            }}
+            __builtin_amdgcn_wave_barrier();
+        }}
+        // Coalesced writeback of cvel and cacc
+        for (int idx = tid; idx < body6; idx += 32) {{
+            if ({1 if has_comvel_root else 0} || idx >= 6) g_cvel[idx] = s_cvel[idx];
+            if ({1 if has_world else 0} || idx >= 6) g_cacc[idx] = s_cacc[idx];
+        }}
+    }} else {{
+        const int* __restrict__ body_dofnum = reinterpret_cast<const int*>(a.body_dofnum);
+        const int* __restrict__ body_dofadr = reinterpret_cast<const int*>(a.body_dofadr);
+        for (int d = 0; d < a.ntopo; ++d) {{
+            const int st = level_starts[d];
+            const int en = level_starts[d + 1];
+            const int idx = st + tid;
+            if (idx < en) {{
+                const int bodyid = level_bodies[idx];
+                const int pid = body_parentid[bodyid];
+                const float* __restrict__ pc = s_cacc + pid * 6;
+                float c0 = pc[0], c1 = pc[1], c2 = pc[2], c3 = pc[3], c4 = pc[4], c5 = pc[5];
+                const int dofnum = body_dofnum[bodyid];
+                const int dofadr = body_dofadr[bodyid];
+                for (int j = 0; j < dofnum; ++j) {{
+                    const int df = dofadr + j;
+                    const float qv = s_qvel[df];
+                    const float* __restrict__ cdd = s_cdofdot + df * 6;
+                    c0 += cdd[0] * qv; c1 += cdd[1] * qv; c2 += cdd[2] * qv;
+                    c3 += cdd[3] * qv; c4 += cdd[4] * qv; c5 += cdd[5] * qv;
+                    if constexpr ({1 if flg_acc else 0}) {{
+                        const float qa = s_qacc[df];
+                        const float* __restrict__ cd = s_cdof + df * 6;
+                        c0 += cd[0] * qa; c1 += cd[1] * qa; c2 += cd[2] * qa;
+                        c3 += cd[3] * qa; c4 += cd[4] * qa; c5 += cd[5] * qa;
+                    }}
+                }}
+                float* __restrict__ co = s_cacc + bodyid * 6;
+                co[0] = c0; co[1] = c1; co[2] = c2; co[3] = c3; co[4] = c4; co[5] = c5;
+            }}
+            __builtin_amdgcn_wave_barrier();
+        }}
+        for (int idx = tid; idx < body6; idx += 32) {{
+            if ({1 if has_world else 0} || idx >= 6) g_cacc[idx] = s_cacc[idx];
+        }}
+    }}
+
+    // Phase 2: RNE _cfrc (reusing s_cacc as s_cfrc_body)
+    const float* __restrict__ g_cinert = reinterpret_cast<const float*>(a.cinert_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cinert);
+    const float* __restrict__ g_cfrcext = ({("reinterpret_cast<const float*>(a.cfrc_ext_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cfrcext)" if flg_ext else "nullptr")});
+    for (int b = tid; b < nbody; b += 32) {{
+        if (b == 0) {{
+            for (int k = 0; k < 6; ++k) s_cacc[k] = 0.0f;
+            continue;
+        }}
+        const float* __restrict__ ci = g_cinert + b * 10;
+        const float* __restrict__ ca = s_cacc + b * 6;
+        const float* __restrict__ cv = ({("s_cvel + b * 6" if has_comvel else "g_cvel + b * 6")});
+        float f0, f1, f2, f3, f4, f5;
+        _ccr_inert_vec(ci, ca[0], ca[1], ca[2], ca[3], ca[4], ca[5], f0, f1, f2, f3, f4, f5);
+        float iv0, iv1, iv2, iv3, iv4, iv5;
+        _ccr_inert_vec(ci, cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], iv0, iv1, iv2, iv3, iv4, iv5);
+        const float v0 = cv[0], v1 = cv[1], v2 = cv[2], v3 = cv[3], v4 = cv[4], v5 = cv[5];
+        f0 += (v1 * iv2 - v2 * iv1) + (v4 * iv5 - v5 * iv4);
+        f1 += (v2 * iv0 - v0 * iv2) + (v5 * iv3 - v3 * iv5);
+        f2 += (v0 * iv1 - v1 * iv0) + (v3 * iv4 - v4 * iv3);
+        f3 += (v1 * iv5 - v2 * iv4);
+        f4 += (v2 * iv3 - v0 * iv5);
+        f5 += (v0 * iv4 - v1 * iv3);
+        if constexpr ({1 if flg_ext else 0}) {{
+            const float* __restrict__ ext = g_cfrcext + b * 6;
+            f0 -= ext[0]; f1 -= ext[1]; f2 -= ext[2]; f3 -= ext[3]; f4 -= ext[4]; f5 -= ext[5];
+        }}
+        float* __restrict__ cb = s_cacc + b * 6;
+        cb[0] = f0; cb[1] = f1; cb[2] = f2; cb[3] = f3; cb[4] = f4; cb[5] = f5;
+    }}
+    __builtin_amdgcn_wave_barrier();
+
+    // Phase 3: RNE _cfrc_subtree + _cfrc_world
+    const int* __restrict__ body_subtreenum = reinterpret_cast<const int*>(a.body_subtreenum);
+    float* __restrict__ g_cfrcint = reinterpret_cast<float*>(a.cfrc_int_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cfrcint);
+    for (int b = tid; b < nbody; b += 32) {{
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f;
+        const int j0 = (b == 0) ? 1 : b;
+        const int j1 = (b == 0) ? nbody : (b + body_subtreenum[b]);
+        for (int j = j0; j < j1; ++j) {{
+            const float* __restrict__ cb = s_cacc + j * 6;
+            s0 += cb[0]; s1 += cb[1]; s2 += cb[2]; s3 += cb[3]; s4 += cb[4]; s5 += cb[5];
+        }}
+        float* __restrict__ go = g_cfrcint + b * 6;
+        go[0] = s0; go[1] = s1; go[2] = s2; go[3] = s3; go[4] = s4; go[5] = s5;
+        if constexpr ({1 if has_qfrc_bias else 0}) {{
+            float* __restrict__ so = s_cfrc_int + b * 6;
+            so[0] = s0; so[1] = s1; so[2] = s2; so[3] = s3; so[4] = s4; so[5] = s5;
+        }}
+    }}
+
+    // Phase 4: _qfrc_bias
+    if constexpr ({1 if has_qfrc_bias else 0}) {{
+        __builtin_amdgcn_wave_barrier();
+        const int* __restrict__ dof_bodyid = reinterpret_cast<const int*>(a.dof_bodyid);
+        float* __restrict__ g_qbias = reinterpret_cast<float*>(a.qfrc_bias_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qbias);
+        for (int df = tid; df < nv; df += 32) {{
+            const int bid = dof_bodyid[df];
+            const float* __restrict__ cd = ({("s_cdof + df * 6" if (has_comvel or flg_acc) else "g_cdof + df * 6")});
+            const float* __restrict__ cf = s_cfrc_int + bid * 6;
+            g_qbias[df] = cd[0] * cf[0] + cd[1] * cf[1] + cd[2] * cf[2] + cd[3] * cf[3] + cd[4] * cf[4] + cd[5] * cf[5];
+        }}
+    }}
+}}
+"""
+    return _compile_topo_kernel(
+        device,
+        runtime,
+        (device.ordinal, "ccr_w32", has_comvel, flg_acc, has_world, has_comvel_root, flg_ext, has_qfrc_bias),
+        kernel_name,
+        src,
+    )
+
+
+def _compile_fused_comvel_cacc_rne_1tpw(
+    device,
+    runtime,
+    has_world: bool,
+    has_comvel_root: bool,
+    flg_ext: bool,
+    has_qfrc_bias: bool,
+    wpw: int,
+    n_waves: int = 1,
+) -> int | None:
+    kernel_name = f"hip_ccr_1tpw3_{int(has_world)}_{int(has_comvel_root)}_{int(flg_ext)}_{int(has_qfrc_bias)}_w{wpw}_nw{n_waves}"
+    blk_threads = 32 * n_waves
+    src = f"""#include <hip/hip_runtime.h>
+#include <stdint.h>
+
+struct ComvelCaccRneArgs {{
+    int nworld, ntopo, nbody, nv, jt_free, jt_ball, grav_len, pad0;
+    int s0_qvel, s0_qacc, s0_cdof, s0_cdofdot, s0_cvel, s0_cacc, s0_cinert, s0_cfrcext, s0_cfrcint, s0_qbias;
+    uint64_t topo_tbl, body_parentid, body_jntnum, body_jntadr, body_dofnum, body_dofadr, body_subtreenum, jnt_type, dof_bodyid;
+    uint64_t qvel_in, qacc_in, cdof_in, cdof_dot_io, gravity_in, cinert_in, cfrc_ext_in, cvel_io, cacc_out, cfrc_int_out, qfrc_bias_out;
+}};
+
+__device__ __forceinline__ void _ccr1_mcross(
+    float u0, float u1, float u2, float u3, float u4, float u5,
+    float v0, float v1, float v2, float v3, float v4, float v5,
+    float &o0, float &o1, float &o2, float &o3, float &o4, float &o5
+) {{
+    o0 = u1 * v2 - u2 * v1;
+    o1 = u2 * v0 - u0 * v2;
+    o2 = u0 * v1 - u1 * v0;
+    o3 = (u4 * v2 - u5 * v1) + (u1 * v5 - u2 * v4);
+    o4 = (u5 * v0 - u3 * v2) + (u2 * v3 - u0 * v5);
+    o5 = (u3 * v1 - u4 * v0) + (u0 * v4 - u1 * v3);
+}}
+
+__device__ __forceinline__ void _ccr1_inert_vec(
+    const float* __restrict__ ci,
+    float v0, float v1, float v2, float v3, float v4, float v5,
+    float &o0, float &o1, float &o2, float &o3, float &o4, float &o5
+) {{
+    const float i0 = ci[0], i1 = ci[1], i2 = ci[2], i3 = ci[3], i4 = ci[4];
+    const float i5 = ci[5], i6 = ci[6], i7 = ci[7], i8 = ci[8], i9 = ci[9];
+    o0 = i0 * v0 + i3 * v1 + i4 * v2 - i8 * v4 + i7 * v5;
+    o1 = i3 * v0 + i1 * v1 + i5 * v2 + i8 * v3 - i6 * v5;
+    o2 = i4 * v0 + i5 * v1 + i2 * v2 - i7 * v3 + i6 * v4;
+    o3 = i8 * v1 - i7 * v2 + i9 * v3;
+    o4 = i6 * v2 - i8 * v0 + i9 * v4;
+    o5 = i7 * v0 - i6 * v1 + i9 * v5;
+}}
+
+extern "C" __launch_bounds__({blk_threads}) __global__ void {kernel_name}(ComvelCaccRneArgs a)
+{{
+    constexpr int WPW = {wpw};
+    constexpr int NWAVES = {n_waves};
+    const int wave = (NWAVES > 1) ? static_cast<int>(threadIdx.x >> 5) : 0;
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int base_w = static_cast<int>((blockIdx.x * static_cast<unsigned int>(NWAVES) + static_cast<unsigned int>(wave)) * WPW);
+    const int nw_here = (base_w < a.nworld) ? ((a.nworld - base_w < WPW) ? (a.nworld - base_w) : WPW) : 0;
+    if (nw_here <= 0) return;
+
+    const int nbody = a.nbody;
+    const int nv = a.nv;
+    const int cdof_n = nv * 6;
+    const int body6 = nbody * 6;
+    const int wave_cdof = WPW * cdof_n;
+    const int wave_body6 = WPW * body6;
+    const int wave_qvel = WPW * nv;
+    const int wave_floats = wave_cdof + wave_body6 * 2 + wave_qvel;
+
+    extern __shared__ float smem[];
+    float* __restrict__ s_cdof = smem + wave * wave_floats;
+    float* __restrict__ s_cvel = s_cdof + wave_cdof;
+    float* __restrict__ s_cacc = s_cvel + wave_body6;
+    float* __restrict__ s_qvel = s_cacc + wave_body6;
+
+    const float* __restrict__ g_cdof = reinterpret_cast<const float*>(a.cdof_in) + static_cast<size_t>(base_w) * static_cast<size_t>(a.s0_cdof);
+    const float* __restrict__ g_qvel = reinterpret_cast<const float*>(a.qvel_in) + static_cast<size_t>(base_w) * static_cast<size_t>(a.s0_qvel);
+    const int tot_cdof = nw_here * cdof_n;
+    const int tot_qvel = nw_here * nv;
+    for (int idx = lane; idx < tot_cdof; idx += 32) s_cdof[idx] = g_cdof[idx];
+    for (int idx = lane; idx < tot_qvel; idx += 32) s_qvel[idx] = g_qvel[idx];
+    __builtin_amdgcn_wave_barrier();
+
+    if (lane < nw_here) {{
+        const int w = base_w + lane;
+        float* __restrict__ l_cdof = s_cdof + lane * cdof_n;
+        float* __restrict__ l_cvel = s_cvel + lane * body6;
+        float* __restrict__ l_cacc = s_cacc + lane * body6;
+        float* __restrict__ l_qvel = s_qvel + lane * nv;
+        float* __restrict__ g_cdofdot_w = reinterpret_cast<float*>(a.cdof_dot_io) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cdofdot);
+        float* __restrict__ g_cvel_w = reinterpret_cast<float*>(a.cvel_io) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cvel);
+        float* __restrict__ g_cacc_w = reinterpret_cast<float*>(a.cacc_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cacc);
+
+        if constexpr ({1 if has_comvel_root else 0}) {{
+            for (int k = 0; k < 6; ++k) l_cvel[k] = 0.0f;
+        }} else {{
+            for (int k = 0; k < 6; ++k) l_cvel[k] = g_cvel_w[k];
+        }}
+        if constexpr ({1 if has_world else 0}) {{
+            const float* __restrict__ grav = reinterpret_cast<const float*>(a.gravity_in) + ((a.grav_len > 1) ? (w % a.grav_len) : 0) * 3;
+            l_cacc[0] = 0.0f; l_cacc[1] = 0.0f; l_cacc[2] = 0.0f;
+            l_cacc[3] = -grav[0]; l_cacc[4] = -grav[1]; l_cacc[5] = -grav[2];
+        }} else {{
+            for (int k = 0; k < 6; ++k) l_cacc[k] = g_cacc_w[k];
+        }}
+
+        const int* __restrict__ topo_bodies = reinterpret_cast<const int*>(a.topo_tbl);
+        const int* __restrict__ body_parentid = reinterpret_cast<const int*>(a.body_parentid);
+        const int* __restrict__ body_jntnum = reinterpret_cast<const int*>(a.body_jntnum);
+        const int* __restrict__ body_jntadr = reinterpret_cast<const int*>(a.body_jntadr);
+        const int* __restrict__ body_dofadr = reinterpret_cast<const int*>(a.body_dofadr);
+        const int* __restrict__ jnt_type = reinterpret_cast<const int*>(a.jnt_type);
+
+        for (int t = 0; t < a.ntopo; ++t) {{
+            const int bodyid = topo_bodies[t];
+            const int pid = body_parentid[bodyid];
+            const float* __restrict__ pcv = l_cvel + pid * 6;
+            const float* __restrict__ pca = l_cacc + pid * 6;
+            float cv0 = pcv[0], cv1 = pcv[1], cv2 = pcv[2], cv3 = pcv[3], cv4 = pcv[4], cv5 = pcv[5];
+            float ca0 = pca[0], ca1 = pca[1], ca2 = pca[2], ca3 = pca[3], ca4 = pca[4], ca5 = pca[5];
+            int dofid = body_dofadr[bodyid];
+            const int jntid = body_jntadr[bodyid];
+            const int jntnum = body_jntnum[bodyid];
+            for (int j = jntid; j < jntid + jntnum; ++j) {{
+                const int jt = jnt_type[j];
+                if (jt == a.jt_free) {{
+                    for (int k = 0; k < 3; ++k) {{
+                        const float qv = l_qvel[dofid + k];
+                        const float* __restrict__ cd = l_cdof + (dofid + k) * 6;
+                        cv0 += cd[0] * qv; cv1 += cd[1] * qv; cv2 += cd[2] * qv;
+                        cv3 += cd[3] * qv; cv4 += cd[4] * qv; cv5 += cd[5] * qv;
+                        float* __restrict__ cdd = g_cdofdot_w + (dofid + k) * 6;
+                        cdd[0] = 0.0f; cdd[1] = 0.0f; cdd[2] = 0.0f;
+                        cdd[3] = 0.0f; cdd[4] = 0.0f; cdd[5] = 0.0f;
+                    }}
+                    float nv0 = cv0, nv1 = cv1, nv2 = cv2, nv3 = cv3, nv4 = cv4, nv5 = cv5;
+                    for (int k = 3; k < 6; ++k) {{
+                        const float qv = l_qvel[dofid + k];
+                        const float* __restrict__ cd = l_cdof + (dofid + k) * 6;
+                        float o0, o1, o2, o3, o4, o5;
+                        _ccr1_mcross(cv0, cv1, cv2, cv3, cv4, cv5, cd[0], cd[1], cd[2], cd[3], cd[4], cd[5], o0, o1, o2, o3, o4, o5);
+                        float* __restrict__ cdd = g_cdofdot_w + (dofid + k) * 6;
+                        cdd[0] = o0; cdd[1] = o1; cdd[2] = o2; cdd[3] = o3; cdd[4] = o4; cdd[5] = o5;
+                        ca0 += o0 * qv; ca1 += o1 * qv; ca2 += o2 * qv;
+                        ca3 += o3 * qv; ca4 += o4 * qv; ca5 += o5 * qv;
+                        nv0 += cd[0] * qv; nv1 += cd[1] * qv; nv2 += cd[2] * qv;
+                        nv3 += cd[3] * qv; nv4 += cd[4] * qv; nv5 += cd[5] * qv;
+                    }}
+                    cv0 = nv0; cv1 = nv1; cv2 = nv2; cv3 = nv3; cv4 = nv4; cv5 = nv5;
+                    dofid += 6;
+                }} else if (jt == a.jt_ball) {{
+                    float nv0 = cv0, nv1 = cv1, nv2 = cv2, nv3 = cv3, nv4 = cv4, nv5 = cv5;
+                    for (int k = 0; k < 3; ++k) {{
+                        const float qv = l_qvel[dofid + k];
+                        const float* __restrict__ cd = l_cdof + (dofid + k) * 6;
+                        float o0, o1, o2, o3, o4, o5;
+                        _ccr1_mcross(cv0, cv1, cv2, cv3, cv4, cv5, cd[0], cd[1], cd[2], cd[3], cd[4], cd[5], o0, o1, o2, o3, o4, o5);
+                        float* __restrict__ cdd = g_cdofdot_w + (dofid + k) * 6;
+                        cdd[0] = o0; cdd[1] = o1; cdd[2] = o2; cdd[3] = o3; cdd[4] = o4; cdd[5] = o5;
+                        ca0 += o0 * qv; ca1 += o1 * qv; ca2 += o2 * qv;
+                        ca3 += o3 * qv; ca4 += o4 * qv; ca5 += o5 * qv;
+                        nv0 += cd[0] * qv; nv1 += cd[1] * qv; nv2 += cd[2] * qv;
+                        nv3 += cd[3] * qv; nv4 += cd[4] * qv; nv5 += cd[5] * qv;
+                    }}
+                    cv0 = nv0; cv1 = nv1; cv2 = nv2; cv3 = nv3; cv4 = nv4; cv5 = nv5;
+                    dofid += 3;
+                }} else {{
+                    const float qv = l_qvel[dofid];
+                    const float* __restrict__ cd = l_cdof + dofid * 6;
+                    float o0, o1, o2, o3, o4, o5;
+                    _ccr1_mcross(cv0, cv1, cv2, cv3, cv4, cv5, cd[0], cd[1], cd[2], cd[3], cd[4], cd[5], o0, o1, o2, o3, o4, o5);
+                    float* __restrict__ cdd = g_cdofdot_w + dofid * 6;
+                    cdd[0] = o0; cdd[1] = o1; cdd[2] = o2; cdd[3] = o3; cdd[4] = o4; cdd[5] = o5;
+                    ca0 += o0 * qv; ca1 += o1 * qv; ca2 += o2 * qv;
+                    ca3 += o3 * qv; ca4 += o4 * qv; ca5 += o5 * qv;
+                    cv0 += cd[0] * qv; cv1 += cd[1] * qv; cv2 += cd[2] * qv;
+                    cv3 += cd[3] * qv; cv4 += cd[4] * qv; cv5 += cd[5] * qv;
+                    dofid += 1;
+                }}
+            }}
+            float* __restrict__ cvo = l_cvel + bodyid * 6;
+            cvo[0] = cv0; cvo[1] = cv1; cvo[2] = cv2; cvo[3] = cv3; cvo[4] = cv4; cvo[5] = cv5;
+            float* __restrict__ cao = l_cacc + bodyid * 6;
+            cao[0] = ca0; cao[1] = ca1; cao[2] = ca2; cao[3] = ca3; cao[4] = ca4; cao[5] = ca5;
+        }}
+    }}
+    __builtin_amdgcn_wave_barrier();
+
+    // Coalesced writeback of cvel and cacc (cdof_dot written directly above)
+    float* __restrict__ g_cvel = reinterpret_cast<float*>(a.cvel_io) + static_cast<size_t>(base_w) * static_cast<size_t>(a.s0_cvel);
+    float* __restrict__ g_cacc = reinterpret_cast<float*>(a.cacc_out) + static_cast<size_t>(base_w) * static_cast<size_t>(a.s0_cacc);
+    const int tot_body6 = nw_here * body6;
+    for (int idx = lane; idx < tot_body6; idx += 32) {{
+        g_cvel[idx] = s_cvel[idx];
+        g_cacc[idx] = s_cacc[idx];
+    }}
+    __builtin_amdgcn_wave_barrier();
+
+    if (lane < nw_here) {{
+        const int w = base_w + lane;
+        float* __restrict__ l_cdof = s_cdof + lane * cdof_n;
+        float* __restrict__ l_cvel = s_cvel + lane * body6;
+        float* __restrict__ l_cacc = s_cacc + lane * body6;
+        float* __restrict__ l_qbias = s_qvel + lane * nv;
+        const float* __restrict__ g_cinert = reinterpret_cast<const float*>(a.cinert_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cinert);
+        const float* __restrict__ g_cfrcext = ({("reinterpret_cast<const float*>(a.cfrc_ext_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cfrcext)" if flg_ext else "nullptr")});
+
+        // _cfrc into l_cacc
+        for (int k = 0; k < 6; ++k) l_cacc[k] = 0.0f;
+        for (int b = 1; b < nbody; ++b) {{
+            const float* __restrict__ ci = g_cinert + b * 10;
+            const float* __restrict__ ca = l_cacc + b * 6;
+            const float* __restrict__ cv = l_cvel + b * 6;
+            float f0, f1, f2, f3, f4, f5;
+            _ccr1_inert_vec(ci, ca[0], ca[1], ca[2], ca[3], ca[4], ca[5], f0, f1, f2, f3, f4, f5);
+            float iv0, iv1, iv2, iv3, iv4, iv5;
+            _ccr1_inert_vec(ci, cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], iv0, iv1, iv2, iv3, iv4, iv5);
+            const float v0 = cv[0], v1 = cv[1], v2 = cv[2], v3 = cv[3], v4 = cv[4], v5 = cv[5];
+            f0 += (v1 * iv2 - v2 * iv1) + (v4 * iv5 - v5 * iv4);
+            f1 += (v2 * iv0 - v0 * iv2) + (v5 * iv3 - v3 * iv5);
+            f2 += (v0 * iv1 - v1 * iv0) + (v3 * iv4 - v4 * iv3);
+            f3 += (v1 * iv5 - v2 * iv4);
+            f4 += (v2 * iv3 - v0 * iv5);
+            f5 += (v0 * iv4 - v1 * iv3);
+            if constexpr ({1 if flg_ext else 0}) {{
+                const float* __restrict__ ext = g_cfrcext + b * 6;
+                f0 -= ext[0]; f1 -= ext[1]; f2 -= ext[2]; f3 -= ext[3]; f4 -= ext[4]; f5 -= ext[5];
+            }}
+            float* __restrict__ cb = l_cacc + b * 6;
+            cb[0] = f0; cb[1] = f1; cb[2] = f2; cb[3] = f3; cb[4] = f4; cb[5] = f5;
+        }}
+        // _cfrc_subtree + _cfrc_world into l_cvel
+        const int* __restrict__ body_subtreenum = reinterpret_cast<const int*>(a.body_subtreenum);
+        for (int b = 0; b < nbody; ++b) {{
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f;
+            const int j0 = (b == 0) ? 1 : b;
+            const int j1 = (b == 0) ? nbody : (b + body_subtreenum[b]);
+            for (int j = j0; j < j1; ++j) {{
+                const float* __restrict__ cb = l_cacc + j * 6;
+                s0 += cb[0]; s1 += cb[1]; s2 += cb[2]; s3 += cb[3]; s4 += cb[4]; s5 += cb[5];
+            }}
+            float* __restrict__ co = l_cvel + b * 6;
+            co[0] = s0; co[1] = s1; co[2] = s2; co[3] = s3; co[4] = s4; co[5] = s5;
+        }}
+        if constexpr ({1 if has_qfrc_bias else 0}) {{
+            const int* __restrict__ dof_bodyid = reinterpret_cast<const int*>(a.dof_bodyid);
+            for (int df = 0; df < nv; ++df) {{
+                const int bid = dof_bodyid[df];
+                const float* __restrict__ cd = l_cdof + df * 6;
+                const float* __restrict__ cf = l_cvel + bid * 6;
+                l_qbias[df] = cd[0] * cf[0] + cd[1] * cf[1] + cd[2] * cf[2] + cd[3] * cf[3] + cd[4] * cf[4] + cd[5] * cf[5];
+            }}
+        }}
+    }}
+    __builtin_amdgcn_wave_barrier();
+
+    // Coalesced writeback of cfrc_int and qfrc_bias
+    float* __restrict__ g_cfrcint = reinterpret_cast<float*>(a.cfrc_int_out) + static_cast<size_t>(base_w) * static_cast<size_t>(a.s0_cfrcint);
+    for (int idx = lane; idx < tot_body6; idx += 32) g_cfrcint[idx] = s_cvel[idx];
+    if constexpr ({1 if has_qfrc_bias else 0}) {{
+        float* __restrict__ g_qbias = reinterpret_cast<float*>(a.qfrc_bias_out) + static_cast<size_t>(base_w) * static_cast<size_t>(a.s0_qbias);
+        for (int idx = lane; idx < tot_qvel; idx += 32) g_qbias[idx] = s_qvel[idx];
+    }}
+}}
+"""
+    return _compile_topo_kernel(
+        device,
+        runtime,
+        (device.ordinal, "ccr_1tpw3", has_world, has_comvel_root, flg_ext, has_qfrc_bias, wpw, n_waves),
+        kernel_name,
+        src,
+    )
+
+
+def _compile_fused_comvel_cacc_wpw16(
+    device,
+    runtime,
+    has_world: bool,
+    has_comvel_root: bool,
+) -> int | None:
+    kernel_name = f"hip_comvel_cacc_w16_{int(has_world)}_{int(has_comvel_root)}"
+    src = f"""#include <hip/hip_runtime.h>
+#include <stdint.h>
+
+struct ComvelCaccRneArgs {{
+    int nworld, ntopo, nbody, nv, jt_free, jt_ball, grav_len, pad0;
+    int s0_qvel, s0_qacc, s0_cdof, s0_cdofdot, s0_cvel, s0_cacc, s0_cinert, s0_cfrcext, s0_cfrcint, s0_qbias;
+    uint64_t topo_tbl, body_parentid, body_jntnum, body_jntadr, body_dofnum, body_dofadr, body_subtreenum, jnt_type, dof_bodyid;
+    uint64_t qvel_in, qacc_in, cdof_in, cdof_dot_io, gravity_in, cinert_in, cfrc_ext_in, cvel_io, cacc_out, cfrc_int_out, qfrc_bias_out;
+}};
+
+__device__ __forceinline__ void _cc16_mcross(
+    float u0, float u1, float u2, float u3, float u4, float u5,
+    float v0, float v1, float v2, float v3, float v4, float v5,
+    float &o0, float &o1, float &o2, float &o3, float &o4, float &o5
+) {{
+    o0 = u1 * v2 - u2 * v1;
+    o1 = u2 * v0 - u0 * v2;
+    o2 = u0 * v1 - u1 * v0;
+    o3 = (u4 * v2 - u5 * v1) + (u1 * v5 - u2 * v4);
+    o4 = (u5 * v0 - u3 * v2) + (u2 * v3 - u0 * v5);
+    o5 = (u3 * v1 - u4 * v0) + (u0 * v4 - u1 * v3);
+}}
+
+extern "C" __launch_bounds__(64) __global__ void {kernel_name}(ComvelCaccRneArgs a)
+{{
+    constexpr int WPW = 16;
+    const int wave = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int base_w = static_cast<int>((blockIdx.x * 2u + static_cast<unsigned int>(wave)) * WPW);
+    const int nw_here = (base_w < a.nworld) ? ((a.nworld - base_w < WPW) ? (a.nworld - base_w) : WPW) : 0;
+    if (nw_here <= 0) return;
+
+    const int nbody = a.nbody;
+    const int nv = a.nv;
+    const int cdof_n = nv * 6;
+    const int body6 = nbody * 6;
+    const int wave_cdof = WPW * cdof_n;
+    const int wave_body6 = WPW * body6;
+    const int wave_qvel = WPW * nv;
+    const int wave_floats = wave_cdof + wave_body6 * 2 + wave_qvel;
+
+    extern __shared__ float smem[];
+    float* __restrict__ s_cdof = smem + wave * wave_floats;
+    float* __restrict__ s_cvel = s_cdof + wave_cdof;
+    float* __restrict__ s_cacc = s_cvel + wave_body6;
+    float* __restrict__ s_qvel = s_cacc + wave_body6;
+
+    const float* __restrict__ g_cdof = reinterpret_cast<const float*>(a.cdof_in) + static_cast<size_t>(base_w) * static_cast<size_t>(a.s0_cdof);
+    const float* __restrict__ g_qvel = reinterpret_cast<const float*>(a.qvel_in) + static_cast<size_t>(base_w) * static_cast<size_t>(a.s0_qvel);
+    const int tot_cdof = nw_here * cdof_n;
+    const int tot_qvel = nw_here * nv;
+    for (int idx = lane; idx < tot_cdof; idx += 32) s_cdof[idx] = g_cdof[idx];
+    for (int idx = lane; idx < tot_qvel; idx += 32) s_qvel[idx] = g_qvel[idx];
+    __builtin_amdgcn_wave_barrier();
+
+    if (lane < nw_here) {{
+        const int w = base_w + lane;
+        float* __restrict__ l_cdof = s_cdof + lane * cdof_n;
+        float* __restrict__ l_cvel = s_cvel + lane * body6;
+        float* __restrict__ l_cacc = s_cacc + lane * body6;
+        float* __restrict__ l_qvel = s_qvel + lane * nv;
+
+        if constexpr ({1 if has_comvel_root else 0}) {{
+            for (int k = 0; k < 6; ++k) l_cvel[k] = 0.0f;
+        }} else {{
+            const float* __restrict__ g_cvel_w = reinterpret_cast<const float*>(a.cvel_io) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cvel);
+            for (int k = 0; k < 6; ++k) l_cvel[k] = g_cvel_w[k];
+        }}
+        if constexpr ({1 if has_world else 0}) {{
+            const float* __restrict__ grav = reinterpret_cast<const float*>(a.gravity_in) + ((a.grav_len > 1) ? (w % a.grav_len) : 0) * 3;
+            l_cacc[0] = 0.0f; l_cacc[1] = 0.0f; l_cacc[2] = 0.0f;
+            l_cacc[3] = -grav[0]; l_cacc[4] = -grav[1]; l_cacc[5] = -grav[2];
+        }} else {{
+            const float* __restrict__ g_cacc_w = reinterpret_cast<const float*>(a.cacc_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cacc);
+            for (int k = 0; k < 6; ++k) l_cacc[k] = g_cacc_w[k];
+        }}
+
+        const int* __restrict__ topo_bodies = reinterpret_cast<const int*>(a.topo_tbl);
+        const int* __restrict__ body_parentid = reinterpret_cast<const int*>(a.body_parentid);
+        const int* __restrict__ body_jntnum = reinterpret_cast<const int*>(a.body_jntnum);
+        const int* __restrict__ body_jntadr = reinterpret_cast<const int*>(a.body_jntadr);
+        const int* __restrict__ body_dofadr = reinterpret_cast<const int*>(a.body_dofadr);
+        const int* __restrict__ jnt_type = reinterpret_cast<const int*>(a.jnt_type);
+
+        for (int t = 0; t < a.ntopo; ++t) {{
+            const int bodyid = topo_bodies[t];
+            const int pid = body_parentid[bodyid];
+            const float* __restrict__ pcv = l_cvel + pid * 6;
+            const float* __restrict__ pca = l_cacc + pid * 6;
+            float cv0 = pcv[0], cv1 = pcv[1], cv2 = pcv[2], cv3 = pcv[3], cv4 = pcv[4], cv5 = pcv[5];
+            float ca0 = pca[0], ca1 = pca[1], ca2 = pca[2], ca3 = pca[3], ca4 = pca[4], ca5 = pca[5];
+            int dofid = body_dofadr[bodyid];
+            const int jntid = body_jntadr[bodyid];
+            const int jntnum = body_jntnum[bodyid];
+            for (int j = jntid; j < jntid + jntnum; ++j) {{
+                const int jt = jnt_type[j];
+                if (jt == a.jt_free) {{
+                    for (int k = 0; k < 3; ++k) {{
+                        const float qv = l_qvel[dofid + k];
+                        float* __restrict__ cd = l_cdof + (dofid + k) * 6;
+                        const float d0 = cd[0], d1 = cd[1], d2 = cd[2], d3 = cd[3], d4 = cd[4], d5 = cd[5];
+                        cv0 += d0 * qv; cv1 += d1 * qv; cv2 += d2 * qv;
+                        cv3 += d3 * qv; cv4 += d4 * qv; cv5 += d5 * qv;
+                        cd[0] = 0.0f; cd[1] = 0.0f; cd[2] = 0.0f;
+                        cd[3] = 0.0f; cd[4] = 0.0f; cd[5] = 0.0f;
+                    }}
+                    float nv0 = cv0, nv1 = cv1, nv2 = cv2, nv3 = cv3, nv4 = cv4, nv5 = cv5;
+                    for (int k = 3; k < 6; ++k) {{
+                        const float qv = l_qvel[dofid + k];
+                        float* __restrict__ cd = l_cdof + (dofid + k) * 6;
+                        const float d0 = cd[0], d1 = cd[1], d2 = cd[2], d3 = cd[3], d4 = cd[4], d5 = cd[5];
+                        float o0, o1, o2, o3, o4, o5;
+                        _cc16_mcross(cv0, cv1, cv2, cv3, cv4, cv5, d0, d1, d2, d3, d4, d5, o0, o1, o2, o3, o4, o5);
+                        cd[0] = o0; cd[1] = o1; cd[2] = o2; cd[3] = o3; cd[4] = o4; cd[5] = o5;
+                        ca0 += o0 * qv; ca1 += o1 * qv; ca2 += o2 * qv;
+                        ca3 += o3 * qv; ca4 += o4 * qv; ca5 += o5 * qv;
+                        nv0 += d0 * qv; nv1 += d1 * qv; nv2 += d2 * qv;
+                        nv3 += d3 * qv; nv4 += d4 * qv; nv5 += d5 * qv;
+                    }}
+                    cv0 = nv0; cv1 = nv1; cv2 = nv2; cv3 = nv3; cv4 = nv4; cv5 = nv5;
+                    dofid += 6;
+                }} else if (jt == a.jt_ball) {{
+                    float nv0 = cv0, nv1 = cv1, nv2 = cv2, nv3 = cv3, nv4 = cv4, nv5 = cv5;
+                    for (int k = 0; k < 3; ++k) {{
+                        const float qv = l_qvel[dofid + k];
+                        float* __restrict__ cd = l_cdof + (dofid + k) * 6;
+                        const float d0 = cd[0], d1 = cd[1], d2 = cd[2], d3 = cd[3], d4 = cd[4], d5 = cd[5];
+                        float o0, o1, o2, o3, o4, o5;
+                        _cc16_mcross(cv0, cv1, cv2, cv3, cv4, cv5, d0, d1, d2, d3, d4, d5, o0, o1, o2, o3, o4, o5);
+                        cd[0] = o0; cd[1] = o1; cd[2] = o2; cd[3] = o3; cd[4] = o4; cd[5] = o5;
+                        ca0 += o0 * qv; ca1 += o1 * qv; ca2 += o2 * qv;
+                        ca3 += o3 * qv; ca4 += o4 * qv; ca5 += o5 * qv;
+                        nv0 += d0 * qv; nv1 += d1 * qv; nv2 += d2 * qv;
+                        nv3 += d3 * qv; nv4 += d4 * qv; nv5 += d5 * qv;
+                    }}
+                    cv0 = nv0; cv1 = nv1; cv2 = nv2; cv3 = nv3; cv4 = nv4; cv5 = nv5;
+                    dofid += 3;
+                }} else {{
+                    const float qv = l_qvel[dofid];
+                    float* __restrict__ cd = l_cdof + dofid * 6;
+                    const float d0 = cd[0], d1 = cd[1], d2 = cd[2], d3 = cd[3], d4 = cd[4], d5 = cd[5];
+                    float o0, o1, o2, o3, o4, o5;
+                    _cc16_mcross(cv0, cv1, cv2, cv3, cv4, cv5, d0, d1, d2, d3, d4, d5, o0, o1, o2, o3, o4, o5);
+                    cd[0] = o0; cd[1] = o1; cd[2] = o2; cd[3] = o3; cd[4] = o4; cd[5] = o5;
+                    ca0 += o0 * qv; ca1 += o1 * qv; ca2 += o2 * qv;
+                    ca3 += o3 * qv; ca4 += o4 * qv; ca5 += o5 * qv;
+                    cv0 += d0 * qv; cv1 += d1 * qv; cv2 += d2 * qv;
+                    cv3 += d3 * qv; cv4 += d4 * qv; cv5 += d5 * qv;
+                    dofid += 1;
+                }}
+            }}
+            float* __restrict__ cvo = l_cvel + bodyid * 6;
+            cvo[0] = cv0; cvo[1] = cv1; cvo[2] = cv2; cvo[3] = cv3; cvo[4] = cv4; cvo[5] = cv5;
+            float* __restrict__ cao = l_cacc + bodyid * 6;
+            cao[0] = ca0; cao[1] = ca1; cao[2] = ca2; cao[3] = ca3; cao[4] = ca4; cao[5] = ca5;
+        }}
+    }}
+    __builtin_amdgcn_wave_barrier();
+
+    // 100% coalesced writeback of cdof_dot (in s_cdof), cvel, and cacc
+    float* __restrict__ g_cdofdot = reinterpret_cast<float*>(a.cdof_dot_io) + static_cast<size_t>(base_w) * static_cast<size_t>(a.s0_cdofdot);
+    for (int idx = lane; idx < tot_cdof; idx += 32) g_cdofdot[idx] = s_cdof[idx];
+    float* __restrict__ g_cvel = reinterpret_cast<float*>(a.cvel_io) + static_cast<size_t>(base_w) * static_cast<size_t>(a.s0_cvel);
+    float* __restrict__ g_cacc = reinterpret_cast<float*>(a.cacc_out) + static_cast<size_t>(base_w) * static_cast<size_t>(a.s0_cacc);
+    const int tot_body6 = nw_here * body6;
+    for (int idx = lane; idx < tot_body6; idx += 32) {{
+        g_cvel[idx] = s_cvel[idx];
+        g_cacc[idx] = s_cacc[idx];
+    }}
+}}
+"""
+    return _compile_topo_kernel(
+        device,
+        runtime,
+        (device.ordinal, "comvel_cacc_w16", has_world, has_comvel_root),
+        kernel_name,
+        src,
+    )
+
+
+def _plan_pass29_comvel_cacc_rne_fusion(
+    core,
+    device,
+    runtime,
+    parent_graph: int,
+    ok_ret: int,
+) -> int:
+    """Pass 29: Fuse ([com_vel] + cacc + rne_cfrc + rne_cfrc_subtree + rne_cfrc_world [+ _qfrc_bias]) into 1 kernel."""
+    if not parent_graph or os.environ.get("WARP_HIP_COMVEL_RNE_FUSION", "1") == "0":
+        return 0
+
+    nodes = _get_graph_nodes(core, parent_graph)
+    edges = _get_graph_edges(core, parent_graph)
+    if not nodes or edges is None:
+        return 0
+    fwd, rev = _build_adj(edges)
+    kernels: dict[int, _KernelNodeInfo] = {}
+    for n in nodes:
+        ki, _ = _inspect_kernel_node(core, n)
+        if ki is not None:
+            kernels[n] = ki
+
+    _TR = (_NODE_TYPE_EMPTY, _NODE_TYPE_EVENT_RECORD)
+
+    def _next_kernel(node: int, max_hops: int = 8) -> _KernelNodeInfo | None:
+        cur = node
+        visited = {cur}
+        for _ in range(max_hops):
+            succs = fwd.get(cur, ())
+            if len(succs) != 1:
+                return None
+            nxt = succs[0]
+            if nxt in visited or len(rev.get(nxt, ())) != 1:
+                return None
+            visited.add(nxt)
+            if nxt in kernels:
+                return kernels[nxt]
+            if int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(nxt))) in _TR:
+                cur = nxt
+                continue
+            return None
+        return None
+
+    def _prev_kernel(node: int, max_hops: int = 8) -> _KernelNodeInfo | None:
+        cur = node
+        visited = {cur}
+        for _ in range(max_hops):
+            preds = rev.get(cur, ())
+            if len(preds) != 1:
+                return None
+            prv = preds[0]
+            if prv in visited or len(fwd.get(prv, ())) != 1:
+                return None
+            visited.add(prv)
+            if prv in kernels:
+                return kernels[prv]
+            if int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(prv))) in _TR:
+                cur = prv
+                continue
+            return None
+        return None
+
+    import struct as _st29  # noqa: PLC0415
+    import numpy as _np29  # noqa: PLC0415
+
+    written_ptrs29: set[int] = set()
+    for _ki in kernels.values():
+        _rw = _RW_REGISTRY.get(_ki.func)
+        if _rw is not None:
+            for _wi in _rw[1]:
+                _wd = _read_array_desc(_ki.kernel_params, _wi)
+                if _wd is not None and _wd.data:
+                    written_ptrs29.add(int(_wd.data))
+
+    def _extract_shared_topo(bstart_d, branches_d, nbranch_i: int, nbody_i: int) -> tuple[list[int], list[int]] | None:
+        if nbranch_i < 1 or nbranch_i > 64 or nbody_i <= 1 or nbody_i > 64:
+            return None
+        if int(bstart_d.data) in written_ptrs29 or int(branches_d.data) in written_ptrs29:
+            return None
+        if bstart_d.strides[0] != 4 or branches_d.strides[0] != 4:
+            return None
+        if int(bstart_d.shape[0]) < nbranch_i + 1:
+            return None
+        raw_st = _hip_memcpy_d2h(int(bstart_d.data), (nbranch_i + 1) * 4)
+        if raw_st is None or len(raw_st) != (nbranch_i + 1) * 4:
+            return None
+        starts = _st29.unpack(f"<{nbranch_i + 1}i", raw_st)
+        total_len = starts[nbranch_i]
+        if total_len <= 0 or total_len > int(branches_d.shape[0]) or total_len > 2048:
+            return None
+        raw_br = _hip_memcpy_d2h(int(branches_d.data), total_len * 4)
+        if raw_br is None or len(raw_br) != total_len * 4:
+            return None
+        branches = _st29.unpack(f"<{total_len}i", raw_br)
+        topo_b: list[int] = []
+        topo_p: list[int] = []
+        pmap: dict[int, int] = {}
+        for b in range(nbranch_i):
+            st, en = starts[b], starts[b + 1]
+            if st < 0 or en < st or en > total_len:
+                return None
+            for k in range(st, en):
+                bid = branches[k]
+                if bid <= 0 or bid >= nbody_i:
+                    return None
+                par = 0 if k == st else branches[k - 1]
+                if bid in pmap:
+                    if pmap[bid] != par:
+                        return None
+                else:
+                    pmap[bid] = par
+                    topo_b.append(bid)
+                    topo_p.append(par)
+        if not topo_b or len(topo_b) > 64:
+            return None
+        return topo_b, topo_p
+
+    fused = 0
+    used_nodes: set[int] = set()
+    device_ordinal = device.ordinal
+
+    for ca_node, ca_info in kernels.items():
+        if ca_node in used_nodes or ca_info.meta is None or ca_info.meta.role != "cacc_branch":
+            continue
+        cb = _read_launch_bounds(ca_info.kernel_params, 2)
+        if cb is None:
+            continue
+        nworld, nbranch = int(cb.shape[0]), int(cb.shape[1])
+        if nworld < 256 or nbranch < 1:
+            continue
+
+        # Follow chain: cacc_branch -> rne_cfrc -> rne_cfrc_subtree -> rne_cfrc_world [-> _qfrc_bias]
+        c_info = _next_kernel(ca_node)
+        if c_info is None or c_info.node in used_nodes or c_info.meta is None or c_info.meta.role != "rne_cfrc":
+            continue
+        s_info = _next_kernel(c_info.node)
+        if s_info is None or s_info.node in used_nodes or s_info.meta is None or s_info.meta.role != "rne_cfrc_subtree":
+            continue
+        w_info = _next_kernel(s_info.node)
+        if w_info is None or w_info.node in used_nodes or w_info.meta is None or w_info.meta.role != "rne_cfrc_world":
+            continue
+
+        # Read cacc_branch params
+        bpar = _read_array_desc(ca_info.kernel_params, 0)
+        bdnum = _read_array_desc(ca_info.kernel_params, 1)
+        bdadr = _read_array_desc(ca_info.kernel_params, 2)
+        bbr = _read_array_desc(ca_info.kernel_params, 3)
+        bbst = _read_array_desc(ca_info.kernel_params, 4)
+        qvel = _read_array_desc(ca_info.kernel_params, 5)
+        qacc = _read_array_desc(ca_info.kernel_params, 6)
+        cdof = _read_array_desc(ca_info.kernel_params, 7)
+        cdofdot = _read_array_desc(ca_info.kernel_params, 8)
+        flg_acc_addr = _read_param_ptr(ca_info.kernel_params, 1 + 9)
+        cacc = _read_array_desc(ca_info.kernel_params, 10)
+        if not flg_acc_addr or any(d is None or not d.data for d in (bpar, bdnum, bdadr, bbr, bbst, qvel, qacc, cdof, cdofdot, cacc)):
+            continue
+        flg_acc = bool(ctypes.c_uint8.from_address(flg_acc_addr).value)
+        nbody = int(cacc.shape[1])
+        nv = int(qvel.shape[1])
+        if nbody <= 1 or nbody > 64 or nv <= 0 or nv > 64:
+            continue
+        if any(d.strides[0] != 4 for d in (bpar, bdnum, bdadr)):
+            continue
+        if any(d.strides[1] != 4 for d in (qvel, qacc)) or any(d.strides[1] != 24 for d in (cdof, cdofdot, cacc)):
+            continue
+        if (
+            int(qvel.strides[0]) != nv * 4
+            or int(qacc.strides[0]) != nv * 4
+            or int(cdof.strides[0]) != nv * 24
+            or int(cdofdot.strides[0]) != nv * 24
+            or int(cacc.strides[0]) != nbody * 24
+        ):
+            continue
+
+        # Validate rne_cfrc -> rne_cfrc_subtree -> rne_cfrc_world
+        c_meta = c_info.meta.info
+        s_meta = s_info.meta.info
+        w_meta = w_info.meta.info
+        if c_meta.get("in_indices") != [0, 1, 2, 3] or c_meta.get("out_idx") != 5:
+            continue
+        c_bounds = _read_launch_bounds(c_info.kernel_params, 2)
+        s_bounds = _read_launch_bounds(s_info.kernel_params, 2)
+        w_bounds = _read_launch_bounds(w_info.kernel_params, 1)
+        if c_bounds is None or s_bounds is None or w_bounds is None:
+            continue
+        if (
+            int(c_bounds.shape[0]) != nworld or int(c_bounds.shape[1]) != nbody
+            or int(s_bounds.shape[0]) != nworld or int(s_bounds.shape[1]) != nbody
+            or int(w_bounds.shape[0]) != nworld
+        ):
+            continue
+        cinert = _read_array_desc(c_info.kernel_params, 0)
+        cvel_rne = _read_array_desc(c_info.kernel_params, 1)
+        cacc_rne = _read_array_desc(c_info.kernel_params, 2)
+        cfrcext = _read_array_desc(c_info.kernel_params, 3)
+        flg_ext_addr = _read_param_ptr(c_info.kernel_params, 1 + 4)
+        c_out = _read_array_desc(c_info.kernel_params, 5)
+        s_sub = _read_array_desc(s_info.kernel_params, int(s_meta["subtreenum_idx"]))
+        s_in = _read_array_desc(s_info.kernel_params, int(s_meta["in_idx"]))
+        s_out = _read_array_desc(s_info.kernel_params, int(s_meta["out_idx"]))
+        w_sub = _read_array_desc(w_info.kernel_params, int(w_meta["subtreenum_idx"]))
+        w_in = _read_array_desc(w_info.kernel_params, int(w_meta["in_idx"]))
+        w_out = _read_array_desc(w_info.kernel_params, int(w_meta["out_idx"]))
+        w_nb_addr = _read_param_ptr(w_info.kernel_params, 1 + int(w_meta["nbody_idx"]))
+        if not flg_ext_addr or not w_nb_addr or int(ctypes.c_int32.from_address(w_nb_addr).value) != nbody:
+            continue
+        if any(d is None or not d.data for d in (cinert, cvel_rne, cacc_rne, cfrcext, c_out, s_sub, s_in, s_out, w_sub, w_in, w_out)):
+            continue
+        flg_ext = bool(ctypes.c_uint8.from_address(flg_ext_addr).value)
+        if (
+            int(cinert.strides[1]) != 40
+            or int(cvel_rne.strides[1]) != 24
+            or int(cacc_rne.strides[1]) != 24
+            or int(cfrcext.strides[1]) != 24
+            or int(s_out.strides[1]) != 24
+            or int(s_sub.strides[0]) != 4
+            or int(s_out.strides[0]) != nbody * 24
+            or int(cvel_rne.strides[0]) != nbody * 24
+        ):
+            continue
+        if (
+            cacc_rne.data != cacc.data
+            or _array_sig(c_out, 2) != _array_sig(s_in, 2)
+            or _array_sig(s_sub, 1) != _array_sig(w_sub, 1)
+            or _array_sig(s_out, 2) != _array_sig(w_in, 2)
+            or _array_sig(s_out, 2) != _array_sig(w_out, 2)
+        ):
+            continue
+
+        # Verify elided temporary c_out is not read by any other kernel in parent_graph
+        c_out_sp = _desc_byte_span(c_out, 2, 24)
+        if c_out_sp is None or c_out_sp[1] <= 0 or _has_local_provenance(device_ordinal, c_out, c_out_sp[1]) is None:
+            continue
+        c_out_live = False
+        for other_n, other_ki in kernels.items():
+            if other_n in (ca_node, c_info.node, s_info.node, w_info.node):
+                continue
+            rw = _RW_REGISTRY.get(other_ki.func)
+            if rw is None:
+                continue
+            for idx in rw[0]:
+                sp = _array_span_proven(device_ordinal, other_ki.kernel_params, idx)
+                if sp is not None and sp[1] > 0 and _ranges_overlap(c_out_sp[0], c_out_sp[1], sp[0], sp[1]):
+                    c_out_live = True
+                    break
+            if c_out_live:
+                break
+        if c_out_live:
+            continue
+
+        # Optional preceding _cacc_world
+        cw_info = _prev_kernel(ca_node)
+        has_world = False
+        w_grav = None
+        if cw_info is not None and cw_info.node not in used_nodes and cw_info.meta is not None and cw_info.meta.role == "cacc_world":
+            wb = _read_launch_bounds(cw_info.kernel_params, 1)
+            wg = _read_array_desc(cw_info.kernel_params, int(cw_info.meta.info["gravity_idx"]))
+            wo = _read_array_desc(cw_info.kernel_params, int(cw_info.meta.info["out_idx"]))
+            if (
+                wb is not None and int(wb.shape[0]) == nworld
+                and wg is not None and wg.data and int(wg.shape[0]) >= 1 and (int(wg.shape[0]) == 1 or wg.strides[0] == 12)
+                and wo is not None and wo.data == cacc.data
+            ):
+                has_world = True
+                w_grav = wg
+
+        # Optional following _qfrc_bias
+        qb_info = _next_kernel(w_info.node)
+        has_qfrc_bias = False
+        qb_dof_b = qb_out = None
+        if qb_info is not None and qb_info.node not in used_nodes and qb_info.func in _QFRC_BIAS_REGISTRY:
+            b_qb = _read_launch_bounds(qb_info.kernel_params, 2)
+            d_db = _read_array_desc(qb_info.kernel_params, 0)
+            d_cd = _read_array_desc(qb_info.kernel_params, 1)
+            d_cf = _read_array_desc(qb_info.kernel_params, 2)
+            d_qo = _read_array_desc(qb_info.kernel_params, 3)
+            if (
+                b_qb is not None
+                and int(b_qb.coord_mult) == 1
+                and int(b_qb.shape[0]) == nworld
+                and int(b_qb.shape[1]) == nv
+                and all(d is not None and d.data for d in (d_db, d_cd, d_cf, d_qo))
+                and d_db.strides[0] == 4
+                and d_qo.strides[1] == 4
+                and int(d_qo.strides[0]) == nv * 4
+                and d_cd.data == cdof.data
+                and _array_sig(d_cf, 2) == _array_sig(s_out, 2)
+            ):
+                has_qfrc_bias = True
+                qb_dof_b, qb_out = d_db, d_qo
+
+        # Extract shared tree topology
+        topo = _extract_shared_topo(bbst, bbr, nbranch, nbody)
+        if topo is None:
+            continue
+        topo_bodies, topo_parents = topo
+        if len(topo_bodies) != nbody - 1:
+            continue
+        d_map = {0: 0}
+        l_dict: dict[int, list[int]] = {}
+        for b_i, p_i in zip(topo_bodies, topo_parents):
+            d_b = d_map[p_i] + 1
+            d_map[b_i] = d_b
+            l_dict.setdefault(d_b, []).append(b_i)
+        nlv = max(l_dict.keys())
+        max_w = max(len(v) for v in l_dict.values())
+        if max_w > 32:
+            continue
+
+        # Try to find preceding _comvel_branch (+ optional _comvel_root), possibly separated by disjoint passive kernels
+        has_comvel = False
+        has_comvel_root = False
+        cv_info: _KernelNodeInfo | None = None
+        cvr_info: _KernelNodeInfo | None = None
+        cv_bjnum = cv_bjadr = cv_jtype = None
+        jt_free = jt_ball = 0
+        if not flg_acc and _COMVEL_BRANCH_REGISTRY:
+            cvel_sp = _desc_byte_span(cvel_rne, 2, 24)
+            cdofdot_sp = _desc_byte_span(cdofdot, 2, 24)
+            qvel_sp = _desc_byte_span(qvel, 2, 4)
+            cdof_sp = _desc_byte_span(cdof, 2, 24)
+            if all(sp is not None and sp[1] > 0 for sp in (cvel_sp, cdofdot_sp, qvel_sp, cdof_sp)):
+                anchor = cw_info.node if has_world else ca_node
+                cur = anchor
+                visited = {cur}
+                commute_ok = True
+                for _ in range(16):
+                    preds = rev.get(cur, ())
+                    if len(preds) != 1:
+                        break
+                    prv = preds[0]
+                    if prv in visited or len(fwd.get(prv, ())) != 1:
+                        break
+                    visited.add(prv)
+                    if prv in kernels:
+                        pki = kernels[prv]
+                        if prv not in used_nodes and pki.func in _COMVEL_BRANCH_REGISTRY:
+                            cm = _COMVEL_BRANCH_REGISTRY[pki.func]
+                            if not bool(cm["enable_sleep"]):
+                                cb_v = _read_launch_bounds(pki.kernel_params, 2)
+                                cds = [_read_array_desc(pki.kernel_params, i) for i in range(12)]
+                                if (
+                                    cb_v is not None
+                                    and int(cb_v.shape[0]) == nworld
+                                    and int(cb_v.shape[1]) == nbranch
+                                    and all(d is not None and d.data for d in (*cds[:9], *cds[10:12]))
+                                    and cds[2].data == bdadr.data
+                                    and cds[5].data == bbr.data
+                                    and cds[6].data == bbst.data
+                                    and cds[7].data == qvel.data
+                                    and cds[8].data == cdof.data
+                                    and cds[10].data == cvel_rne.data
+                                    and cds[11].data == cdofdot.data
+                                    and all(d.strides[0] == 4 for d in (cds[0], cds[1], cds[4]))
+                                ):
+                                    cv_info = pki
+                                    cv_bjnum, cv_bjadr, cv_jtype = cds[0], cds[1], cds[4]
+                                    jt_free, jt_ball = int(cm["jt_free"]), int(cm["jt_ball"])
+                                    has_comvel = True
+                                    r_cand = _prev_kernel(prv)
+                                    if r_cand is not None and r_cand.node not in used_nodes and r_cand.func in _COMVEL_ROOT_REGISTRY:
+                                        rb = _read_launch_bounds(r_cand.kernel_params, 2)
+                                        rcvel = _read_array_desc(r_cand.kernel_params, 0)
+                                        if rb is not None and int(rb.shape[0]) == nworld and int(rb.shape[1]) == 6 and rcvel is not None and rcvel.data == cvel_rne.data:
+                                            cvr_info = r_cand
+                                            has_comvel_root = True
+                            break
+                        # Intermediate kernel: must be provably disjoint from cvel/cdofdot (R/W) and qvel/cdof (W)
+                        rw = _RW_REGISTRY.get(pki.func)
+                        if rw is None:
+                            commute_ok = False
+                            break
+                        wr_set = set(rw[1])
+                        for idx in rw[0]:
+                            d_chk = _read_array_desc(pki.kernel_params, idx)
+                            if d_chk is not None and not d_chk.data:
+                                continue
+                            sp = _array_span_proven(device_ordinal, pki.kernel_params, idx)
+                            if sp is None:
+                                commute_ok = False
+                                break
+                            if sp[1] <= 0:
+                                continue
+                            if _ranges_overlap(sp[0], sp[1], cvel_sp[0], cvel_sp[1]) or _ranges_overlap(sp[0], sp[1], cdofdot_sp[0], cdofdot_sp[1]):
+                                commute_ok = False
+                                break
+                            if idx in wr_set and (
+                                _ranges_overlap(sp[0], sp[1], qvel_sp[0], qvel_sp[1])
+                                or _ranges_overlap(sp[0], sp[1], cdof_sp[0], cdof_sp[1])
+                            ):
+                                commute_ok = False
+                                break
+                        if not commute_ok:
+                            break
+                        cur = prv
+                        continue
+                    nt = int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(prv)))
+                    if nt in _TR:
+                        cur = prv
+                        continue
+                    if nt == _NODE_TYPE_MEMSET:
+                        mi = _get_hip_memset_node_info(prv)
+                        if mi is None:
+                            commute_ok = False
+                            break
+                        for tsp in (cvel_sp, cdofdot_sp, qvel_sp, cdof_sp):
+                            if _ranges_overlap(mi[0], mi[1], tsp[0], tsp[1]):
+                                commute_ok = False
+                                break
+                        if not commute_ok:
+                            break
+                        cur = prv
+                        continue
+                    commute_ok = False
+                    break
+
+        # Small narrow tree with com_vel: fuse com_vel + cacc into 100% coalesced wpw=16, blk=64 kernel,
+        # leaving rne_cfrc.._qfrc_bias for Pass 8 (high-occupancy 16 waves/CU with coalesced cinert).
+        use_comvel_cacc_w16 = False
+        if (
+            has_comvel
+            and not flg_acc
+            and nbody <= 16
+            and nv <= 16
+            and (2 * (nbody - 1) < 3 * nlv)
+            and 2 * 16 * (nv * 6 + nbody * 12 + nv) * 4 <= 32768
+        ):
+            use_comvel_cacc_w16 = True
+
+        if use_comvel_cacc_w16:
+            fn_ptr = _compile_fused_comvel_cacc_wpw16(device, runtime, has_world, has_comvel_root)
+            if not fn_ptr:
+                continue
+            tbl_bytes = _np29.array(topo_bodies, dtype=_np29.int32).tobytes()
+            dev_tbl = core.wp_hip_graph_alloc_sideband(ctypes.c_void_p(parent_graph), ctypes.c_size_t(len(tbl_bytes)))
+            if not dev_tbl or not _hip_memcpy_h2d(int(dev_tbl), tbl_bytes):
+                continue
+            ntopo_arg = len(topo_bodies)
+            smem_bytes = 2 * 16 * (nv * 6 + nbody * 12 + nv) * 4
+            grid = ((nworld + 31) // 32, 1, 1)
+            blk = (64, 1, 1)
+        else:
+            # Small narrow trees that didn't match comvel+cacc stay faster on Pass 22 wpw=16
+            if 2 * 16 * (nv * 6 + nbody * 6 + nv) * 4 <= 32768:
+                continue
+            if has_comvel:
+                per_w_32 = nv * 6 + nbody * 12 + nv
+            else:
+                per_w_32 = (2 if flg_acc else 1) * (nv * 6 + nv) + (2 if has_qfrc_bias else 1) * nbody * 6
+            smem_bytes = 4 * per_w_32 * 4
+            if smem_bytes > 32768:
+                continue
+            fn_ptr = _compile_fused_comvel_cacc_rne_wave32(
+                device, runtime, has_comvel, flg_acc, has_world, has_comvel_root, flg_ext, has_qfrc_bias
+            )
+            if not fn_ptr:
+                continue
+            l_st = [0]
+            l_b: list[int] = []
+            for d_i in range(1, nlv + 1):
+                l_b.extend(l_dict.get(d_i, ()))
+                l_st.append(len(l_b))
+            tbl_bytes = _np29.array(l_st + l_b, dtype=_np29.int32).tobytes()
+            dev_tbl = core.wp_hip_graph_alloc_sideband(ctypes.c_void_p(parent_graph), ctypes.c_size_t(len(tbl_bytes)))
+            if not dev_tbl or not _hip_memcpy_h2d(int(dev_tbl), tbl_bytes):
+                continue
+            ntopo_arg = nlv
+            grid = ((nworld + 3) // 4, 1, 1)
+            blk = (128, 1, 1)
+
+        args_obj = _ComvelCaccRneArgs(
+            nworld=nworld, ntopo=ntopo_arg, nbody=nbody, nv=nv,
+            jt_free=jt_free, jt_ball=jt_ball, grav_len=int(w_grav.shape[0]) if has_world else 0, pad0=0,
+            s0_qvel=int(qvel.strides[0]) // 4, s0_qacc=int(qacc.strides[0]) // 4,
+            s0_cdof=int(cdof.strides[0]) // 4, s0_cdofdot=int(cdofdot.strides[0]) // 4,
+            s0_cvel=int(cvel_rne.strides[0]) // 4, s0_cacc=int(cacc.strides[0]) // 4,
+            s0_cinert=int(cinert.strides[0]) // 4, s0_cfrcext=int(cfrcext.strides[0]) // 4,
+            s0_cfrcint=int(s_out.strides[0]) // 4, s0_qbias=(int(qb_out.strides[0]) // 4) if has_qfrc_bias else 0,
+            topo_tbl=int(dev_tbl), body_parentid=int(bpar.data),
+            body_jntnum=int(cv_bjnum.data) if has_comvel else 0,
+            body_jntadr=int(cv_bjadr.data) if has_comvel else 0,
+            body_dofnum=int(bdnum.data), body_dofadr=int(bdadr.data),
+            body_subtreenum=int(s_sub.data),
+            jnt_type=int(cv_jtype.data) if has_comvel else 0,
+            dof_bodyid=int(qb_dof_b.data) if has_qfrc_bias else 0,
+            qvel_in=int(qvel.data), qacc_in=int(qacc.data),
+            cdof_in=int(cdof.data), cdof_dot_io=int(cdofdot.data),
+            gravity_in=int(w_grav.data) if has_world else 0,
+            cinert_in=int(cinert.data), cfrc_ext_in=int(cfrcext.data),
+            cvel_io=int(cvel_rne.data), cacc_out=int(cacc.data),
+            cfrc_int_out=int(s_out.data),
+            qfrc_bias_out=int(qb_out.data) if has_qfrc_bias else 0,
+        )
+        args_sz = ctypes.sizeof(_ComvelCaccRneArgs)
+        host_buf = core.wp_hip_graph_alloc_host_params(ctypes.c_void_p(parent_graph), ctypes.c_size_t(16 + args_sz))
+        if not host_buf:
+            continue
+        arg_addr = int(host_buf) + 16
+        ctypes.memmove(arg_addr, ctypes.byref(args_obj), args_sz)
+        ctypes.c_uint64.from_address(int(host_buf)).value = arg_addr
+
+        if _set_kernel_node_info(core, ca_node, fn_ptr, grid, blk, smem_bytes, int(host_buf), ok_ret):
+            to_rm = [] if use_comvel_cacc_w16 else [c_info.node, s_info.node, w_info.node]
+            if has_world and cw_info is not None:
+                to_rm.append(cw_info.node)
+            if not use_comvel_cacc_w16 and has_qfrc_bias and qb_info is not None:
+                to_rm.append(qb_info.node)
+            if has_comvel and cv_info is not None:
+                to_rm.append(cv_info.node)
+            if has_comvel_root and cvr_info is not None:
+                to_rm.append(cvr_info.node)
+            for rn in to_rm:
+                core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(rn))
+                used_nodes.add(rn)
+            used_nodes.add(ca_node)
+            fused += 1
+
+    return fused
 
 
 def plan_conditional_body(body_graph, device, runtime) -> dict[str, int]:
@@ -17086,7 +27404,7 @@ def plan_conditional_body(body_graph, device, runtime) -> dict[str, int]:
                 core, device.ordinal, parent_graph, body_kernels, ok_ret, body_rw_spans=body_rw_spans_snap
             )
         summary["pass11c_solve_init"] = _plan_pass11c_solve_init_fusion(
-            core, device.ordinal, parent_graph, cond_node, nsolving_ptr, ok_ret
+            core, device.ordinal, parent_graph, cond_node, nsolving_ptr, ok_ret, device=device, runtime=runtime
         )
     if p14_res == 2:
         summary["pass14_persistent_solver"] = 1
@@ -17139,14 +27457,35 @@ def plan_conditional_body(body_graph, device, runtime) -> dict[str, int]:
                         if pki is not None:
                             p_kernels[pn] = pki
                     p_fwd, _ = _build_adj(p_edges)
+            summary["pass28_fwd_accel"] = _plan_pass28_fwd_accel_fusion(
+                core, device, runtime, parent_graph, ok_ret
+            )
+            if summary["pass28_fwd_accel"] > 0:
+                p_nodes = _get_graph_nodes(core, parent_graph)
+                p_edges = _get_graph_edges(core, parent_graph)
+                if p_nodes and p_edges is not None:
+                    p_kernels = {}
+                    for pn in p_nodes:
+                        pki, _ = _inspect_kernel_node(core, pn)
+                        if pki is not None:
+                            p_kernels[pn] = pki
+                    p_fwd, _ = _build_adj(p_edges)
             summary["parent_zero_force"] = _plan_pass2_zero_force_fusion(
                 core, device.ordinal, parent_graph, parent_graph, p_kernels, p_fwd, ok_ret
             )
             summary["parent_force_grad"] = _plan_pass5_force_grad_fusion(
                 core, device.ordinal, parent_graph, parent_graph, ok_ret
             )
+            summary["pass29_comvel_cacc_rne"] = _plan_pass29_comvel_cacc_rne_fusion(
+                core, device, runtime, parent_graph, ok_ret
+            )
             summary["pass8_rne"] = _plan_pass8_rne_fusion(core, device.ordinal, parent_graph, ok_ret)
-            summary["pass9_passive"] = _plan_pass9_passive_fusion(core, device.ordinal, parent_graph, ok_ret)
+            summary["pass9_passive"] = _plan_pass9_passive_fusion(
+                core, device.ordinal, parent_graph, ok_ret, device=device, runtime=runtime
+            )
+            summary["pass24_compos_camlight"] = _plan_pass24_compos_camlight_fusion(
+                core, device, runtime, parent_graph, ok_ret
+            )
             summary["pass22_shared_tree"] = _plan_pass22_shared_tree_collapse(
                 core, device, runtime, parent_graph, ok_ret
             )
@@ -17163,13 +27502,19 @@ def plan_conditional_body(body_graph, device, runtime) -> dict[str, int]:
             summary["pass18_cjac_cupdate"] = _plan_pass18_contact_jac_update_fusion(
                 core, device, runtime, parent_graph, ok_ret
             )
+            summary["pass18b_sparse_cjac_cupdate"] = _plan_pass18b_sparse_contact_jac_update_fusion(
+                core, device, runtime, parent_graph, ok_ret
+            )
             summary["pass19_dense_noncontact_efc"] = _plan_pass19_dense_noncontact_efc_fusion(
+                core, device, runtime, parent_graph, ok_ret
+            )
+            summary["pass19b_sparse_noncontact_efc"] = _plan_pass19b_sparse_noncontact_efc_fusion(
                 core, device, runtime, parent_graph, ok_ret
             )
             summary["pass20_kinematics2"] = _plan_pass20_kinematics2_fusion(
                 core, device, runtime, parent_graph, ok_ret
             )
-            summary["pass24_compos_camlight"] = _plan_pass24_compos_camlight_fusion(
+            summary["pass26_crb"] = _plan_pass26_crb_fusion(
                 core, device, runtime, parent_graph, ok_ret
             )
             summary["pass25_subwave16_chol"] = _plan_pass25_subwave16_cholesky(

@@ -473,7 +473,11 @@ def project_rne_cfrc(adj, options, forward_body: str, forward_args: str) -> tupl
     extra_args = (
         f"{forward_args},\n"
         "    wp::array_t<wp::int32> wp_rne_body_subtreenum,\n"
-        "    wp::array_t<wp::vec_t<6, wp::float32>> wp_rne_cfrc_int_out"
+        "    wp::array_t<wp::vec_t<6, wp::float32>> wp_rne_cfrc_int_out,\n"
+        "    wp::int32 wp_qfrc_nv,\n"
+        "    wp::array_t<wp::int32> wp_qfrc_dof_bodyid,\n"
+        "    wp::array_t<wp::vec_t<6, wp::float32>> wp_qfrc_cdof_in,\n"
+        "    wp::array_t<wp::float32> wp_qfrc_bias_out"
     )
 
     kernel_code = f"""
@@ -545,8 +549,28 @@ extern "C" __launch_bounds__(128) __global__ void __WP_RNE_FUSED_NAME__(
             if (wp_rsub <= 0) break;
             wp_rootid += wp_rsub;
         }}
+        wp_s_int[0] = wp_w0;
+        wp_s_int[1] = wp_w1;
+        wp_s_int[2] = wp_w2;
+        wp_s_int[3] = wp_w3;
+        wp_s_int[4] = wp_w4;
+        wp_s_int[5] = wp_w5;
         wp::vec_t<6, wp::float32> wp_world_frc({{wp_w0, wp_w1, wp_w2, wp_w3, wp_w4, wp_w5}});
         wp::array_store(wp_rne_cfrc_int_out, wp_worldid, 0, wp_world_frc);
+    }}
+    if (wp_qfrc_nv > 0) {{
+        __syncthreads();
+        if (wp_valid_w) {{
+            for (wp::int32 wp_d = wp_bodyid; wp_d < wp_qfrc_nv; wp_d += wp_lanes) {{
+                const wp::int32 wp_b = *wp::address(wp_qfrc_dof_bodyid, wp_d);
+                const wp::vec_t<6, wp::float32> wp_cd = *wp::address(wp_qfrc_cdof_in, wp_worldid, wp_d);
+                const wp::float32 wp_dot =
+                    wp_cd[0] * wp_s_int[wp_b * 6 + 0] + wp_cd[1] * wp_s_int[wp_b * 6 + 1] +
+                    wp_cd[2] * wp_s_int[wp_b * 6 + 2] + wp_cd[3] * wp_s_int[wp_b * 6 + 3] +
+                    wp_cd[4] * wp_s_int[wp_b * 6 + 4] + wp_cd[5] * wp_s_int[wp_b * 6 + 5];
+                wp::array_store(wp_qfrc_bias_out, wp_worldid, wp_d, wp_dot);
+            }}
+        }}
     }}
 }}
 """

@@ -120,21 +120,21 @@ main()
 
 Measured on AMD Radeon AI PRO R9700 (`gfx1201`, 32 GB) with unmodified `mujoco_warp` (`01eb45d`) using the full nightly benchmark flags (`--event_trace=true --measure_solver=true --measure_alloc=true`), compared against the MuJoCo Warp nightly RTX PRO 6000 Blackwell (`B6000`) reference at the same commit (`01eb45d`):
 
-| Benchmark | R9700 (`step/s`) | B6000 (`01eb45d`) | % of B6000 (`01eb45d`) | Gain vs. 33% Milestone | Converged |
+| Benchmark | R9700 (`step/s`) | B6000 (`01eb45d`) | % of B6000 (`01eb45d`) | Gain vs. 45% Milestone | Converged |
 |---|---:|---:|---:|---:|---|
-| `myoarm` | `1,796,644` | `3,960,445` | **45.36%** | +34.4% | `8192 / 8192` |
-| `unitree_g1_hfield` | `1,509,308` | `3,323,637` | **45.41%** | +32.8% | `8192 / 8192` |
-| `franka_emika_panda` | `22,503,169` | `49,212,948` | **45.73%** | +32.4% | `32768 / 32768` |
-| `sharpa_wave` | `1,200,422` | `2,599,645` | **46.18%** | +30.0% | `8192 / 8192` |
-| `humanoid` | `4,636,997` | `9,984,767` | **46.44%** | +10.4% | `8192 / 8192` |
-| `aloha_clutter` | `298,943` | `638,136` | **46.85%** | +25.7% | `2048 / 2048` |
-| `unitree_g1_flat` | `2,741,286` | `5,850,668` | **46.85%** | +28.7% | `8192 / 8192` |
-| `three_humanoids` | `1,090,959` | `2,207,603` | **49.42%** | +44.9% | `8192 / 8192` |
-| `aloha_pot` | `2,331,575` | `4,698,324` | **49.63%** | +32.5% | `8192 / 8192` |
-| `cloth_render` | `79,847` | `157,294` | **50.76%** | +51.2% | `32 / 32` |
-| `aloha_sdf` | `1,262,380` | `2,292,457` | **55.07%** | +28.4% | `8192 / 8192` |
+| `cloth_render` | `86,520` *(up to `86,866`)* | `157,294` | **55.01%** | +8.4% | `32 / 32` |
+| `franka_emika_panda` | `27,197,451` | `49,212,948` | **55.26%** | +20.9% | `32768 / 32768` |
+| `myoarm` | `2,190,238` | `3,960,445` | **55.30%** | +21.9% | `8192 / 8192` |
+| `aloha_clutter` | `360,419` | `638,136` | **56.48%** | +20.6% | `2048 / 2048` |
+| `unitree_g1_flat` | `3,354,799` | `5,850,668` | **57.34%** | +22.4% | `8192 / 8192` |
+| `three_humanoids` | `1,275,178` | `2,207,603` | **57.76%** | +16.9% | `8192 / 8192` |
+| `humanoid` | `5,909,284` | `9,984,767` | **59.18%** | +27.4% | `8192 / 8192` |
+| `unitree_g1_hfield` | `2,005,908` | `3,323,637` | **60.35%** | +32.9% | `8192 / 8192` |
+| `sharpa_wave` | `1,618,781` | `2,599,645` | **62.27%** | +34.9% | `8192 / 8192` |
+| `aloha_pot` | `2,980,603` | `4,698,324` | **63.44%** | +27.8% | `8192 / 8192` |
+| `aloha_sdf` | `1,474,628` | `2,292,457` | **64.33%** | +16.8% | `8192 / 8192` |
 
-All **11 / 11** runnable benchmarks exceed **45% of B6000 (`01eb45d`)** (`45.36% – 55.07%`) with 100% world convergence (`warp.tests.test_codegen`: 220/220 OK).
+All **11 / 11** runnable benchmarks exceed **55% of B6000 (`01eb45d`)** (`55.01% – 64.33%`, with 4 benchmarks above 60%) with 100% world convergence (`warp.tests.test_codegen`: 220/220 OK).
 
 ---
 
@@ -143,17 +143,19 @@ All **11 / 11** runnable benchmarks exceed **45% of B6000 (`01eb45d`)** (`45.36%
 All optimizations are general compiler, native-runtime, and HIP graph-planner transforms (zero hardcoded kernel names, HSACO digests, or scene-specific constants):
 
 - **HIP Graph Planner & Persistent Wave32 Solver** (`warp/_src/hip_graph_planner.py`, `warp/_src/hip_persistent_solver.py`, `warp/native/tile_cholesky.h`):
-  - **Pass 14 / 14b**: Fuses conditional Newton `while`-loop bodies and their solver-init chains across dense/sparse pyramidal (`nv <= 48` and `48 < nv <= 96` `bchol96` with 16×16 block-sparse zero-tile skipping), dense/sparse elliptic, and compact sparse elliptic (`nv <= 64` with panel-4 blocked LDS Cholesky, `int8 lds_cdof[256]`, and uncapped `max_lds_contacts`). Uses exact-`kNv` LDS/Cholesky sizing, LDS-budget-aware `rc_cap`, unified Init+Loop (`init_pass`), fused `qfrc_constraint` + active-DOF compacted dense `H`, and 1-cycle `v_add_f32_dpp` + `v_readlane_b32` wave reductions.
-  - **Passes 15–25**: Constant-flag dead-kernel & capture-local dead-buffer pruning (Pass 15/15b), row-LDS-atomic store-only + zero-memset bypass (Pass 16), CSR row-copy + SpMV fusion (Pass 17), dense contact Jacobian+update fusion (Pass 18), dense non-contact EFC fusion with 1-thread/world small-`nv` fast path (Pass 19), `kinematics2` LDS fusion (Pass 20), single-pass all-tendon transmission + actuator/tendon CSR SpMV fusion (Pass 21), LDS-coalesced shared-tree topological collapse (Pass 22), fused `deriv_smooth_vel` (Pass 23), fused `com_pos + camlight` (Pass 24), and Subwave-16 Cholesky for `n <= 12` (Pass 25).
+  - **Pass 14 / 14b**: Fuses conditional Newton `while`-loop bodies and their solver-init chains across dense/sparse pyramidal (`nv <= 48`, dedicated 4.8 KB-LDS 13-WG/CU block-diagonal sparse pyramidal solver with `bchol96` fallback, and `48 < nv <= 96` `bchol96` with 16×16 block-sparse zero-tile skipping), dense/sparse elliptic, and 7-WG/CU (`9,344 B` LDS) compact sparse elliptic (`nv <= 64` with algebraic rank-2 `condim == 3` cone Hessian, 4-column blocked LDS Cholesky, `int8 lds_cdof[256]`, and register-cached `qacc`). Uses wave32 scalarization (`readfirstlane`), dynamic LDS occupancy optimization (`kNoLdsBuf`, `lds_D` gating), fused single-pass coalesced Stage 0, exact convergence early-exit, and 1-cycle `v_add_f32_dpp` + `v_readlane_b32` wave reductions.
+  - **Passes 8b–30**: Fused `rne + _qfrc_bias` (Pass 8b), 1-DOF full `passive` + zero-memset absorption (Pass 9b), packed multi-world dense/sparse solve-init + `pre2_zero` absorption (Pass 11d), constant-flag dead-kernel & capture-local dead-buffer pruning (Pass 15/15b), row-LDS-atomic + normalize + 2D consumer fusion with sound `Mesh.refit()` span-proven `skip_flush` (Pass 16/16b), CSR row-copy + SpMV fusion (Pass 17), dense contact Jacobian+update with `ballot32` zero-contact skip (Pass 18), dense & wave32 sparse non-contact EFC fusion (Pass 19/19b), `kinematics2` LDS fusion (Pass 20), single-pass all-tendon transmission + CSR SpMV (Pass 21), LDS-coalesced & level-parallel Wave32 shared-tree collapse (Pass 22), fused `deriv_smooth_vel` (Pass 23), level-parallel Wave32 / `lanes=16` full kinematics + `com_pos + camlight` (Pass 24/24b/24c/24d), Subwave-16 Cholesky for `n <= 12` (Pass 25), fused `crb + M` (Pass 26), full `euler` / implicit tail / 1D-flattened `advance` (Pass 27a/27c/27d), fused `fwd_actuation + _qfrc_smooth + xfrc_accumulate [+ chol16]` (Pass 28/28b/28c/28d), `fwd_velocity` (`com_vel + cacc + rne + _qfrc_bias`) mega-fusions (Pass 29/29c), and root-graph adjacent 2D per-world pair fusion (Pass 30).
+- **ROCr Scratch Dispatch & Cold-Branch Two-Kernel Splitting** (`warp/_src/context.py`, `warp/_src/hip_cold_branch_split.py`):
+  - Defaults `HSA_NO_SCRATCH_RECLAIM=1` before `wp_init()` to eliminate ROCr's `USE_SCRATCH_ONCE` synchronous CP-to-Host KFD interrupt overhead on high-scratch kernels, and enables `WARP_HIP_COLD_SPLIT=1` by default (Pattern 1 & Pattern 2 fast/slow splitting with wave32 work-stealing and outer-loop `wp_r_skip` resume).
 - **Wave32 Tile Linear Algebra** (`warp/native/tile.h`, `warp/_src/hip_cholesky_wave_pack.py`, `warp/_src/hip_tiled_wave_pack.py`):
-  - General wave32 unblocked Cholesky (`n <= 48`), fused triangular solve (`n <= 64`), register-only fused Cholesky+solve (`2..48`, including `n == 27` on `gfx1201`), and `block_dim=128` 4-worlds/WG packing.
+  - General wave32 unblocked Cholesky (`n <= 48`), fused triangular solve (`n <= 64`), register-only fused Cholesky+solve (`2..48`, including `n == 27` on `gfx1201`), half-wave DPP backward solves, and `block_dim=128` 4-worlds/WG packing.
 - **Collision, CCD, SDF & Broadphase** (`warp/_src/codegen.py`, `warp/native/warp.cu`, `warp/_src/hip_broadphase_opt.py`, `warp/_src/hip_cjac_licm.py`, `warp/native/builtin.h`, `warp/native/vec.h`):
-  - Wave32 filter compaction for filtered grid-stride loops and in-place Wave32 refill filter compaction (`block_dim=128`) for 1D non-grid-stride heavy kernels, elliptic `nmaxdim=3` CJAC LICM, `vec_t` `Length <= 8` register-select (eliminating 100% of LDS/scratch spills in `_sdf_narrowphase`), `rsqrtf` in `wp::normalize()`, and fast non-constant integer `mod`/`floordiv`.
+  - Wave32 filter compaction for filtered grid-stride loops and in-place Wave32 refill filter compaction (`block_dim=128`) for 1D non-grid-stride heavy kernels, elliptic `nmaxdim=3` CJAC LICM, `vec_t` `Length <= 8` register-select, `rsqrtf`/`rcpf`/`sqrtf`/`atan2` fast-math siblings, non-unrolled BVH/mesh spatial-query loops, and fast non-constant integer `mod`/`floordiv`.
   - Broadphase wave-level candidate compaction + batched emit, zero-bank-conflict 12B AoS `vec3` `s_xpos`, flattened preload, `int2` loads, packed `uint16_t` sleep flags, and 64 KB `block_dim=512` multi-world LDS.
 - **Tendons, Actuation, Tactile Sensors & Small-Grid Reductions** (`warp/_src/hip_tendon_wave.py`, `warp/_src/hip_wave_lds.py`, `warp/_src/context.py`):
-  - 256-col `HipWaveLdsRowAccum`, Wave32-coalesced CSR transpose-SpMV + hoisted `commit()`, 2-row packing & exact-grid launch for 2D row-LDS `f32`/`vec3f` atomics, wave-coalesced `vec_t<N, float>` atomics (`wp_hip_atomic_add_vec_noret`), small-grid cooperative `min`/`max` reduction (`_coop_minmax`), and dead-def sinking + unrolled 3-channel zero-fill for large 2D WO kernels.
+  - Tail-Zero-Split 16 KB LDS staging (`2 → 4 WGs/CU`) with 64b/128b nontemporal stores, SGPR 2D read-only row-pointer hoisting, LDS-cached read-only 2D arrays with 64-bit `ds_load_b64` loads, `amdgpu_waves_per_eu(16, 16)` 96-VGPR enforcement, 256-col `HipWaveLdsRowAccum`, Wave32-coalesced CSR transpose-SpMV, wave-coalesced `vec_t<N, float>` atomics, small-grid cooperative `min`/`max` reduction (`_coop_minmax`), and 128-bit nontemporal stores for large write-only 2D `vec4f`/`quatf` outputs.
 - **BVH & Mesh Raycast / Refit** (`warp/native/intersect.h`, `warp/native/mesh.h`, `warp/native/bvh.h`, `warp/native/mesh.cu`, `warp/native/bvh.cu`):
-  - Intra-wave butterfly XOR sibling merge + L2-coherent sibling loads (eliminating per-node `global_inv`), hoisted `edge_sum` + self-resetting `MeshDeviceBlock` (removing separate 4 B memset), early `min_t` Woop triangle cull, 1-entry register top-of-stack in `mesh_query_ray`, and FMA ray-AABB in `bvh_query_ray`.
+  - Global address-space (`address_space(1)`) BVH/mesh loads (`global_load_*` instead of `flat_load_*`), value-passing `noinline` `mesh_query_ray_impl` (zero caller spills), front-to-back `bvh_query_ray` register descent, direct FMA AABB slab tests, zero-read intra-wave `bvh_store_node_xyz` refit stores, L2-coherent sibling loads, and self-resetting `MeshDeviceBlock`.
 
 ---
 
@@ -163,9 +165,11 @@ Each major `gfx1201` optimization can be toggled via environment variables for d
 
 | Environment Variable | Default | Effect when set to `0` |
 |---|---|---|
-| `WARP_HIP_GRAPH_PLANNER` | `1` | Disables all HIP graph planner passes (Pass 1–14). |
+| `WARP_HIP_GRAPH_PLANNER` | `1` | Disables all HIP graph planner passes (Pass 1–30). |
 | `WARP_HIP_PERSISTENT_SOLVER` | `1` | Disables Pass 14 persistent wave32 Newton solver fusion (falls back to Pass 1–7). |
-| `WARP_HIP_SOLVE_INIT_FUSION` | `1` | Disables Pass 11c / Pass 14b solver-init fusion. |
+| `WARP_HIP_SOLVE_INIT_FUSION` | `1` | Disables Pass 11c/11d / Pass 14b solver-init fusion. |
+| `WARP_HIP_COLD_SPLIT` | `1` | Disables cold-branch two-kernel splitting for heavy CCD/narrowphase kernels. |
+| `HSA_NO_SCRATCH_RECLAIM` | `1` *(auto-set)* | Set to `0` to re-enable ROCr per-dispatch scratch reclamation. |
 | `WARP_HIP_PAIR_FILTER_LDS` | `1` | Disables multi-world dynamic-LDS pair-filter broadphase sibling. |
 | `WARP_HIP_GRAPH_PLANNER_STATS` | `0` | Set to `1` to log graph planner pass activation counts. |
 

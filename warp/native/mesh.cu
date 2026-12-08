@@ -85,6 +85,14 @@ struct MeshDeviceBlock {
     float refit_edge_accum;
 };
 
+__device__ __forceinline__ void bvh_store_node_xyz(BVHPackedNodeHalf* ptr, const vec3& v)
+{
+    const uint64_t xy = static_cast<uint64_t>(__float_as_uint(v[0]))
+        | (static_cast<uint64_t>(__float_as_uint(v[1])) << 32);
+    *reinterpret_cast<uint64_t*>(ptr) = xy;
+    *(reinterpret_cast<uint32_t*>(ptr) + 2) = __float_as_uint(v[2]);
+}
+
 __device__ __forceinline__ void
 bvh_load_node_xyz_coherent(const BVHPackedNodeHalf* ptr, float& x, float& y, float& z)
 {
@@ -201,11 +209,54 @@ __global__ void mesh_refit_bvh_kernel(
 
                 vec3 b_lo(FLT_MAX, FLT_MAX, FLT_MAX);
                 vec3 b_hi(-FLT_MAX, -FLT_MAX, -FLT_MAX);
-                for (int pc = start; pc < end; ++pc) {
+                int pc = start;
+                // Unroll 4-wide to overlap the 3-hop pointer chase (primitive_indices -> indices -> points).
+                for (; pc + 3 < end; pc += 4) {
+                    const int p0 = primitive_indices[pc + 0];
+                    const int p1 = primitive_indices[pc + 1];
+                    const int p2 = primitive_indices[pc + 2];
+                    const int p3 = primitive_indices[pc + 3];
+
+                    const int* t0 = indices + p0 * 3;
+                    const int* t1 = indices + p1 * 3;
+                    const int* t2 = indices + p2 * 3;
+                    const int* t3 = indices + p3 * 3;
+                    const int i0 = t0[0], j0 = t0[1], k0 = t0[2];
+                    const int i1 = t1[0], j1 = t1[1], k1 = t1[2];
+                    const int i2 = t2[0], j2 = t2[1], k2 = t2[2];
+                    const int i3 = t3[0], j3 = t3[1], k3 = t3[2];
+
+                    auto process_tri = [&](int prim, int ii, int jj, int kk) {
+                        const vec3 p = points[ii];
+                        const vec3 q = points[jj];
+                        const vec3 r = points[kk];
+                        const vec3 t_lo(
+                            fminf(fminf(p[0], q[0]), r[0]),
+                            fminf(fminf(p[1], q[1]), r[1]),
+                            fminf(fminf(p[2], q[2]), r[2])
+                        );
+                        const vec3 t_hi(
+                            fmaxf(fmaxf(p[0], q[0]), r[0]),
+                            fmaxf(fmaxf(p[1], q[1]), r[1]),
+                            fmaxf(fmaxf(p[2], q[2]), r[2])
+                        );
+                        item_lowers[prim] = t_lo;
+                        item_uppers[prim] = t_hi;
+                        b_lo = vec3(fminf(b_lo[0], t_lo[0]), fminf(b_lo[1], t_lo[1]), fminf(b_lo[2], t_lo[2]));
+                        b_hi = vec3(fmaxf(b_hi[0], t_hi[0]), fmaxf(b_hi[1], t_hi[1]), fmaxf(b_hi[2], t_hi[2]));
+                        edge_sum += length(p - q) + length(p - r) + length(q - r);
+                    };
+                    process_tri(p0, i0, j0, k0);
+                    process_tri(p1, i1, j1, k1);
+                    process_tri(p2, i2, j2, k2);
+                    process_tri(p3, i3, j3, k3);
+                }
+                for (; pc < end; ++pc) {
                     const int prim = primitive_indices[pc];
-                    const int i = indices[prim * 3 + 0];
-                    const int j = indices[prim * 3 + 1];
-                    const int k = indices[prim * 3 + 2];
+                    const int* tri_idx = indices + prim * 3;
+                    const int i = tri_idx[0];
+                    const int j = tri_idx[1];
+                    const int k = tri_idx[2];
 
                     const vec3 p = points[i];
                     const vec3 q = points[j];
@@ -337,16 +388,8 @@ __global__ void mesh_refit_bvh_kernel(
                 }
                 cur_lo = vec3(fminf(cur_lo[0], sib_lo_x), fminf(cur_lo[1], sib_lo_y), fminf(cur_lo[2], sib_lo_z));
                 cur_hi = vec3(fmaxf(cur_hi[0], sib_hi_x), fmaxf(cur_hi[1], sib_hi_y), fmaxf(cur_hi[2], sib_hi_z));
-                float4 out_l = *reinterpret_cast<const float4*>(&node_lowers[parent]);
-                out_l.x = cur_lo[0];
-                out_l.y = cur_lo[1];
-                out_l.z = cur_lo[2];
-                *reinterpret_cast<float4*>(&node_lowers[parent]) = out_l;
-                float4 out_u = *reinterpret_cast<const float4*>(&node_uppers[parent]);
-                out_u.x = cur_hi[0];
-                out_u.y = cur_hi[1];
-                out_u.z = cur_hi[2];
-                *reinterpret_cast<float4*>(&node_uppers[parent]) = out_u;
+                bvh_store_node_xyz(&node_lowers[parent], cur_lo);
+                bvh_store_node_xyz(&node_uppers[parent], cur_hi);
                 has_written = true;
                 index = parent;
                 parent = parents[index];
@@ -360,10 +403,10 @@ __global__ void mesh_refit_bvh_kernel(
             if (finished == 1) {
                 __hip_atomic_store(&child_count[parent], 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
 
-                const BVHPackedNodeHalf pl = node_lowers[parent];
-                const BVHPackedNodeHalf pu = node_uppers[parent];
-
+                int left_child, right_child;
                 if constexpr (HAS_MUTED_LEAVES) {
+                    const BVHPackedNodeHalf pl = node_lowers[parent];
+                    const BVHPackedNodeHalf pu = node_uppers[parent];
                     if (pl.b) {
                         const int parent_parent = parents[parent];
                         if (parent_parent == -1 || !node_lowers[parent_parent].b) {
@@ -395,16 +438,8 @@ __global__ void mesh_refit_bvh_kernel(
                                 b_hi = vec3(fmaxf(b_hi[0], t_hi[0]), fmaxf(b_hi[1], t_hi[1]), fmaxf(b_hi[2], t_hi[2]));
                                 edge_sum += length(p - q) + length(p - r) + length(q - r);
                             }
-                            float4 out_l = *reinterpret_cast<const float4*>(&pl);
-                            out_l.x = b_lo[0];
-                            out_l.y = b_lo[1];
-                            out_l.z = b_lo[2];
-                            *reinterpret_cast<float4*>(&node_lowers[parent]) = out_l;
-                            float4 out_u = *reinterpret_cast<const float4*>(&pu);
-                            out_u.x = b_hi[0];
-                            out_u.y = b_hi[1];
-                            out_u.z = b_hi[2];
-                            *reinterpret_cast<float4*>(&node_uppers[parent]) = out_u;
+                            bvh_store_node_xyz(&node_lowers[parent], b_lo);
+                            bvh_store_node_xyz(&node_uppers[parent], b_hi);
                             cur_lo = b_lo;
                             cur_hi = b_hi;
                             has_written = true;
@@ -413,11 +448,14 @@ __global__ void mesh_refit_bvh_kernel(
                         parent = parents[index];
                         continue;
                     }
+                    left_child = pl.i;
+                    right_child = pu.i;
+                } else {
+                    left_child = static_cast<int>(*(reinterpret_cast<const uint32_t*>(&node_lowers[parent]) + 3) & 0x7fffffffu);
+                    right_child = static_cast<int>(*(reinterpret_cast<const uint32_t*>(&node_uppers[parent]) + 3) & 0x7fffffffu);
                 }
 
                 // Targeted L2-coherent load of sibling bounds only (no global_inv L0/L1 flush).
-                const int left_child = pl.i;
-                const int right_child = pu.i;
                 const int sibling = (index == left_child) ? right_child : left_child;
 
                 float sl_x, sl_y, sl_z, su_x, su_y, su_z;
@@ -427,17 +465,8 @@ __global__ void mesh_refit_bvh_kernel(
                 cur_lo = vec3(fminf(cur_lo[0], sl_x), fminf(cur_lo[1], sl_y), fminf(cur_lo[2], sl_z));
                 cur_hi = vec3(fmaxf(cur_hi[0], su_x), fmaxf(cur_hi[1], su_y), fmaxf(cur_hi[2], su_z));
 
-                float4 out_l = *reinterpret_cast<const float4*>(&pl);
-                out_l.x = cur_lo[0];
-                out_l.y = cur_lo[1];
-                out_l.z = cur_lo[2];
-                *reinterpret_cast<float4*>(&node_lowers[parent]) = out_l;
-
-                float4 out_u = *reinterpret_cast<const float4*>(&pu);
-                out_u.x = cur_hi[0];
-                out_u.y = cur_hi[1];
-                out_u.z = cur_hi[2];
-                *reinterpret_cast<float4*>(&node_uppers[parent]) = out_u;
+                bvh_store_node_xyz(&node_lowers[parent], cur_lo);
+                bvh_store_node_xyz(&node_uppers[parent], cur_hi);
                 has_written = true;
                 index = parent;
                 parent = parents[index];

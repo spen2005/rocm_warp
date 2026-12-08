@@ -247,9 +247,21 @@ CUDA_CALLABLE inline void make_node(volatile BVHPackedNodeHalf* n, const vec3& b
 // invisible there and calls from kernels would fail to compile. A single
 // host+device function with an internal device/host branch compiles cleanly
 // under both nvcc and hipRTC.
+#if defined(__HIP_DEVICE_COMPILE__)
+#define WP_GLOBAL_AS __attribute__((address_space(1)))
+#else
+#define WP_GLOBAL_AS
+#endif
+
 CUDA_CALLABLE inline wp::BVHPackedNodeHalf bvh_load_node(const wp::BVHPackedNodeHalf* nodes, int index)
 {
-#if (defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)) && defined(USE_LOAD4)
+#if defined(__HIP_DEVICE_COMPILE__) && defined(USE_LOAD4)
+    const float4 WP_GLOBAL_AS* p = reinterpret_cast<const float4 WP_GLOBAL_AS*>(
+        reinterpret_cast<uint64_t>(nodes) + static_cast<uint64_t>(index) * sizeof(float4)
+    );
+    float4 f4 = *p;
+    return (const wp::BVHPackedNodeHalf&)f4;
+#elif defined(__CUDA_ARCH__) && defined(USE_LOAD4)
     float4 f4 = __ldg(reinterpret_cast<const float4*>(nodes) + index);
     return (const wp::BVHPackedNodeHalf&)f4;
 #else
@@ -267,7 +279,12 @@ CUDA_CALLABLE inline wp::BVHPackedNodeHalf bvh_load_node(const wp::BVHPackedNode
 // live registers measurably hurt the heavier sphere/capsule instantiations
 CUDA_CALLABLE inline int bvh_load_int(const int* data, int index)
 {
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#if defined(__HIP_DEVICE_COMPILE__)
+    const int WP_GLOBAL_AS* p = reinterpret_cast<const int WP_GLOBAL_AS*>(
+        reinterpret_cast<uint64_t>(data) + static_cast<uint64_t>(index) * sizeof(int)
+    );
+    return *p;
+#elif defined(__CUDA_ARCH__)
     return __ldg(data + index);
 #else
     return data[index];
@@ -276,7 +293,12 @@ CUDA_CALLABLE inline int bvh_load_int(const int* data, int index)
 
 CUDA_CALLABLE inline vec3 bvh_load_vec3(const vec3* data, int index)
 {
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#if defined(__HIP_DEVICE_COMPILE__)
+    const float WP_GLOBAL_AS* p = reinterpret_cast<const float WP_GLOBAL_AS*>(
+        reinterpret_cast<uint64_t>(data) + static_cast<uint64_t>(index) * sizeof(vec3)
+    );
+    return vec3(p[0], p[1], p[2]);
+#elif defined(__CUDA_ARCH__)
     const float* p = reinterpret_cast<const float*>(data + index);
     return vec3(__ldg(p + 0), __ldg(p + 1), __ldg(p + 2));
 #else
@@ -682,8 +704,7 @@ CUDA_CALLABLE inline bool bvh_query_next_impl(bvh_query_t& query, int& index, co
         if (!query.count)
             return false;
 
-        const int node_index = query.stack[--query.count];
-
+        int node_index = query.stack[--query.count];
         BVHPackedNodeHalf node_lower = bvh_load_node(bvh.node_lowers, node_index);
         BVHPackedNodeHalf node_upper = bvh_load_node(bvh.node_uppers, node_index);
 
@@ -693,29 +714,73 @@ CUDA_CALLABLE inline bool bvh_query_next_impl(bvh_query_t& query, int& index, co
             continue;
         }
 
-        const int left_index = node_lower.i;
-        const int right_index = node_upper.i;
+        for (;;) {
+            const int left_index = node_lower.i;
+            const int right_index = node_upper.i;
 
-        if (node_lower.b) {
-            const int start = left_index;
-            const int end = right_index;
+            if (node_lower.b) {
+                const int start = left_index;
+                const int end = right_index;
 
-            // Fast path when the actual leaf range contains exactly one primitive:
-            // its AABB is the leaf node's AABB, which just passed the test above
-            if (end - start == 1) {
-                int primitive_index = bvh_load_int(bvh.primitive_indices, start);
-                index = primitive_index;
-                query.bounds_nr = primitive_index;
-                return true;
+                // Fast path when the actual leaf range contains exactly one primitive:
+                // its AABB is the leaf node's AABB, which just passed the test above
+                if (end - start == 1) {
+                    int primitive_index = bvh_load_int(bvh.primitive_indices, start);
+                    index = primitive_index;
+                    query.bounds_nr = primitive_index;
+                    return true;
+                }
+
+                // packed leaf: enumerate its primitives through the scalar cursors,
+                // one per loop iteration, without re-pushing the leaf node
+                query.prim_cur = start;
+                query.prim_end = end;
+                break;
+            } else if constexpr (QUERY_KIND == BvhQueryKind::RAY) {
+                // Test both children in parallel, push farther child, traverse closer child in registers.
+                BVHPackedNodeHalf ll = bvh_load_node(bvh.node_lowers, left_index);
+                BVHPackedNodeHalf lu = bvh_load_node(bvh.node_uppers, left_index);
+                BVHPackedNodeHalf rl = bvh_load_node(bvh.node_lowers, right_index);
+                BVHPackedNodeHalf ru = bvh_load_node(bvh.node_uppers, right_index);
+
+                float t0 = FLT_MAX;
+                float t1 = FLT_MAX;
+                const bool h0 = intersect_ray_aabb_fma(
+                                    query.input_upper, query.input_lower, reinterpret_cast<vec3&>(ll),
+                                    reinterpret_cast<vec3&>(lu), t0
+                                )
+                    && !(t0 >= max_dist);
+                const bool h1 = intersect_ray_aabb_fma(
+                                    query.input_upper, query.input_lower, reinterpret_cast<vec3&>(rl),
+                                    reinterpret_cast<vec3&>(ru), t1
+                                )
+                    && !(t1 >= max_dist);
+
+                if (h0 && h1) {
+                    const bool near_left = (t0 < t1);
+                    query.stack[query.count++] = near_left ? right_index : left_index;
+                    node_lower = near_left ? ll : rl;
+                    node_upper = near_left ? lu : ru;
+                } else if (h0) {
+                    node_lower = ll;
+                    node_upper = lu;
+                } else if (h1) {
+                    node_lower = rl;
+                    node_upper = ru;
+                } else {
+                    break;
+                }
+            } else {
+                query.stack[query.count++] = left_index;
+                node_index = right_index;
+                node_lower = bvh_load_node(bvh.node_lowers, node_index);
+                node_upper = bvh_load_node(bvh.node_uppers, node_index);
+                if (!bvh_query_test<QUERY_KIND>(
+                        query, reinterpret_cast<vec3&>(node_lower), reinterpret_cast<vec3&>(node_upper), max_dist
+                    )) {
+                    break;
+                }
             }
-
-            // packed leaf: enumerate its primitives through the scalar cursors,
-            // one per loop iteration, without re-pushing the leaf node
-            query.prim_cur = start;
-            query.prim_end = end;
-        } else {
-            query.stack[query.count++] = left_index;
-            query.stack[query.count++] = right_index;
         }
     }
 }

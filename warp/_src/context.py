@@ -1196,6 +1196,13 @@ class KernelHooks:
         self.hip_small_grid_coop_minmax = None
         self.hip_bd_agnostic = False
         self.hip_wg_filter_compact = False
+        self.hip_cold_fast = None
+        self.hip_cold_slow = None
+        self.hip_cold_split_meta = None
+        self.hip_cold_q = None
+        self.hip_cold_meta = None
+        self.hip_cold_q_ct = None
+        self.hip_cold_meta_ct = None
         self.backward = backward
 
         self.forward_smem_bytes = forward_smem_bytes
@@ -3278,6 +3285,15 @@ class ModuleHasher:
             s = f"{opt}:{options[opt]}"
             ch.update(bytes(s, "utf-8"))
 
+        # Cold-branch two-kernel splitting and gfx1201 codegen revision salt.
+        cs_mode = os.environ.get("WARP_HIP_COLD_SPLIT", "1")
+        if cs_mode == "1":
+            cs_bd = os.environ.get("WARP_HIP_COLD_SPLIT_FAST_BD", "128")
+            cs_pats = os.environ.get("WARP_HIP_COLD_SPLIT_PATTERNS", "1,2")
+            ch.update(f"hip_cold_split:{cs_mode}:{cs_bd}:{cs_pats}:v4".encode())
+        else:
+            ch.update(b"hip_codegen_rev:v4")
+
         # Note: cuda_output defaults to None in the options dict and is not
         # resolved before hashing, so modules with different cuda_output
         # configs get the same hash. This is fine because cuda_output only
@@ -4124,6 +4140,17 @@ class ModuleBuilder:
         for kernel in self.kernels:
             source += warp._src.codegen.codegen_kernel(kernel, device, self.options, self.hip_forward_param_roles)
             if device == "cuda":
+                cs_meta = self.hip_forward_param_roles.get(
+                    warp._src.codegen.cuda_kernel_forward_name(kernel) + "_cold_split"
+                )
+                if isinstance(cs_meta, dict):
+                    for fi_name in cs_meta.get("force_inline_funcs", ()):
+                        source = re.sub(
+                            rf"static CUDA_CALLABLE ([\w:<>, *]+?)\s+{re.escape(fi_name)}\(",
+                            rf"static __device__ __forceinline__ \1 {fi_name}(",
+                            source,
+                            count=1,
+                        )
                 row_lds_grid = getattr(kernel.adj, "hip_row_lds_grid_meta", None)
                 if row_lds_grid is not None:
                     nogs_name = warp._src.codegen.cuda_kernel_forward_name(kernel) + "_nogs"
@@ -4991,6 +5018,30 @@ class ModuleExec:
                     self.device.context, self.handle, pf_lds_name.encode("utf-8")
                 )
                 hooks.hip_pair_filter_lds_meta = pf_lds_meta
+            cs_meta = self.meta.get(forward_name + "_cold_split")
+            if (
+                cs_meta is not None
+                and self.device.is_hip
+                and self.device.arch_str.partition(":")[0] == "gfx1201"
+                and os.environ.get("WARP_HIP_COLD_SPLIT", "1") == "1"
+            ):
+                cs_bufs = _ensure_hip_cold_split_buffers(self.device)
+                if cs_bufs is not None:
+                    cs_fast = runtime.core.wp_cuda_get_kernel(
+                        self.device.context, self.handle, cs_meta["fast_name"].encode("utf-8")
+                    )
+                    cs_slow = runtime.core.wp_cuda_get_kernel(
+                        self.device.context, self.handle, cs_meta["slow_name"].encode("utf-8")
+                    )
+                    if cs_fast and cs_slow:
+                        cs_q, cs_m, cs_q_ct, cs_m_ct = cs_bufs
+                        hooks.hip_cold_fast = cs_fast
+                        hooks.hip_cold_slow = cs_slow
+                        hooks.hip_cold_split_meta = cs_meta
+                        hooks.hip_cold_q = cs_q
+                        hooks.hip_cold_meta = cs_m
+                        hooks.hip_cold_q_ct = cs_q_ct
+                        hooks.hip_cold_meta_ct = cs_m_ct
             rw_meta = self.meta.get(forward_name + "_rw_meta")
             if rw_meta is not None and self.device.is_hip and self.device.arch_str.partition(":")[0] == "gfx1201":
                 from warp._src.hip_graph_planner import register_kernel_rw  # noqa: PLC0415
@@ -5046,6 +5097,17 @@ class ModuleExec:
                     if sb_fn:
                         sb_idx = int(chol_sb_meta["num_args"])
                         register_kernel_rw(sb_fn, [*list(rw_meta["all"]), sb_idx], [*list(rw_meta["writes"]), sb_idx])
+                if hooks.hip_cold_fast and hooks.hip_cold_slow and hooks.hip_cold_split_meta is not None:
+                    cs_n = int(hooks.hip_cold_split_meta["num_args"])
+                    cs_all = [*list(rw_meta["all"]), cs_n, cs_n + 1]
+                    cs_slow_writes = [*list(rw_meta["writes"]), cs_n, cs_n + 1]
+                    cs_fast_writes = (
+                        cs_slow_writes
+                        if hooks.hip_cold_split_meta.get("fast_writes_user_arrays", True)
+                        else [cs_n, cs_n + 1]
+                    )
+                    register_kernel_rw(hooks.hip_cold_fast, cs_all, cs_fast_writes)
+                    register_kernel_rw(hooks.hip_cold_slow, cs_all, cs_slow_writes)
             spatial = self.meta.get(forward_name + "_spatial_rows")
             if spatial and self.device.is_hip and self.device.arch_str.partition(":")[0] == "gfx1201":
                 hooks.hip_spatial_forward = runtime.core.wp_cuda_get_kernel(
@@ -9966,6 +10028,12 @@ class Runtime:
             getattr(self.core, name).argtypes = []
             getattr(self.core, name).restype = restype
 
+        # Prevent ROCr's 140 MiB scratch single-limit from triggering synchronous
+        # CP-to-Host USE_SCRATCH_ONCE reclaim interrupts (~159 us/launch) on gfx1201
+        # kernels whose private segment exceeds 2,240 B/lane (e.g. CCD/narrowphase).
+        if os.name == "posix" and self.core.wp_hiprtc_library_path():
+            os.environ.setdefault("HSA_NO_SCRATCH_RECLAIM", "1")
+
         # Initialize with version verification
         error = self.core.wp_init(warp.config.version.encode("utf-8"))
 
@@ -14883,7 +14951,84 @@ def launch(
                         if exact_size is not None:
                             forward_size = exact_size
                             forward_grid_stride = 0
-                    if runtime.core.wp_cuda_launch_kernel(
+                    cs_ok = (
+                        apic_capture is None
+                        and hooks.hip_cold_fast
+                        and hooks.hip_cold_slow
+                        and hooks.hip_cold_split_meta is not None
+                        and hooks.hip_cold_q is not None
+                        and not kernel.grid_stride
+                        and (forward_smem_bytes == 0 or hooks.hip_cold_split_meta.get("pattern") == 3)
+                    )
+                    if cs_ok:
+                        cs_meta = hooks.hip_cold_split_meta
+                        if cs_meta["pattern"] == 1:
+                            s_idx = cs_meta.get("stride_arg_idx")
+                            if s_idx is not None:
+                                cs_ok = int(fwd_args[s_idx]) == bounds.size
+                        elif cs_meta["pattern"] == 3:
+                            cs_ok = 16384 <= bounds.size <= 0x7FFFFFFF
+                        else:
+                            cs_ok = bounds.size <= 0x7FFFFFFF
+                    if cs_ok:
+                        cs_meta = hooks.hip_cold_split_meta
+                        split_args = [
+                            *kernel_args,
+                            ctypes.c_void_p(ctypes.addressof(hooks.hip_cold_q_ct)),
+                            ctypes.c_void_p(ctypes.addressof(hooks.hip_cold_meta_ct)),
+                        ]
+                        split_params = (ctypes.c_void_p * len(split_args))(*split_args)
+                        fast_bd = int(cs_meta["fast_block_dim"])
+                        fast_grid_stride = 1 if cs_meta.get("wg_filter_compact") else 0
+                        fast_max_blocks = max_blocks
+                        fast_size = bounds.size
+                        if cs_meta.get("wg_filter_compact"):
+                            cap_mult = int(os.environ.get("WARP_HIP_WFC_BLOCKS_PER_CU", "8"))
+                            cap_blocks = device.sm_count * cap_mult
+                            if fast_max_blocks == 0 or cap_blocks < fast_max_blocks:
+                                fast_max_blocks = cap_blocks
+                        elif cs_meta["pattern"] == 1 and cs_meta.get("stride_arg_idx") is not None:
+                            fast_mult = int(os.environ.get("WARP_HIP_COLD_SPLIT_FAST_BLOCKS_PER_CU", "32"))
+                            fast_blocks = max(1, device.sm_count * fast_mult)
+                            fast_size = fast_blocks * fast_bd
+                            fast_max_blocks = 0
+                        if runtime.core.wp_cuda_launch_kernel(
+                            device.context,
+                            hooks.hip_cold_fast,
+                            fast_size,
+                            fast_max_blocks,
+                            fast_bd,
+                            fast_grid_stride,
+                            cluster_dim,
+                            0,
+                            split_params,
+                            stream.cuda_stream,
+                            apic_info_ptr,
+                        ):
+                            _raise_cuda_launch_error(kernel, device, hooks, False)
+                        slow_bd = int(cs_meta["slow_block_dim"])
+                        slow_mult = int(os.environ.get("WARP_HIP_COLD_SPLIT_SLOW_BLOCKS_PER_CU", "8"))
+                        slow_blocks = max(1, device.sm_count * slow_mult)
+                        if cs_meta["pattern"] in (2, 3):
+                            need_blocks = max(1, (bounds.size + slow_bd - 1) // slow_bd)
+                            if need_blocks < slow_blocks:
+                                slow_blocks = need_blocks
+                        slow_size = slow_blocks * slow_bd
+                        if runtime.core.wp_cuda_launch_kernel(
+                            device.context,
+                            hooks.hip_cold_slow,
+                            slow_size,
+                            0,
+                            slow_bd,
+                            0,
+                            cluster_dim,
+                            0,
+                            split_params,
+                            stream.cuda_stream,
+                            apic_info_ptr,
+                        ):
+                            _raise_cuda_launch_error(kernel, device, hooks, False)
+                    elif runtime.core.wp_cuda_launch_kernel(
                         device.context,
                         forward_kernel,
                         forward_size,
@@ -16100,6 +16245,30 @@ def _raise_if_cpu_capturing(device: Device, op_name: str) -> None:
         )
 
 
+def _ensure_hip_cold_split_buffers(device):
+    """Lazily pre-allocate persistent zero-initialized cold-split queue buffers on gfx1201."""
+    if not (device.is_hip and device.arch_str.partition(":")[0] == "gfx1201"):
+        return None
+    if os.environ.get("WARP_HIP_COLD_SPLIT", "1") != "1":
+        return None
+    bufs = getattr(device, "_hip_cold_split_bufs", None)
+    if bufs is not None:
+        return bufs
+    if device.is_capturing:
+        return None
+    slow_q_cap = int(os.environ.get("WARP_HIP_COLD_SPLIT_CAP", "524288"))
+    if slow_q_cap < 1024:
+        slow_q_cap = 524288
+    cs_q = zeros(slow_q_cap, dtype=warp._src.types.int32, device=device)
+    cs_m = zeros(4, dtype=warp._src.types.int32, device=device)
+    # Drain the async allocation/memset before any immediately following hipStreamBeginCapture();
+    # otherwise ROCm graph capture can inherit an extra ~390 us/launch stall on every replay.
+    synchronize_device(device)
+    bufs = (cs_q, cs_m, cs_q.__ctype__(), cs_m.__ctype__())
+    device._hip_cold_split_bufs = bufs
+    return bufs
+
+
 def capture_begin(
     device: DeviceLike = None,
     stream: Stream | None = None,
@@ -16211,6 +16380,7 @@ def capture_begin(
             # make sure the stream is not capturing yet
             if stream.is_capturing:
                 raise RuntimeError("Graph capture already in progress on this stream")
+            _ensure_hip_cold_split_buffers(device)
 
             if force_module_load:
                 force_load(device)

@@ -68,7 +68,14 @@ struct Mesh {
     }
 };
 
-CUDA_CALLABLE inline Mesh mesh_get(uint64_t id) { return *(Mesh*)(id); }
+CUDA_CALLABLE inline Mesh mesh_get(uint64_t id)
+{
+#if defined(__HIP_DEVICE_COMPILE__)
+    return *reinterpret_cast<const Mesh WP_GLOBAL_AS*>(id);
+#else
+    return *(Mesh*)(id);
+#endif
+}
 
 // Return the id of the mesh's internal BVH so it can be queried directly with the bvh_query_* builtins.
 // The id is simply the address of the embedded BVH (bvh_get() casts it straight back to a BVH*).
@@ -1401,38 +1408,48 @@ CUDA_CALLABLE inline bool mesh_query_ray_intersect_aabb(
 #define WP_MESH_RAY_NOINLINE
 #endif
 
-CUDA_CALLABLE WP_MESH_RAY_NOINLINE inline bool mesh_query_ray(
+struct MeshRayHit {
+    float t;
+    float u;
+    float v;
+    float sign;
+    vec3 normal;
+    int face;
+};
+
+CUDA_CALLABLE WP_MESH_RAY_NOINLINE inline MeshRayHit mesh_query_ray_impl(
     uint64_t id,
-    const vec3& start,
-    const vec3& dir,
+    vec3 start,
+    vec3 dir,
     float max_t,
-    float& t,
-    float& u,
-    float& v,
-    float& sign,
-    vec3& normal,
-    int& face,
-    int root = -1
+    int root
 )
 {
+    MeshRayHit hit;
+    hit.face = -1;
+    hit.t = 0.0f;
+    hit.u = 0.0f;
+    hit.v = 0.0f;
+    hit.sign = 1.0f;
+    hit.normal = vec3(0.0f);
+
     Mesh mesh = mesh_get(id);
 
     const vec3 ray_dir = mesh_query_ray_safe_dir(dir);
     const vec3 rcp_dir(1.0f / ray_dir[0], 1.0f / ray_dir[1], 1.0f / ray_dir[2]);
     const vec3 neg_origin_rcp(-start[0] * rcp_dir[0], -start[1] * rcp_dir[1], -start[2] * rcp_dir[2]);
-    const bool fast_aabb = mesh_query_ray_use_fast_aabb(dir);
 
-    const int root_idx = (root == -1) ? *mesh.bvh.root : root;
+    const int root_idx = (root == -1) ? bvh_load_int(mesh.bvh.root, 0) : root;
     const BVHPackedNodeHalf root_lower = bvh_load_node(mesh.bvh.node_lowers, root_idx);
     const BVHPackedNodeHalf root_upper = bvh_load_node(mesh.bvh.node_uppers, root_idx);
 
     float root_t = FLT_MAX;
-    if (!mesh_query_ray_intersect_aabb(
-            start, dir, rcp_dir, neg_origin_rcp, fast_aabb, vec3(root_lower.x, root_lower.y, root_lower.z),
+    if (!intersect_ray_aabb_fma(
+            rcp_dir, neg_origin_rcp, vec3(root_lower.x, root_lower.y, root_lower.z),
             vec3(root_upper.x, root_upper.y, root_upper.z), root_t
         )
         || root_t >= max_t) {
-        return false;
+        return hit;
     }
 
     const WoopRay woop_ray = woop_ray_init(dir);
@@ -1457,14 +1474,23 @@ CUDA_CALLABLE WP_MESH_RAY_NOINLINE inline bool mesh_query_ray(
             const int primitive_end = bvh_query_node_upper_payload(cur_node);
             // Leaf: test all primitives in the leaf.
             for (int pc = primitive_begin; pc < primitive_end; ++pc) {
-                int primitive_index = mesh.bvh.primitive_indices[pc];
-                int i = mesh.indices[primitive_index * 3 + 0];
-                int j = mesh.indices[primitive_index * 3 + 1];
-                int k = mesh.indices[primitive_index * 3 + 2];
+                int primitive_index = bvh_load_int(mesh.bvh.primitive_indices, pc);
+#if defined(__HIP_DEVICE_COMPILE__)
+                const int WP_GLOBAL_AS* tri_idx = reinterpret_cast<const int WP_GLOBAL_AS*>(
+                    reinterpret_cast<uint64_t>(mesh.indices.data) + static_cast<uint64_t>(primitive_index * 3) * sizeof(int)
+                );
+                int i = tri_idx[0];
+                int j = tri_idx[1];
+                int k = tri_idx[2];
+#else
+                int i = bvh_load_int(mesh.indices.data, primitive_index * 3 + 0);
+                int j = bvh_load_int(mesh.indices.data, primitive_index * 3 + 1);
+                int k = bvh_load_int(mesh.indices.data, primitive_index * 3 + 2);
+#endif
 
-                vec3 p = mesh.points[i];
-                vec3 q = mesh.points[j];
-                vec3 r = mesh.points[k];
+                vec3 p = bvh_load_vec3(mesh.points.data, i);
+                vec3 q = bvh_load_vec3(mesh.points.data, j);
+                vec3 r = bvh_load_vec3(mesh.points.data, k);
 
                 float tri_t, tri_u, tri_v, tri_sign;
 
@@ -1510,14 +1536,14 @@ CUDA_CALLABLE WP_MESH_RAY_NOINLINE inline bool mesh_query_ray(
 
         float t0 = FLT_MAX;
         float t1 = FLT_MAX;
-        const bool h0 = mesh_query_ray_intersect_aabb(
-                            start, dir, rcp_dir, neg_origin_rcp, fast_aabb,
+        const bool h0 = intersect_ray_aabb_fma(
+                            rcp_dir, neg_origin_rcp,
                             vec3(left_lower.x, left_lower.y, left_lower.z),
                             vec3(left_upper.x, left_upper.y, left_upper.z), t0
                         )
             && t0 < min_t;
-        const bool h1 = mesh_query_ray_intersect_aabb(
-                            start, dir, rcp_dir, neg_origin_rcp, fast_aabb,
+        const bool h1 = intersect_ray_aabb_fma(
+                            rcp_dir, neg_origin_rcp,
                             vec3(right_lower.x, right_lower.y, right_lower.z),
                             vec3(right_upper.x, right_upper.y, right_upper.z), t1
                         )
@@ -1566,44 +1592,66 @@ CUDA_CALLABLE WP_MESH_RAY_NOINLINE inline bool mesh_query_ray(
     }
 
     if (min_face >= 0) {
-        const int i = mesh.indices[min_face * 3 + 0];
-        const int j = mesh.indices[min_face * 3 + 1];
-        const int k = mesh.indices[min_face * 3 + 2];
-        const vec3 p = mesh.points[i];
-        const vec3 q = mesh.points[j];
-        const vec3 r = mesh.points[k];
+        const int i = bvh_load_int(mesh.indices.data, min_face * 3 + 0);
+        const int j = bvh_load_int(mesh.indices.data, min_face * 3 + 1);
+        const int k = bvh_load_int(mesh.indices.data, min_face * 3 + 2);
+        const vec3 p = bvh_load_vec3(mesh.points.data, i);
+        const vec3 q = bvh_load_vec3(mesh.points.data, j);
+        const vec3 r = bvh_load_vec3(mesh.points.data, k);
 
-        // write outputs
-        u = min_u;
-        v = min_v;
-        sign = min_sign;
-        t = min_t;
-        normal = normalize(cross(q - p, r - p));
-        face = min_face;
-
-        return true;
-    } else {
-        return false;
+        hit.u = min_u;
+        hit.v = min_v;
+        hit.sign = min_sign;
+        hit.t = min_t;
+        hit.normal = normalize(cross(q - p, r - p));
+        hit.face = min_face;
     }
+    return hit;
+}
+
+CUDA_CALLABLE inline bool mesh_query_ray(
+    uint64_t id,
+    const vec3& start,
+    const vec3& dir,
+    float max_t,
+    float& t,
+    float& u,
+    float& v,
+    float& sign,
+    vec3& normal,
+    int& face,
+    int root = -1
+)
+{
+    const MeshRayHit hit = mesh_query_ray_impl(id, start, dir, max_t, root);
+    if (hit.face >= 0) {
+        u = hit.u;
+        v = hit.v;
+        sign = hit.sign;
+        t = hit.t;
+        normal = hit.normal;
+        face = hit.face;
+        return true;
+    }
+    return false;
 }
 
 CUDA_CALLABLE WP_MESH_RAY_NOINLINE inline bool
-mesh_query_ray_anyhit(uint64_t id, const vec3& start, const vec3& dir, float max_t, int root = -1)
+mesh_query_ray_anyhit(uint64_t id, vec3 start, vec3 dir, float max_t, int root = -1)
 {
     Mesh mesh = mesh_get(id);
 
     const vec3 ray_dir = mesh_query_ray_safe_dir(dir);
     const vec3 rcp_dir(1.0f / ray_dir[0], 1.0f / ray_dir[1], 1.0f / ray_dir[2]);
     const vec3 neg_origin_rcp(-start[0] * rcp_dir[0], -start[1] * rcp_dir[1], -start[2] * rcp_dir[2]);
-    const bool fast_aabb = mesh_query_ray_use_fast_aabb(dir);
 
-    const int root_idx = (root == -1) ? *mesh.bvh.root : root;
+    const int root_idx = (root == -1) ? bvh_load_int(mesh.bvh.root, 0) : root;
     const BVHPackedNodeHalf root_lower = bvh_load_node(mesh.bvh.node_lowers, root_idx);
     const BVHPackedNodeHalf root_upper = bvh_load_node(mesh.bvh.node_uppers, root_idx);
 
     float root_t = FLT_MAX;
-    if (!mesh_query_ray_intersect_aabb(
-            start, dir, rcp_dir, neg_origin_rcp, fast_aabb, vec3(root_lower.x, root_lower.y, root_lower.z),
+    if (!intersect_ray_aabb_fma(
+            rcp_dir, neg_origin_rcp, vec3(root_lower.x, root_lower.y, root_lower.z),
             vec3(root_upper.x, root_upper.y, root_upper.z), root_t
         )
         || root_t >= max_t) {
@@ -1621,15 +1669,14 @@ mesh_query_ray_anyhit(uint64_t id, const vec3& start, const vec3& dir, float max
             const int primitive_begin = bvh_query_node_lower_payload(cur_node);
             const int primitive_end = bvh_query_node_upper_payload(cur_node);
             for (int pc = primitive_begin; pc < primitive_end; ++pc) {
-                // See mesh_query_ray() for the architecture-dependent load policy.
-                int primitive_index = mesh.bvh.primitive_indices[pc];
-                int i = mesh.indices[primitive_index * 3 + 0];
-                int j = mesh.indices[primitive_index * 3 + 1];
-                int k = mesh.indices[primitive_index * 3 + 2];
+                int primitive_index = bvh_load_int(mesh.bvh.primitive_indices, pc);
+                int i = bvh_load_int(mesh.indices.data, primitive_index * 3 + 0);
+                int j = bvh_load_int(mesh.indices.data, primitive_index * 3 + 1);
+                int k = bvh_load_int(mesh.indices.data, primitive_index * 3 + 2);
 
-                vec3 p = mesh.points[i];
-                vec3 q = mesh.points[j];
-                vec3 r = mesh.points[k];
+                vec3 p = bvh_load_vec3(mesh.points.data, i);
+                vec3 q = bvh_load_vec3(mesh.points.data, j);
+                vec3 r = bvh_load_vec3(mesh.points.data, k);
 
                 float tri_t, tri_u, tri_v, tri_sign;
 
@@ -1655,14 +1702,14 @@ mesh_query_ray_anyhit(uint64_t id, const vec3& start, const vec3& dir, float max
 
         float t0 = FLT_MAX;
         float t1 = FLT_MAX;
-        const bool h0 = mesh_query_ray_intersect_aabb(
-                            start, dir, rcp_dir, neg_origin_rcp, fast_aabb,
+        const bool h0 = intersect_ray_aabb_fma(
+                            rcp_dir, neg_origin_rcp,
                             vec3(left_lower.x, left_lower.y, left_lower.z),
                             vec3(left_upper.x, left_upper.y, left_upper.z), t0
                         )
             && t0 < max_t;
-        const bool h1 = mesh_query_ray_intersect_aabb(
-                            start, dir, rcp_dir, neg_origin_rcp, fast_aabb,
+        const bool h1 = intersect_ray_aabb_fma(
+                            rcp_dir, neg_origin_rcp,
                             vec3(right_lower.x, right_lower.y, right_lower.z),
                             vec3(right_upper.x, right_upper.y, right_upper.z), t1
                         )

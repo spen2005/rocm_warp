@@ -159,6 +159,199 @@ def _find_matching_brace(s: str, open_pos: int) -> int:
     return -1
 
 
+def _maybe_emit_fast_math_func_sibling(
+    adj,
+    c_func_name: str,
+    return_type: str,
+    forward_args: list[str],
+    forward_body: str,
+) -> str:
+    """Emit general gfx1201 fast-path siblings for pure read-only @wp.func helpers:
+    1. `normalize_with_norm` pattern (length + div -> rsqrtf + mul) -> `<name>_hip_fast`.
+    2. Heavy iterative transcendental solver (`start_while_` + >=2 trig ops) -> `noinline`
+       sibling `<name>_hip_noinline` so cold Newton loops don't inflate caller VGPRs/I$.
+    3. Transitive propagation: pure callers of (1) or (2) get `<name>_hip_fast`.
+    """
+    adj.hip_fast_func_name = None
+    # Skip functions with array parameters or side effects
+    if any(matches_array_class(a.type, array) for a in getattr(adj, "args", ())):
+        return ""
+    if any(tok in forward_body for tok in ("wp::array_store(", "wp::store(", "atomic_", "wp_hip_atomic_")):
+        return ""
+
+    # Pattern 1: void fn(vec<2|3, f32> x, vec<2|3, f32>& r0, f32& r1) doing length + div
+    if (
+        return_type == "void"
+        and len(forward_args) == 3
+        and "wp::length(" in forward_body
+        and "wp::div(" in forward_body
+        and "start_while_" not in forward_body
+        and "start_for_" not in forward_body
+    ):
+        m_v = re.match(r"^\s*wp::vec_t<([23]),\s*wp::float32>\s+(var_[a-zA-Z0-9_]+)\s*$", forward_args[0])
+        m_r0 = re.match(r"^\s*wp::vec_t<([23]),\s*wp::float32>\s*&\s*(ret_0)\s*$", forward_args[1])
+        m_r1 = re.match(r"^\s*wp::float32\s*&\s*(ret_1)\s*$", forward_args[2])
+        if m_v and m_r0 and m_r1 and m_v.group(1) == m_r0.group(1):
+            xname = m_v.group(2)
+            code_only = "\n".join(line.split("//", 1)[0].strip() for line in forward_body.splitlines())
+            if (
+                f"wp::length({xname})" in code_only
+                and f"wp::div({xname}," in code_only
+                and "ret_0 = " in code_only
+                and "ret_1 = " in code_only
+            ):
+                fast_name = f"{c_func_name}_hip_fast"
+                adj.hip_fast_func_name = fast_name
+                args_str = ",\n    ".join(forward_args)
+                return (
+                    f"\n#if defined(__gfx1201__)\n"
+                    f"static inline __device__ void {fast_name}(\n"
+                    f"    {args_str})\n"
+                    f"{{\n"
+                    f"    const wp::float32 _len2 = wp::dot({xname}, {xname});\n"
+                    f"    if (_len2 == 0.0f) {{ ret_0 = {xname}; ret_1 = 0.0f; return; }}\n"
+                    f"    const wp::float32 _inv = rsqrtf(_len2);\n"
+                    f"    ret_0 = {xname} * _inv;\n"
+                    f"    ret_1 = _len2 * _inv;\n"
+                    f"}}\n"
+                    f"#endif\n"
+                )
+
+    # Pattern 1b: float32 safe_div(float32 x, float32 y) doing where(y != 0, y, eps) + div -> x * rcpf(d)
+    if (
+        return_type == "wp::float32"
+        and len(forward_args) == 2
+        and "wp::div(" in forward_body
+        and "wp::where(" in forward_body
+        and "start_while_" not in forward_body
+        and "start_for_" not in forward_body
+    ):
+        m_x = re.match(r"^\s*wp::float32\s+(var_[a-zA-Z0-9_]+)\s*$", forward_args[0])
+        m_y = re.match(r"^\s*wp::float32\s+(var_[a-zA-Z0-9_]+)\s*$", forward_args[1])
+        if m_x and m_y:
+            xname, yname = m_x.group(1), m_y.group(1)
+            code_only = "\n".join(line.split("//", 1)[0].strip() for line in forward_body.splitlines())
+            m_where = re.search(
+                rf"wp::where\(\s*var_\d+\s*,\s*{re.escape(yname)}\s*,\s*(?P<eps>var_\d+)\s*\)",
+                code_only,
+            )
+            m_eps = (
+                re.search(
+                    rf"const\s+wp::float32\s+{re.escape(m_where.group('eps'))}\s*=\s*([0-9.eE+-]+)\s*;",
+                    code_only,
+                )
+                if m_where is not None
+                else None
+            )
+            if (
+                m_eps is not None
+                and f"({yname} != " in code_only
+                and f"wp::div({xname}," in code_only
+                and code_only.count("wp::div(") == 1
+                and code_only.count("wp::where(") == 1
+            ):
+                eps_lit = m_eps.group(1)
+                try:
+                    eps_val = float(eps_lit)
+                except ValueError:
+                    eps_val = 0.0
+                if eps_val > 0.0:
+                    fast_name = f"{c_func_name}_hip_fast"
+                    adj.hip_fast_func_name = fast_name
+                    args_str = ",\n    ".join(forward_args)
+                    return (
+                        f"\n#if defined(__gfx1201__)\n"
+                        f"static inline __device__ wp::float32 {fast_name}(\n"
+                        f"    {args_str})\n"
+                        f"{{\n"
+                        f"    const wp::float32 _d = ({yname} != 0.0f) ? {yname} : {eps_lit}f;\n"
+                        f"    return {xname} * __builtin_amdgcn_rcpf(_d);\n"
+                        f"}}\n"
+                        f"template <unsigned _N>\n"
+                        f"static inline __device__ wp::vec_t<_N, wp::float32> {fast_name}(\n"
+                        f"    wp::vec_t<_N, wp::float32> {xname}, wp::float32 {yname})\n"
+                        f"{{\n"
+                        f"    const wp::float32 _d = ({yname} != 0.0f) ? {yname} : {eps_lit}f;\n"
+                        f"    return {xname} * __builtin_amdgcn_rcpf(_d);\n"
+                        f"}}\n"
+                        f"#endif\n"
+                    )
+
+    # Pattern 1c: float32 norm_l2(vec<2|3|4, f32> v) doing wp::length(v) -> __builtin_amdgcn_sqrtf(wp::dot(v, v))
+    if (
+        return_type == "wp::float32"
+        and len(forward_args) == 1
+        and "wp::length(" in forward_body
+        and "start_while_" not in forward_body
+        and "start_for_" not in forward_body
+    ):
+        m_v = re.match(r"^\s*wp::vec_t<([234]),\s*wp::float32>\s+(var_[a-zA-Z0-9_]+)\s*$", forward_args[0])
+        if m_v is not None:
+            vname = m_v.group(2)
+            code_only = "\n".join(line.split("//", 1)[0].strip() for line in forward_body.splitlines())
+            if (
+                f"wp::length({vname})" in code_only
+                and code_only.count("wp::length(") == 1
+                and code_only.count("return ") == 1
+            ):
+                fast_name = f"{c_func_name}_hip_fast"
+                adj.hip_fast_func_name = fast_name
+                args_str = ",\n    ".join(forward_args)
+                return (
+                    f"\n#if defined(__gfx1201__)\n"
+                    f"static inline __device__ wp::float32 {fast_name}(\n"
+                    f"    {args_str})\n"
+                    f"{{\n"
+                    f"    return __builtin_amdgcn_sqrtf(wp::dot({vname}, {vname}));\n"
+                    f"}}\n"
+                    f"#endif\n"
+                )
+
+    # Collect direct callees that already have a fast/noinline sibling
+    callee_repls: dict[str, str] = {}
+    for sub in getattr(adj, "called_user_functions", ()):
+        s_adj = getattr(sub, "adj", None)
+        fname = getattr(s_adj, "hip_fast_func_name", None) if s_adj is not None else None
+        if fname:
+            # Map base C name (strip _hip_fast / _hip_noinline) -> fast name
+            base_c = fname.rsplit("_hip_", 1)[0]
+            callee_repls[base_c] = fname
+
+    rewritten_body = forward_body
+    body_changed = False
+    for base_c, fast_c in callee_repls.items():
+        pat = re.compile(rf"\b{re.escape(base_c)}\s*\(")
+        new_body, cnt = pat.subn(f"{fast_c}(", rewritten_body)
+        if cnt > 0:
+            rewritten_body = new_body
+            body_changed = True
+
+    if "start_while_" not in rewritten_body and "wp::atan2(" in rewritten_body:
+        rewritten_body = rewritten_body.replace("wp::atan2(", "wp_hip_fast_atan2(")
+        body_changed = True
+
+    # Pattern 2: Propagate fast-math callees to pure callers (never noinline functions with ref out-params)
+    if body_changed:
+        if "wp::div(" in rewritten_body:
+            rewritten_body = rewritten_body.replace("wp::div(", "wp_hip_fast_div(")
+        if "wp::sqrt(" in rewritten_body and "wp::float64" not in rewritten_body and "wp::float64" not in "".join(forward_args):
+            rewritten_body = rewritten_body.replace("wp::sqrt(", "__builtin_amdgcn_sqrtf(")
+        fast_name = f"{c_func_name}_hip_fast"
+        adj.hip_fast_func_name = fast_name
+        args_str = ",\n    ".join(forward_args)
+        return (
+            f"\n#if defined(__gfx1201__)\n"
+            f"static inline __device__ {return_type} {fast_name}(\n"
+            f"    {args_str})\n"
+            f"{{\n"
+            f"{rewritten_body}\n"
+            f"}}\n"
+            f"#endif\n"
+        )
+
+    return ""
+
+
 def maybe_emit_lds_atomic_func_sibling(
     adj,
     c_func_name: str,
@@ -175,7 +368,7 @@ def maybe_emit_lds_atomic_func_sibling(
     """
     adj.hip_lds_atomic_spec = None
     if "wp_hip_atomic_add_f32_noret(" not in forward_body:
-        return ""
+        return _maybe_emit_fast_math_func_sibling(adj, c_func_name, return_type, forward_args, forward_body)
     if return_type != "void":
         return ""
 
@@ -229,6 +422,287 @@ def maybe_emit_lds_atomic_func_sibling(
     args_str = ",\n    ".join(lds_args)
 
     adj.hip_lds_atomic_spec = (c_func_name, arr_idx, row_idx)
+    adj.hip_lds_atomic_compact_spec = None
+
+    # Also emit a compact-pointer `__attribute__((noinline))` sibling `<c_func_name>_lds_noinline`
+    # when all other array params are read-only 1D or row-indexed 2D arrays. Passing raw pointers
+    # + dim instead of 80B `wp::array_t` structs by value keeps all args inside the 32-VGPR
+    # AMDGPU ABI limit (zero scratch spills) when a kernel calls the helper >= 4 times.
+    noinline_src = ""
+    compact_arr_info: list[tuple[int, int, int, str]] = []
+    compact_ok = True
+    compact_body = lds_body
+    compact_args = list(forward_args)
+    compact_args[arr_idx] = f"float __attribute__((address_space(3)))* __restrict__ {arr_name}"
+    extra_compact_args: list[str] = []
+    # Strip redundant address_space(3) cast on arr_name inside compact_body
+    compact_body = compact_body.replace(
+        f"(float __attribute__((address_space(3)))*)({arr_name} + ",
+        f"({arr_name} + ",
+    )
+
+    for i, a in enumerate(adj.args):
+        if i == arr_idx or not matches_array_class(a.type, array):
+            continue
+        pname = a.emit()
+        ep = re.escape(pname)
+        if a.type.ndim not in (1, 2):
+            compact_ok = False
+            break
+        if re.search(rf"wp::(?:array_store|store|view)\([^;]*\b{ep}\b|atomic_[^(]*\([^;]*\b{ep}\b|\b{ep}\.(?:shape|strides)\b", compact_body):
+            compact_ok = False
+            break
+        m_ctype = re.match(r"^\s*wp::array_t<(.+)>\s+" + ep + r"\s*$", forward_args[i])
+        if m_ctype is None:
+            compact_ok = False
+            break
+        elem_ctype = m_ctype.group(1).strip()
+        elem_bytes = type_size_in_bytes(a.type.dtype)
+        if a.type.ndim == 1:
+            addr_pat = re.compile(
+                rf"(?P<ptr>var_[a-zA-Z0-9_]+)\s*=\s*wp::address\(\s*{ep}\s*,\s*(?P<idx>var_[a-zA-Z0-9_]+)\s*\)\s*;"
+                + ws
+                + rf"(?P<dst>var_[a-zA-Z0-9_]+)\s*=\s*wp::load\(\s*(?P=ptr)\s*,\s*{ep}\s*,\s*var_[a-zA-Z0-9_]+\s*\)\s*;"
+            )
+            compact_body = addr_pat.sub(
+                lambda m, _p=pname: (
+                    f"{m.group('dst')} = {_p}[static_cast<unsigned int>(({m.group('idx')} < 0) ? ({m.group('idx')} + {_p}_n) : {m.group('idx')})];"
+                ),
+                compact_body,
+            )
+        else:
+            # 2D array must only be indexed by row_name in dim 0
+            addr_pat = re.compile(
+                rf"(?P<ptr>var_[a-zA-Z0-9_]+)\s*=\s*wp::address\(\s*{ep}\s*,\s*{re.escape(row_name)}\s*,\s*(?P<idx>var_[a-zA-Z0-9_]+)\s*\)\s*;"
+                + ws
+                + rf"(?P<dst>var_[a-zA-Z0-9_]+)\s*=\s*wp::load\(\s*(?P=ptr)\s*,\s*{ep}\s*,\s*var_[a-zA-Z0-9_]+\s*\)\s*;"
+            )
+            compact_body = addr_pat.sub(
+                lambda m, _p=pname: (
+                    f"{m.group('dst')} = {_p}[static_cast<unsigned int>(({m.group('idx')} < 0) ? ({m.group('idx')} + {_p}_n) : {m.group('idx')})];"
+                ),
+                compact_body,
+            )
+        # Verify no remaining wp::address/index/load references to pname
+        if re.search(rf"wp::(?:address|index|load)\([^;]*\b{ep}\b", compact_body):
+            compact_ok = False
+            break
+        compact_args[i] = f"const {elem_ctype} __attribute__((address_space(1)))* __restrict__ {pname}"
+        extra_compact_args.append(f"wp::int32 {pname}_n")
+        compact_arr_info.append((i, a.type.ndim, elem_bytes, elem_ctype))
+
+    adj.hip_lds_atomic_ro3_spec = None
+    if compact_ok and compact_arr_info:
+        # Identify indices provably > 0 inside `while (idx > 0 ...)` so we can omit
+        # redundant negative-index wrap checks and their `_n` ABI arguments (saves 3+ VGPRs).
+        nonneg_idx_vars: set[str] = set()
+        for m_gt0 in re.finditer(
+            r"(?P<c>var_\d+)\s*=\s*\((?P<v>var_\d+)\s*>\s*(?P<z>var_\d+)\);",
+            compact_body,
+        ):
+            zvar = m_gt0.group("z")
+            if re.search(rf"\bconst\s+wp::int32\s+{re.escape(zvar)}\s*=\s*0\s*;", compact_body):
+                nonneg_idx_vars.add(m_gt0.group("v"))
+        # Variables already used as direct LDS offsets in ds_faddf(arr + idx, ...) are non-negative
+        for m_ds in re.finditer(
+            rf"__builtin_amdgcn_ds_faddf\(\s*\(\s*{re.escape(arr_name)}\s*\+\s*(?P<v>var_\d+)\s*\)",
+            compact_body,
+        ):
+            nonneg_idx_vars.add(m_ds.group("v"))
+
+        # Check which compact array params actually need `_n` (if any load uses an index not in nonneg_idx_vars)
+        kept_extra_args: list[str] = []
+        kept_extra_pindices: list[int] = []
+        for idx_ci, (pidx, ndim, eb, ect) in enumerate(compact_arr_info):
+            pname = adj.args[pidx].emit()
+            ep = re.escape(pname)
+            # Replace `[static_cast<unsigned int>((idx < 0) ? (idx + pname_n) : idx)]` with
+            # `[static_cast<unsigned int>(idx)]` when idx is in nonneg_idx_vars.
+            if nonneg_idx_vars:
+                for nv in nonneg_idx_vars:
+                    compact_body = compact_body.replace(
+                        f"{pname}[static_cast<unsigned int>(({nv} < 0) ? ({nv} + {pname}_n) : {nv})]",
+                        f"{pname}[static_cast<unsigned int>({nv})]",
+                    )
+            if f"{pname}_n" in compact_body:
+                kept_extra_args.append(f"wp::int32 {pname}_n")
+                kept_extra_pindices.append(pidx)
+        extra_compact_args = kept_extra_args
+
+        # Re-scalarize wave-uniform 64-bit address_space(1) base pointers into SGPRs
+        # inside the noinline helper (every wave32 in rewrite_2d_row_lds_atomics owns a
+        # single row, so all 1D and 2D-row base pointers are wave-uniform). Eliminates
+        # 64-bit VGPR carry-add on every load inside inner loops and frees ~10 VGPRs.
+        scalarize_lines: list[str] = []
+        for pidx, _, _, ect in compact_arr_info:
+            pname = adj.args[pidx].emit()
+            scalarize_lines.append(
+                f"    {{ const unsigned long long _su = reinterpret_cast<unsigned long long>({pname}); "
+                f"const unsigned long long _su2 = static_cast<unsigned long long>(static_cast<unsigned int>(__builtin_amdgcn_readfirstlane(static_cast<int>(static_cast<unsigned int>(_su))))) "
+                f"| (static_cast<unsigned long long>(static_cast<unsigned int>(__builtin_amdgcn_readfirstlane(static_cast<int>(static_cast<unsigned int>(_su >> 32))))) << 32); "
+                f"{pname} = reinterpret_cast<const {ect} __attribute__((address_space(1)))*>(_su2); }}"
+            )
+        # Also re-scalarize the 32-bit address_space(3) output pointer into an SGPR.
+        scalarize_lines.append(
+            f"    {arr_name} = reinterpret_cast<float __attribute__((address_space(3)))*>(__builtin_amdgcn_readfirstlane(reinterpret_cast<unsigned int>({arr_name})));"
+        )
+        # Eliminate duplicate 1D array load immediately after a while-loop break on the same index:
+        #   while (...) { s = ...; v1 = arr[expr(s)]; if (v1 <= d) goto end_while; ... }
+        #   end_while:; ... if (cond) { v2 = arr[expr(s)]; ... }
+        # (Here v1 already holds arr[expr(s)] when the loop exited via break with ptr >= 0.)
+        opt_compact_body = compact_body
+        m_dup = re.search(
+            r"(?P<v1>var_\d+)\s*=\s*(?P<arr>var_[a-zA-Z0-9_]+)\[(?P<iexpr>[^\]]+)\];"
+            + ws
+            + r"var_\d+\s*=\s*\((?P=v1)\s*<=\s*(?P<dof>var_\d+)\);"
+            + ws
+            + r"if\s*\(var_\d+\)\s*\{\s*(?://[^\n]*\n\s*)?goto\s+end_while_(?P<wid>\d+);\s*\}",
+            opt_compact_body,
+        )
+        if m_dup is not None:
+            v1_tok = m_dup.group("v1")
+            arr_tok = m_dup.group("arr")
+            iexpr_tok = m_dup.group("iexpr")
+            wid = m_dup.group("wid")
+            end_lbl = f"end_while_{wid}:;"
+            end_pos = opt_compact_body.find(end_lbl, m_dup.end())
+            if end_pos >= 0:
+                after_end = opt_compact_body[end_pos:]
+                dup_pat = re.compile(
+                    rf"(?P<v2>var_\d+)\s*=\s*{re.escape(arr_tok)}\[{re.escape(iexpr_tok)}\];"
+                )
+                m_dup2 = dup_pat.search(after_end)
+                if m_dup2 is not None and m_dup2.start() < 400:
+                    opt_compact_body = (
+                        opt_compact_body[: end_pos + m_dup2.start()]
+                        + f"{m_dup2.group('v2')} = {v1_tok};"
+                        + opt_compact_body[end_pos + m_dup2.end() :]
+                    )
+
+        # Hoist loop-invariant scalar triple product:
+        #   jacp = cdof_lin + wp::cross(cdof_ang, offset); J = wp::dot(jacp, vec) * scale;
+        #   ==> J = wp::dot(cdof_lin, vec * scale) + wp::dot(cdof_ang, wp::cross(offset, vec * scale));
+        m_stp = re.search(
+            r"(?P<cang>var_\d+)\s*=\s*wp::spatial_top\((?P<cdof>var_\d+)\);"
+            + ws
+            + r"(?P<clin>var_\d+)\s*=\s*wp::spatial_bottom\((?P=cdof)\);"
+            + ws
+            + r"(?P<cr>var_\d+)\s*=\s*wp::cross\((?P=cang),\s*(?P<off>var_[a-zA-Z0-9_]+)\);"
+            + ws
+            + r"(?P<jp>var_\d+)\s*=\s*wp::add\((?P=clin),\s*(?P=cr)\);"
+            + ws
+            + r"(?P<dt>var_\d+)\s*=\s*wp::dot\((?P=jp),\s*(?P<vec>var_[a-zA-Z0-9_]+)\);"
+            + ws
+            + r"(?P<jv>var_\d+)\s*=\s*wp::mul\((?P=dt),\s*(?P<sc>var_[a-zA-Z0-9_]+)\);",
+            opt_compact_body,
+        )
+        stp_hoist = ""
+        if (
+            m_stp is not None
+            and m_stp.group("off") in param_by_name
+            and m_stp.group("vec") in param_by_name
+            and m_stp.group("sc") in param_by_name
+        ):
+            off_p, vec_p, sc_p = m_stp.group("off"), m_stp.group("vec"), m_stp.group("sc")
+            stp_hoist = (
+                f"    const wp::vec_t<3, wp::float32> _stp_wlin = wp::mul({vec_p}, {sc_p});\n"
+                f"    const wp::vec_t<3, wp::float32> _stp_wang = wp::cross({off_p}, _stp_wlin);\n"
+            )
+            opt_compact_body = (
+                opt_compact_body[: m_stp.start()]
+                + f"{m_stp.group('cang')} = wp::spatial_top({m_stp.group('cdof')});\n"
+                + f"                {m_stp.group('clin')} = wp::spatial_bottom({m_stp.group('cdof')});\n"
+                + f"                {m_stp.group('jv')} = wp::dot({m_stp.group('clin')}, _stp_wlin) + wp::dot({m_stp.group('cang')}, _stp_wang);"
+                + opt_compact_body[m_stp.end() :]
+            )
+
+        drop_row_compact = not bool(re.search(rf"\b{re.escape(row_name)}\b", opt_compact_body))
+        compact_args_final = [a for idx_a, a in enumerate(compact_args) if not (drop_row_compact and idx_a == row_idx)]
+        noinline_body = "\n".join(scalarize_lines) + "\n" + stp_hoist + opt_compact_body
+        all_compact_args = ",\n    ".join(compact_args_final + extra_compact_args)
+        adj.hip_lds_atomic_compact_spec = (
+            c_func_name,
+            tuple(compact_arr_info),
+            tuple(kept_extra_pindices),
+            row_idx if drop_row_compact else -1,
+        )
+        noinline_src = (
+            f"\nstatic __attribute__((noinline)) __device__ void {c_func_name}_lds_noinline(\n"
+            f"    {all_compact_args})\n"
+            f"{{\n"
+            f"{noinline_body}\n"
+            f"}}\n"
+        )
+        # If there is exactly one read-only 2D array param with 4B-aligned element size,
+        # emit a unified LDS/global-capable compact sibling that uses native address_space(3)
+        # ds_load when the pointer lies in LDS (__builtin_amdgcn_is_shared) and address_space(1)
+        # global_load otherwise — avoiding dual call sites and keeping VGPR count <= 96.
+        ro2d_list = [info for info in compact_arr_info if info[1] == 2 and (info[2] % 4) == 0]
+        if len(ro2d_list) == 1:
+            ro_idx, _, ro_eb, ro_ect = ro2d_list[0]
+            ro_pname = adj.args[ro_idx].emit()
+            ro3_args = list(compact_args)
+            ro3_args[ro_idx] = f"const {ro_ect}* __restrict__ {ro_pname}"
+            ro3_scalarize = [
+                ln for ln in scalarize_lines if f"({ro_pname})" not in ln
+            ]
+            ro3_scalarize.append(
+                f"    {{ const unsigned long long _su = reinterpret_cast<unsigned long long>({ro_pname}); "
+                f"const unsigned long long _su2 = static_cast<unsigned long long>(static_cast<unsigned int>(__builtin_amdgcn_readfirstlane(static_cast<int>(static_cast<unsigned int>(_su))))) "
+                f"| (static_cast<unsigned long long>(static_cast<unsigned int>(__builtin_amdgcn_readfirstlane(static_cast<int>(static_cast<unsigned int>(_su >> 32))))) << 32); "
+                f"{ro_pname} = reinterpret_cast<const {ro_ect}*>(_su2); }}"
+            )
+            ro3_hoist_shared = (
+                f"    const bool _ro_is_lds = __builtin_amdgcn_is_shared({ro_pname});\n"
+                f"    const {ro_ect} __attribute__((address_space(3)))* __restrict__ _ro_p3 = (const {ro_ect} __attribute__((address_space(3)))*)({ro_pname});\n"
+                f"    const {ro_ect} __attribute__((address_space(1)))* __restrict__ _ro_p1 = (const {ro_ect} __attribute__((address_space(1)))*)({ro_pname});\n"
+            )
+            def _repl_ro3_load(m: re.Match) -> str:
+                dst = m.group("dst")
+                iexpr = m.group("iexpr")
+                if ro_eb == 24 and ro_ect == "wp::vec_t<6, wp::float32>":
+                    return (
+                        f"{{ const unsigned int _ro_i = {iexpr}; "
+                        f"if (_ro_is_lds) {{ "
+                        f"const float2 __attribute__((address_space(3)))* _p32 = (const float2 __attribute__((address_space(3)))*)(_ro_p3 + _ro_i); "
+                        f"const float2 _a = _p32[0], _b = _p32[1], _c = _p32[2]; "
+                        f"{dst}[0] = _a.x; {dst}[1] = _a.y; {dst}[2] = _b.x; {dst}[3] = _b.y; {dst}[4] = _c.x; {dst}[5] = _c.y; }} "
+                        f"else {{ {dst} = _ro_p1[_ro_i]; }} }}"
+                    )
+                return (
+                    f"{{ const unsigned int _ro_i = {iexpr}; "
+                    f"if (_ro_is_lds) {{ {dst} = _ro_p3[_ro_i]; }} "
+                    f"else {{ {dst} = _ro_p1[_ro_i]; }} }}"
+                )
+
+            ro3_body = re.sub(
+                rf"(?P<dst>var_[a-zA-Z0-9_]+)\s*=\s*{re.escape(ro_pname)}\[(?P<iexpr>[^\]]+)\];",
+                _repl_ro3_load,
+                opt_compact_body,
+            )
+            ro3_body_inline = ro3_hoist_shared + stp_hoist + ro3_body
+            ro3_body_noinline = "\n".join(ro3_scalarize) + "\n" + ro3_hoist_shared + stp_hoist + ro3_body
+            # Drop unused row_name parameter from ro3_args to save 1 VGPR in ABI
+            drop_row = not bool(re.search(rf"\b{re.escape(row_name)}\b", ro3_body))
+            if drop_row:
+                ro3_args_final = [a for idx_a, a in enumerate(ro3_args) if idx_a != row_idx]
+            else:
+                ro3_args_final = ro3_args
+            all_ro3_args = ",\n    ".join(ro3_args_final + extra_compact_args)
+            adj.hip_lds_atomic_ro3_spec = (c_func_name, ro_idx, ro_eb, ro_ect, row_idx if drop_row else -1)
+            noinline_src += (
+                f"\nstatic inline __device__ void {c_func_name}_lds_ro3_inline(\n"
+                f"    {all_ro3_args})\n"
+                f"{{\n"
+                f"{ro3_body_inline}\n"
+                f"}}\n"
+                f"\nstatic __attribute__((noinline)) __device__ void {c_func_name}_lds_ro3_noinline(\n"
+                f"    {all_ro3_args})\n"
+                f"{{\n"
+                f"{ro3_body_noinline}\n"
+                f"}}\n"
+            )
+
     return (
         f"\n#if defined(__gfx1201__)\n"
         f"static inline __device__ void {c_func_name}_lds(\n"
@@ -236,6 +710,7 @@ def maybe_emit_lds_atomic_func_sibling(
         f"{{\n"
         f"{lds_body}\n"
         f"}}\n"
+        f"{noinline_src}"
         f"#endif\n"
     )
 
@@ -354,6 +829,79 @@ def maybe_emit_lds_dirty_func_sibling(
     args_str = ",\n    ".join(dirty_args)
     arr_indices = tuple(param_by_name[aname][0] for aname in target_arr_names)
     adj.hip_lds_dirty_spec = (c_func_name, arr_indices, row_idx)
+
+    # Also emit a direct address_space(3) pointer sibling `<c_func_name>_lds_raw` for
+    # Tail-Zero-Split LDS staging (eliminates 64-bit array_t stride math and bounds checks).
+    adj.hip_lds_raw_spec = None
+    raw_src = ""
+    raw_args = list(forward_args)
+    raw_elem_ctypes: list[str] = []
+    raw_ok = True
+    for aname in target_arr_names:
+        aidx = param_by_name[aname][0]
+        m_ct = re.match(r"^\s*wp::array_t<(.+)>\s+" + re.escape(aname) + r"\s*$", forward_args[aidx])
+        if m_ct is None:
+            raw_ok = False
+            break
+        ect = m_ct.group(1).strip()
+        raw_elem_ctypes.append(ect)
+        raw_args[aidx] = f"{ect} __attribute__((address_space(3)))* __restrict__ {aname}"
+    if raw_ok:
+        def _repl_comp_raw(m: re.Match) -> str:
+            if m.group("arr") not in target_set:
+                return m.group(0)
+            return f"{m.group('arr')}[static_cast<unsigned int>({m.group('col')})][{m.group('comp')}] = {m.group('val')};"
+
+        def _repl_arr_raw(m: re.Match) -> str:
+            if m.group("arr") not in target_set:
+                return m.group(0)
+            return f"{m.group('arr')}[static_cast<unsigned int>({m.group('col')})] = {m.group('val')};"
+
+        raw_body = comp_store_pat.sub(_repl_comp_raw, forward_body)
+        raw_body = arr_store_pat.sub(_repl_arr_raw, raw_body)
+        # Drop dead `var_k = &(wp::index(arr, row, col));` statements if var_k is otherwise unused
+        dead_idx_pat = re.compile(
+            r"(?P<v>var_\d+)\s*=\s*&\(\s*wp::index\(\s*(?P<arr>var_[a-zA-Z0-9_]+)\s*,\s*(?P<row>var_[a-zA-Z0-9_]+)\s*,\s*(?P<col>var_[a-zA-Z0-9_]+)\s*\)\s*\)\s*;"
+        )
+        for dm in list(dead_idx_pat.finditer(raw_body)):
+            if dm.group("arr") in target_set:
+                vname = dm.group("v")
+                stripped = raw_body.replace(dm.group(0), "", 1)
+                # Count non-declaration uses of vname (in forward section)
+                fwd_p = stripped.find("// forward")
+                if fwd_p >= 0 and not re.search(rf"\b{re.escape(vname)}\b", stripped[fwd_p:]):
+                    raw_body = stripped
+        # Verify no remaining wp::index / wp::address / .shape / .strides on target arrays
+        raw_code = "\n".join(line.split("//", 1)[0] for line in raw_body.splitlines())
+        for aname in target_arr_names:
+            ep = re.escape(aname)
+            if re.search(rf"wp::(?:index|address|array_store|store|load)\([^;]*\b{ep}\b|\b{ep}\.(?:shape|strides|data)\b", raw_code):
+                raw_ok = False
+                break
+        if raw_ok:
+            # Fast power-of-2 non-negative floordiv/mod when divisor is const 2
+            c2_vars = set(re.findall(r"\bconst\s+wp::int32\s+(var_\d+)\s*=\s*2\s*;", raw_body))
+            for c2 in c2_vars:
+                raw_body = re.sub(
+                    rf"\bwp::floordiv\(\s*(var_[a-zA-Z0-9_]+)\s*,\s*{re.escape(c2)}\s*\)",
+                    rf"((\1 >= 0) ? (\1 >> 1) : wp::floordiv(\1, {c2}))",
+                    raw_body,
+                )
+                raw_body = re.sub(
+                    rf"\bwp::mod\(\s*(var_[a-zA-Z0-9_]+)\s*,\s*{re.escape(c2)}\s*\)",
+                    rf"((\1 >= 0) ? (\1 & 1) : wp::mod(\1, {c2}))",
+                    raw_body,
+                )
+            adj.hip_lds_raw_spec = (c_func_name, arr_indices, row_idx, tuple(raw_elem_ctypes))
+            raw_args_str = ",\n    ".join(raw_args)
+            raw_src = (
+                f"\nstatic inline __device__ void {c_func_name}_lds_raw(\n"
+                f"    {raw_args_str})\n"
+                f"{{\n"
+                f"{raw_body}\n"
+                f"}}\n"
+            )
+
     return (
         f"\n#if defined(__gfx1201__)\n"
         f"static inline __device__ void {c_func_name}_lds_dirty(\n"
@@ -361,8 +909,77 @@ def maybe_emit_lds_dirty_func_sibling(
         f"{{\n"
         f"{dirty_body}\n"
         f"}}\n"
+        f"{raw_src}"
         f"#endif\n"
     )
+
+
+def _hoist_uniform_2d_ro_loads(
+    adj,
+    exec_code: str,
+    x_var: str,
+    excluded: set[str],
+    guard_checks: list[str],
+) -> tuple[str, str]:
+    """Hoist wave-uniform 2D read-only row base pointers into SGPRs inside row-owned LDS loops.
+
+    Replaces `ptr = wp::address(arr, x_var, col); dst = wp::load(ptr, arr, ...);` with
+    direct address_space(1) indexing off an SGPR-scalarized row pointer `_uro_<arr>`,
+    eliminating per-load 64-bit `row * strides[0]` multiply-adds and negative-row checks.
+    """
+    ws = r"(?:\s*(?://[^\n]*|#[^\n]*)?\n)*\s*"
+    decls: list[str] = []
+    out_code = exec_code
+    for arg in adj.args:
+        if not (matches_array_class(arg.type, array) and arg.type.ndim == 2):
+            continue
+        pname = arg.emit()
+        if pname in excluded:
+            continue
+        ep = re.escape(pname)
+        # Must be read-only (no stores, atomics, or views)
+        if re.search(rf"wp::(?:array_store|store|view)\([^;]*\b{ep}\b|atomic_[^(]*\([^;]*\b{ep}\b", out_code):
+            continue
+        eb = type_size_in_bytes(arg.type.dtype)
+        if eb < 4 or (eb % 4) != 0:
+            continue
+        m_ct = re.match(r"^\s*wp::array_t<(.+)>\s*$", arg.ctype())
+        if m_ct is None:
+            continue
+        ect = m_ct.group(1).strip()
+        load_pat = re.compile(
+            rf"(?P<ptr>var_[a-zA-Z0-9_]+)\s*=\s*wp::address\(\s*{ep}\s*,\s*{re.escape(x_var)}\s*,\s*(?P<col>var_[a-zA-Z0-9_]+)\s*\)\s*;"
+            + ws
+            + rf"(?P<dst>var_[a-zA-Z0-9_]+)\s*=\s*wp::load\(\s*(?P=ptr)\s*,\s*{ep}\s*,\s*var_[a-zA-Z0-9_]+\s*\)\s*;"
+        )
+        if not load_pat.search(out_code):
+            continue
+        new_code, cnt = load_pat.subn(
+            lambda m, _p=pname: (
+                f"{m.group('dst')} = _uro_{_p}[static_cast<unsigned int>(({m.group('col')} < 0) ? ({m.group('col')} + {_p}.shape[1]) : {m.group('col')})];"
+            ),
+            out_code,
+        )
+        if cnt == 0:
+            continue
+        out_code = new_code
+        for g in (
+            f"({pname}.strides[1] == {eb})",
+            f"({pname}.strides[0] >= 0)",
+            f"({pname}.shape[0] == static_cast<int>(_lds_s0))",
+        ):
+            if g not in guard_checks:
+                guard_checks.append(g)
+        decls.append(
+            f"                const unsigned long long _uro_{pname}_u = reinterpret_cast<unsigned long long>("
+            f"reinterpret_cast<const unsigned char*>({pname}.data) + static_cast<size_t>(_lds_row) * static_cast<size_t>({pname}.strides[0]));\n"
+            f"                const unsigned long long _uro_{pname}_s = "
+            f"static_cast<unsigned long long>(static_cast<unsigned int>(__builtin_amdgcn_readfirstlane(static_cast<int>(static_cast<unsigned int>(_uro_{pname}_u))))) | "
+            f"(static_cast<unsigned long long>(static_cast<unsigned int>(__builtin_amdgcn_readfirstlane(static_cast<int>(static_cast<unsigned int>(_uro_{pname}_u >> 32))))) << 32);\n"
+            f"                const {ect} __attribute__((address_space(1)))* __restrict__ _uro_{pname} = "
+            f"reinterpret_cast<const {ect} __attribute__((address_space(1)))*>(_uro_{pname}_s);\n"
+        )
+    return out_code, "".join(decls)
 
 
 def rewrite_2d_row_lds_atomics(adj, forward_body: str) -> tuple[str, bool]:
@@ -406,24 +1023,64 @@ def rewrite_2d_row_lds_atomics(adj, forward_body: str) -> tuple[str, bool]:
         return forward_body, False
     f32_2d_params = {k: v[0] for k, v in atom_2d_params.items() if v[1] == 1}
 
-    # Collect callees that have an `_lds` sibling
-    lds_callees: dict[str, tuple[int, int]] = {}
+    # Collect callees that have an `_lds` sibling (and optional compact `_lds_noinline` / `_lds_ro3` sibling)
+    lds_callees: dict[str, tuple[int, int, tuple | None, tuple | None]] = {}
     for sub in getattr(adj, "called_user_functions", ()):
         s_adj = getattr(sub, "adj", None)
         spec = getattr(s_adj, "hip_lds_atomic_spec", None) if s_adj is not None else None
         if spec is not None:
             cname, arr_pos, row_pos = spec
-            lds_callees[cname] = (arr_pos, row_pos)
+            cspec = getattr(s_adj, "hip_lds_atomic_compact_spec", None)
+            ro3_spec = getattr(s_adj, "hip_lds_atomic_ro3_spec", None)
+            lds_callees[cname] = (arr_pos, row_pos, cspec, ro3_spec)
 
     target_arrays: list[str] = []
+    compact_guard_checks: list[str] = []
     lds_exec = exec_part
+    ro3_arr_info: tuple[str, int, str] | None = None  # (arr_tok, elem_bytes, elem_ctype)
 
-    # 1. Rewrite direct callee calls with `_lds` siblings
+    # 1. Rewrite direct callee calls with `_lds` (or compact `_lds_noinline` / `_lds_ro3`)
     callee_rewritten = 0
-    for cname, (arr_pos, row_pos) in lds_callees.items():
+    use_compact_any = False
+    for cname, (arr_pos, row_pos, cspec, ro3_spec) in lds_callees.items():
+        compact_info = cspec[1] if cspec is not None else None
+        kept_extra_pindices = set(cspec[2]) if cspec is not None else set()
+        drop_row_compact = cspec[3] if cspec is not None else -1
         call_pat = re.compile(rf"\b{re.escape(cname)}\s*\(([^;]*)\)\s*;")
+        matching_calls = 0
+        ro3_toks: set[str] = set()
+        for m in call_pat.finditer(lds_exec):
+            args = [a.strip() for a in m.group(1).split(",")]
+            if arr_pos < len(args) and row_pos < len(args) and args[arr_pos] in f32_2d_params and args[row_pos] == x_var:
+                matching_calls += 1
+                if ro3_spec is not None and ro3_spec[1] < len(args):
+                    ro3_toks.add(args[ro3_spec[1]])
+        use_compact = compact_info is not None and matching_calls >= 4
+        if use_compact:
+            use_compact_any = True
+        use_ro3 = (
+            compact_info is not None
+            and ro3_spec is not None
+            and len(ro3_toks) == 1
+            and ro3_arr_info is None
+        )
+        if use_ro3:
+            ro3_tok = next(iter(ro3_toks))
+            # Verify ro3_tok is read-only across the kernel
+            if re.search(rf"wp::(?:array_store|store)\([^;]*\b{re.escape(ro3_tok)}\b|atomic_[^(]*\([^;]*\b{re.escape(ro3_tok)}\b", exec_part):
+                use_ro3 = False
+            else:
+                ro3_arr_info = (ro3_tok, ro3_spec[2], ro3_spec[3])
 
-        def _repl_call(m: re.Match) -> str:
+        def _repl_call(
+            m: re.Match,
+            _use_compact: bool = use_compact,
+            _use_ro3: bool = use_ro3,
+            _ro3_spec: tuple | None = ro3_spec,
+            _cinfo: tuple | None = compact_info,
+            _kept_extra: set[int] = kept_extra_pindices,
+            _drop_row_c: int = drop_row_compact,
+        ) -> str:
             nonlocal callee_rewritten
             args = [a.strip() for a in m.group(1).split(",")]
             if arr_pos >= len(args) or row_pos >= len(args):
@@ -434,8 +1091,46 @@ def rewrite_2d_row_lds_atomics(adj, forward_body: str) -> tuple[str, bool]:
                 return m.group(0)
             if arr_tok not in target_arrays:
                 target_arrays.append(arr_tok)
-            args[arr_pos] = f"_lds_{arr_tok}"
             callee_rewritten += 1
+            if (_use_compact or _use_ro3) and _cinfo is not None:
+                c_args = list(args)
+                c_args[arr_pos] = f"(float __attribute__((address_space(3)))*)(_lds_{arr_tok})"
+                extra_dims: list[str] = []
+                for pidx, ndim, eb, ect in _cinfo:
+                    atok = c_args[pidx]
+                    if ndim == 1:
+                        c_args[pidx] = f"(const {ect} __attribute__((address_space(1)))*)({atok}.data)"
+                        if pidx in _kept_extra:
+                            extra_dims.append(f"{atok}.shape[0]")
+                        g = f"({atok}.strides[0] == {eb})"
+                        if g not in compact_guard_checks:
+                            compact_guard_checks.append(g)
+                    else:
+                        c_args[pidx] = (
+                            f"(const {ect} __attribute__((address_space(1)))*)(reinterpret_cast<const unsigned char*>({atok}.data)"
+                            f" + static_cast<size_t>({x_var}) * static_cast<size_t>({atok}.strides[0]))"
+                        )
+                        if pidx in _kept_extra:
+                            extra_dims.append(f"{atok}.shape[1]")
+                        for g in (
+                            f"({atok}.strides[1] == {eb})",
+                            f"({atok}.strides[0] >= 0)",
+                            f"({atok}.shape[0] == static_cast<int>(_lds_s0))",
+                        ):
+                            if g not in compact_guard_checks:
+                                compact_guard_checks.append(g)
+                if _use_ro3 and _ro3_spec is not None:
+                    ro_idx, ro_ect, drop_row_idx = _ro3_spec[1], _ro3_spec[3], _ro3_spec[4]
+                    ro3_call_args = list(c_args)
+                    ro3_call_args[ro_idx] = "_lds_ro3_ptr"
+                    if drop_row_idx >= 0:
+                        ro3_call_args = [a for idx_a, a in enumerate(ro3_call_args) if idx_a != drop_row_idx]
+                    ro3_fn = f"{cname}_lds_ro3_noinline" if _use_compact else f"{cname}_lds_ro3_inline"
+                    return f"{ro3_fn}({', '.join(ro3_call_args + extra_dims)});"
+                if _drop_row_c >= 0:
+                    c_args = [a for idx_a, a in enumerate(c_args) if idx_a != _drop_row_c]
+                return f"{cname}_lds_noinline({', '.join(c_args + extra_dims)});"
+            args[arr_pos] = f"_lds_{arr_tok}"
             return f"{cname}_lds({', '.join(args)});"
 
         lds_exec = call_pat.sub(_repl_call, lds_exec)
@@ -555,9 +1250,17 @@ def rewrite_2d_row_lds_atomics(adj, forward_body: str) -> tuple[str, bool]:
     lds_exec = re.sub(r"\b((?:start|end)_(?:while|for)_\d+)\b", r"_lds_\1", lds_exec)
     lds_exec = _fast_int32_mod1(decl_part + lds_exec)[len(decl_part) :]
 
+    # Rewrite calls to pure fast-math / outlined-cold-solver `@wp.func` siblings in lds_exec
+    for sub in getattr(adj, "called_user_functions", ()):
+        s_adj = getattr(sub, "adj", None)
+        fname = getattr(s_adj, "hip_fast_func_name", None) if s_adj is not None else None
+        if fname:
+            base_c = fname.rsplit("_hip_", 1)[0]
+            lds_exec = re.sub(rf"\b{re.escape(base_c)}\s*\(", f"{fname}(", lds_exec)
+
     fb_exec = rewrite_tid2d_u32(decl_part + exec_part)[len(decl_part) :]
 
-    guard_checks = ["(_lds_s1 > 0u)"]
+    guard_checks = ["(_lds_s1 > 0u)"] + compact_guard_checks
     nvar_decls = []
     ptr_decls = []
     flush_lines = []
@@ -579,22 +1282,73 @@ def rewrite_2d_row_lds_atomics(adj, forward_body: str) -> tuple[str, bool]:
         ptr_decls.append(
             f"        float* __restrict__ _lds_{pname} = _lds_base + ({offset_expr});"
         )
-        flush_lines.append(
-            f"            {{\n"
-            f"                float* __restrict__ _dst = reinterpret_cast<float*>({pname}.data) + static_cast<size_t>(_lds_row) * (static_cast<size_t>({pname}.strides[0]) >> 2);\n"
-            f"                if (_lds_store_only) {{\n"
-            f"                    for (unsigned int _fi = _lds_tid; _fi < {nvar}; _fi += _lds_sub_dim) {{\n"
-            f"                        _dst[_fi] = _lds_{pname}[_fi];\n"
-            f"                    }}\n"
-            f"                }} else {{\n"
-            f"                    for (unsigned int _fi = _lds_tid; _fi < {nvar}; _fi += _lds_sub_dim) {{\n"
-            f"                        const float _v = _lds_{pname}[_fi];\n"
-            f"                        if (_v != 0.0f) _dst[_fi] += _v;\n"
-            f"                    }}\n"
-            f"                }}\n"
-            f"            }}"
-        )
-        offset_expr = f"({offset_expr}) + {nvar}"
+        # Vectorize store-only and accumulate (+=) flushes using native LDS loads.
+        # For heavy >=4-call kernels (use_compact_any), keep flush compact so VGPRs stay <= 96 (0 spills).
+        if not use_compact_any:
+            flush_lines.append(
+                f"            {{\n"
+                f"                float* __restrict__ _dst = reinterpret_cast<float*>({pname}.data) + static_cast<size_t>(_lds_row) * (static_cast<size_t>({pname}.strides[0]) >> 2);\n"
+                f"                const unsigned int _align_bits = static_cast<unsigned int>(reinterpret_cast<size_t>(_dst) | reinterpret_cast<size_t>(_lds_{pname}));\n"
+                f"                if (_lds_store_only) {{\n"
+                f"                    if ((_align_bits & 15u) == 0u) {{\n"
+                f"                        const unsigned int _n4 = {nvar} >> 2;\n"
+                f"                        float4* __restrict__ _d4 = reinterpret_cast<float4*>(_dst);\n"
+                f"                        const float4* __restrict__ _s4 = reinterpret_cast<const float4*>(_lds_{pname});\n"
+                f"                        for (unsigned int _fi = _lds_tid; _fi < _n4; _fi += _lds_sub_dim) _d4[_fi] = _s4[_fi];\n"
+                f"                        for (unsigned int _fi = (_n4 << 2) + _lds_tid; _fi < {nvar}; _fi += _lds_sub_dim) _dst[_fi] = _lds_{pname}[_fi];\n"
+                f"                    }} else if ((_align_bits & 7u) == 0u) {{\n"
+                f"                        const unsigned int _n2 = {nvar} >> 1;\n"
+                f"                        float2* __restrict__ _d2 = reinterpret_cast<float2*>(_dst);\n"
+                f"                        const float2* __restrict__ _s2 = reinterpret_cast<const float2*>(_lds_{pname});\n"
+                f"                        for (unsigned int _fi = _lds_tid; _fi < _n2; _fi += _lds_sub_dim) _d2[_fi] = _s2[_fi];\n"
+                f"                        if (({nvar} & 1u) != 0u && _lds_tid == 0u) _dst[{nvar} - 1u] = _lds_{pname}[{nvar} - 1u];\n"
+                f"                    }} else {{\n"
+                f"                        for (unsigned int _fi = _lds_tid; _fi < {nvar}; _fi += _lds_sub_dim) _dst[_fi] = _lds_{pname}[_fi];\n"
+                f"                    }}\n"
+                f"                }} else {{\n"
+                f"                    const unsigned int _n4 = {nvar} >> 2;\n"
+                f"                    const float4* __restrict__ _s4 = reinterpret_cast<const float4*>(_lds_{pname});\n"
+                f"                    for (unsigned int _fi = _lds_tid; _fi < _n4; _fi += _lds_sub_dim) {{\n"
+                f"                        const float4 _v4 = _s4[_fi];\n"
+                f"                        if (_v4.x != 0.0f || _v4.y != 0.0f || _v4.z != 0.0f || _v4.w != 0.0f) {{\n"
+                f"                            const unsigned int _bi = _fi << 2;\n"
+                f"                            if (_v4.x != 0.0f) _dst[_bi] += _v4.x;\n"
+                f"                            if (_v4.y != 0.0f) _dst[_bi + 1u] += _v4.y;\n"
+                f"                            if (_v4.z != 0.0f) _dst[_bi + 2u] += _v4.z;\n"
+                f"                            if (_v4.w != 0.0f) _dst[_bi + 3u] += _v4.w;\n"
+                f"                        }}\n"
+                f"                    }}\n"
+                f"                    for (unsigned int _fi = (_n4 << 2) + _lds_tid; _fi < {nvar}; _fi += _lds_sub_dim) {{\n"
+                f"                        const float _v = _lds_{pname}[_fi];\n"
+                f"                        if (_v != 0.0f) _dst[_fi] += _v;\n"
+                f"                    }}\n"
+                f"                }}\n"
+                f"            }}"
+            )
+        else:
+            flush_lines.append(
+                f"            {{\n"
+                f"                float* __restrict__ _dst = reinterpret_cast<float*>({pname}.data) + static_cast<size_t>(_lds_row) * (static_cast<size_t>({pname}.strides[0]) >> 2);\n"
+                f"                if (_lds_store_only) {{\n"
+                f"                    for (unsigned int _fi = _lds_tid; _fi < {nvar}; _fi += _lds_sub_dim) _dst[_fi] = _lds_{pname}[_fi];\n"
+                f"                }} else {{\n"
+                f"                    const unsigned int _n2 = {nvar} >> 1;\n"
+                f"                    const float2* __restrict__ _s2 = reinterpret_cast<const float2*>(_lds_{pname});\n"
+                f"                    for (unsigned int _fi = _lds_tid; _fi < _n2; _fi += _lds_sub_dim) {{\n"
+                f"                        const float2 _v2 = _s2[_fi];\n"
+                f"                        if ((__float_as_uint(_v2.x) | __float_as_uint(_v2.y)) != 0u) {{\n"
+                f"                            if (_v2.x != 0.0f) _dst[_fi << 1] += _v2.x;\n"
+                f"                            if (_v2.y != 0.0f) _dst[(_fi << 1) + 1u] += _v2.y;\n"
+                f"                        }}\n"
+                f"                    }}\n"
+                f"                    if (({nvar} & 1u) != 0u && _lds_tid == 0u) {{\n"
+                f"                        const float _v = _lds_{pname}[{nvar} - 1u];\n"
+                f"                        if (_v != 0.0f) _dst[{nvar} - 1u] += _v;\n"
+                f"                    }}\n"
+                f"                }}\n"
+                f"            }}"
+            )
+        offset_expr = f"(({offset_expr}) + {nvar} + 3u) & ~3u"
 
     # Collect structural metadata for graph-planner store-only & 2-producer fusion
     import ctypes as _ctypes  # noqa: PLC0415
@@ -642,7 +1396,7 @@ def rewrite_2d_row_lds_atomics(adj, forward_body: str) -> tuple[str, bool]:
                 break
 
     tag_comment = ""
-    if meta_ok and all(ef == 1 for ef in target_elem_floats):
+    if meta_ok:
         tag_src = "\n".join(arg_decls) + "\n---\n" + decl_part + "\n---\n" + lds_exec
         tag_hex = _hashlib.sha256(tag_src.encode("utf-8")).hexdigest()[:16]
         tag_comment = f"    // hip_row_lds_tag:{tag_hex}\n"
@@ -659,9 +1413,9 @@ def rewrite_2d_row_lds_atomics(adj, forward_body: str) -> tuple[str, bool]:
         }
 
     total_floats_expr = offset_expr
-    lds_cap = 4096
-    row4_cap = 1024
-    row2_cap = 2048
+    lds_cap = 4088
+    row4_cap = 1016
+    row2_cap = 2040
     row4_stride = 1024
     row2_stride = 2048
     if len(target_indices) == len(target_arrays):
@@ -675,9 +1429,72 @@ def rewrite_2d_row_lds_atomics(adj, forward_body: str) -> tuple[str, bool]:
         }
         if callee_rewritten == 0:
             adj.hip_row_lds_grid_meta["min_s1_mult"] = direct_2d_floats
+    atom_excluded = set(target_arrays)
+    if ro3_arr_info is not None:
+        atom_excluded.add(ro3_arr_info[0])
+    lds_exec, uro_atom_decls = _hoist_uniform_2d_ro_loads(adj, lds_exec, x_var, atom_excluded, guard_checks)
+
     if callee_rewritten == 0:
         guard_checks.append(f"((_lds_s1 * {direct_2d_floats}u) >= ({total_floats_expr}))")
     guard_expr = " && ".join(guard_checks) + f" && (({total_floats_expr}) <= {lds_cap}u)"
+
+    ro3_setup = ""
+    ro3_preload = ""
+    ro3_ptr_decl = ""
+    if ro3_arr_info is not None:
+        ro_tok, ro_eb, ro_ect = ro3_arr_info
+        ro_ef = ro_eb // 4
+        ro3_setup = (
+            f"        const bool _lds_ro3_ok = ({ro_tok}.shape[1] > 0) && ((((_lds_tot + 3u) & ~3u) + static_cast<unsigned int>({ro_tok}.shape[1]) * {ro_ef}u) <= ((_lds_rows_per_blk == 4u) ? {row4_cap}u : ((_lds_rows_per_blk == 2u) ? {row2_cap}u : {lds_cap}u)));\n"
+        )
+        ro3_ptr_decl = (
+            f"            const {ro_ect}* _lds_ro3_ptr = nullptr;\n"
+            f"            if (_lds_row_valid) {{\n"
+            f"                const unsigned long long _rp_u = reinterpret_cast<unsigned long long>(_lds_ro3_ok ? reinterpret_cast<const {ro_ect}*>(_lds_base + ((_lds_tot + 3u) & ~3u)) : reinterpret_cast<const {ro_ect}*>(reinterpret_cast<const unsigned char*>({ro_tok}.data) + static_cast<size_t>(_lds_row) * static_cast<size_t>({ro_tok}.strides[0])));\n"
+            f"                const unsigned long long _rp_s = static_cast<unsigned long long>(static_cast<unsigned int>(__builtin_amdgcn_readfirstlane(static_cast<int>(static_cast<unsigned int>(_rp_u))))) | (static_cast<unsigned long long>(static_cast<unsigned int>(__builtin_amdgcn_readfirstlane(static_cast<int>(static_cast<unsigned int>(_rp_u >> 32))))) << 32);\n"
+            f"                _lds_ro3_ptr = reinterpret_cast<const {ro_ect}*>(_rp_s);\n"
+            f"            }}\n"
+        )
+        if not use_compact_any:
+            ro3_preload = (
+                f"            if (_lds_ro3_ok && _lds_row_valid) {{\n"
+                f"                const unsigned int _lds_ro3_nf = static_cast<unsigned int>({ro_tok}.shape[1]) * {ro_ef}u;\n"
+                f"                const float* __restrict__ _ro_src = reinterpret_cast<const float*>(reinterpret_cast<const unsigned char*>({ro_tok}.data) + static_cast<size_t>(_lds_row) * static_cast<size_t>({ro_tok}.strides[0]));\n"
+                f"                float* __restrict__ _ro_lds = _lds_base + ((_lds_tot + 3u) & ~3u);\n"
+                f"                if ((reinterpret_cast<size_t>(_ro_src) & 15u) == 0u) {{\n"
+                f"                    const unsigned int _rn4 = _lds_ro3_nf >> 2;\n"
+                f"                    const float4* __restrict__ _rs4 = reinterpret_cast<const float4*>(_ro_src);\n"
+                f"                    float4* __restrict__ _rd4 = reinterpret_cast<float4*>(_ro_lds);\n"
+                f"                    for (unsigned int _ri = _lds_tid; _ri < _rn4; _ri += _lds_sub_dim) _rd4[_ri] = _rs4[_ri];\n"
+                f"                    for (unsigned int _ri = (_rn4 << 2) + _lds_tid; _ri < _lds_ro3_nf; _ri += _lds_sub_dim) _ro_lds[_ri] = _ro_src[_ri];\n"
+                f"                }} else if ((reinterpret_cast<size_t>(_ro_src) & 7u) == 0u) {{\n"
+                f"                    const unsigned int _rn2 = _lds_ro3_nf >> 1;\n"
+                f"                    const float2* __restrict__ _rs2 = reinterpret_cast<const float2*>(_ro_src);\n"
+                f"                    float2* __restrict__ _rd2 = reinterpret_cast<float2*>(_ro_lds);\n"
+                f"                    for (unsigned int _ri = _lds_tid; _ri < _rn2; _ri += _lds_sub_dim) _rd2[_ri] = _rs2[_ri];\n"
+                f"                    if ((_lds_ro3_nf & 1u) != 0u && _lds_tid == 0u) _ro_lds[_lds_ro3_nf - 1u] = _ro_src[_lds_ro3_nf - 1u];\n"
+                f"                }} else {{\n"
+                f"                    for (unsigned int _ri = _lds_tid; _ri < _lds_ro3_nf; _ri += _lds_sub_dim) _ro_lds[_ri] = _ro_src[_ri];\n"
+                f"                }}\n"
+                f"            }}\n"
+            )
+        else:
+            ro3_preload = (
+                f"            if (_lds_ro3_ok && _lds_row_valid) {{\n"
+                f"                const unsigned int _lds_ro3_nf = static_cast<unsigned int>({ro_tok}.shape[1]) * {ro_ef}u;\n"
+                f"                const float* __restrict__ _ro_src = reinterpret_cast<const float*>(reinterpret_cast<const unsigned char*>({ro_tok}.data) + static_cast<size_t>(_lds_row) * static_cast<size_t>({ro_tok}.strides[0]));\n"
+                f"                float* __restrict__ _ro_lds = _lds_base + ((_lds_tot + 3u) & ~3u);\n"
+                f"                if ((reinterpret_cast<size_t>(_ro_src) & 7u) == 0u) {{\n"
+                f"                    const unsigned int _rn2 = _lds_ro3_nf >> 1;\n"
+                f"                    const float2* __restrict__ _rs2 = reinterpret_cast<const float2*>(_ro_src);\n"
+                f"                    float2* __restrict__ _rd2 = reinterpret_cast<float2*>(_ro_lds);\n"
+                f"                    for (unsigned int _ri = _lds_tid; _ri < _rn2; _ri += _lds_sub_dim) _rd2[_ri] = _rs2[_ri];\n"
+                f"                    if ((_lds_ro3_nf & 1u) != 0u && _lds_tid == 0u) _ro_lds[_lds_ro3_nf - 1u] = _ro_src[_lds_ro3_nf - 1u];\n"
+                f"                }} else {{\n"
+                f"                    for (unsigned int _ri = _lds_tid; _ri < _lds_ro3_nf; _ri += _lds_sub_dim) _ro_lds[_ri] = _ro_src[_ri];\n"
+                f"                }}\n"
+                f"            }}\n"
+            )
 
     combined = (
         f"{decl_part}\n"
@@ -687,8 +1504,8 @@ def rewrite_2d_row_lds_atomics(adj, forward_body: str) -> tuple[str, bool]:
         f"    const bool _lds_store_only = (dim.coord_mult == 0);\n"
         + "\n".join(nvar_decls)
         + f"\n    const unsigned int _lds_tot = {total_floats_expr};\n"
-        f"    if ({guard_expr}) {{\n"
-        f"        __shared__ alignas(16) float _lds_mem[{lds_cap}];\n"
+        f"    if (__builtin_expect(({guard_expr}), 1)) {{\n"
+        f"        __shared__ alignas(16) float _lds_mem[4096];\n"
         f"        const unsigned int _lds_rows_per_blk = (blockDim.x == 256u) ? ((_lds_s1 <= 64u && _lds_tot <= {row4_cap}u) ? 4u : ((_lds_s1 <= 256u && _lds_tot <= {row2_cap}u) ? 2u : 1u)) : 1u;\n"
         f"        const unsigned int _lds_sub_dim = (_lds_rows_per_blk == 4u) ? 64u : ((_lds_rows_per_blk == 2u) ? 128u : blockDim.x);\n"
         f"        const unsigned int _lds_sub = (_lds_rows_per_blk == 4u) ? (threadIdx.x >> 6) : ((_lds_rows_per_blk == 2u) ? (threadIdx.x >> 7) : 0u);\n"
@@ -697,15 +1514,19 @@ def rewrite_2d_row_lds_atomics(adj, forward_body: str) -> tuple[str, bool]:
         f"        float* __restrict__ _lds_base = _lds_mem + _lds_sub * _lds_slice_stride;\n"
         + "\n".join(ptr_decls)
         + "\n"
-        f"        const unsigned int _lds_tot4 = (_lds_tot + 3u) >> 2;\n"
+        + ro3_setup
+        + f"        const unsigned int _lds_tot4 = (_lds_tot + 3u) >> 2;\n"
         f"        for (unsigned int _lds_base_row = blockIdx.x * _lds_rows_per_blk; _lds_base_row < _lds_s0; _lds_base_row += gridDim.x * _lds_rows_per_blk) {{\n"
         f"            const unsigned int _lds_row = _lds_base_row + _lds_sub;\n"
         f"            const bool _lds_row_valid = (_lds_row < _lds_s0);\n"
         f"            float4* __restrict__ _lds_z4 = reinterpret_cast<float4*>(_lds_base);\n"
         f"            for (unsigned int _zi = _lds_tid; _zi < _lds_tot4; _zi += _lds_sub_dim) _lds_z4[_zi] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);\n"
-        f"            __syncthreads();\n"
+        + ro3_preload
+        + ro3_ptr_decl
+        + f"            __syncthreads();\n"
         f"            if (_lds_row_valid) {{\n"
-        f"                for (unsigned int _lds_col = _lds_tid; _lds_col < _lds_s1; _lds_col += _lds_sub_dim) {{\n"
+        + uro_atom_decls
+        + f"                for (unsigned int _lds_col = _lds_tid; _lds_col < _lds_s1; _lds_col += _lds_sub_dim) {{\n"
         + lds_exec
         + "\n                _lds_col_done:;\n"
         + f"                }}\n"
@@ -872,7 +1693,96 @@ def rewrite_2d_row_lds_staging(adj, forward_body: str) -> tuple[str, bool]:
 
         dirty_exec = call_pat.sub(_repl_dirty_call, dirty_exec)
 
-    if use_dirty_mask:
+    # Detect a leading strided tail-zeroing loop over all staged arrays:
+    #   r = base + y_var;
+    #   while (r < arr.shape[1]) {
+    #       arr_a[x_var, r] = zero_a; arr_b[x_var, r] = zero_b;
+    #       r += stride;
+    #   }
+    # When present (and use_dirty_mask is True with 2 equal-width staged arrays), we can
+    # stage ONLY the active prefix [0 .. base) in 16 KB LDS (4 WGs/CU = 2x occupancy vs
+    # 31 KB!) and zero-fill [base .. shape[1]) directly to global memory with coalesced
+    # 128-bit nontemporal stores — eliminating >50% of LDS writes, ds_or_b32 atomics,
+    # and LDS reads.
+    tail_zero_match = None
+    if use_dirty_mask and len(staged_args) == 2:
+        ws_tz = r"(?:\s*(?://[^\n]*|#[^\n]*)?\n)*\s*"
+        id_tz = r"var_[a-zA-Z0-9_]+"
+        l0_name = f"_lds_{staged_args[0][0]}"
+        l1_name = f"_lds_{staged_args[1][0]}"
+        tz_pat = re.compile(
+            r"(?P<rvar>var_\d+)\s*=\s*wp::add\(\s*(?P<base>" + id_tz + r")\s*,\s*" + re.escape(y_var) + r"\s*\);"
+            + ws_tz
+            + r"_lds_start_while_(?P<wid>\d+):;"
+            + ws_tz
+            + r"var_\d+\s*=\s*&\((?:" + re.escape(l0_name) + r"|" + re.escape(l1_name) + r")\.shape\);"
+            + ws_tz
+            + r"var_\d+\s*=\s*wp::load\(var_\d+\);"
+            + ws_tz
+            + r"(?P<lim>var_\d+)\s*=\s*wp::extract\(var_\d+,\s*var_\d+\);"
+            + ws_tz
+            + r"(?P<cond>var_\d+)\s*=\s*\((?P=rvar)\s*<\s*(?P=lim)\);"
+            + ws_tz
+            + r"if\s*\(\((?P=cond)\)\s*==\s*false\)\s*goto\s+_lds_end_while_(?P=wid);"
+            + ws_tz
+            + r"(?P<z0>var_\d+)\s*=\s*wp::vec_t<[^>]+>\(\s*\);"
+            + ws_tz
+            + r"wp::array_store\(\s*(?P<a0>" + re.escape(l0_name) + r"|" + re.escape(l1_name) + r")\s*,\s*" + re.escape(x_var) + r"\s*,\s*(?P=rvar)\s*,\s*(?P=z0)\s*\);"
+            + ws_tz
+            + r"(?P<z1>var_\d+)\s*=\s*wp::vec_t<[^>]+>\(\s*\);"
+            + ws_tz
+            + r"wp::array_store\(\s*(?P<a1>" + re.escape(l0_name) + r"|" + re.escape(l1_name) + r")\s*,\s*" + re.escape(x_var) + r"\s*,\s*(?P=rvar)\s*,\s*(?P=z1)\s*\);"
+            + ws_tz
+            + r"(?P<rn>var_\d+)\s*=\s*wp::add\(\s*(?P=rvar)\s*,\s*(?P<st>" + id_tz + r")\s*\);"
+            + ws_tz
+            + r"wp::assign\(\s*(?P=rvar)\s*,\s*(?P=rn)\s*\);"
+            + ws_tz
+            + r"goto\s+_lds_start_while_(?P=wid);"
+            + ws_tz
+            + r"_lds_end_while_(?P=wid):;"
+        )
+        m_tz = tz_pat.search(dirty_exec)
+        if m_tz is not None and m_tz.group("a0") != m_tz.group("a1"):
+            tail_zero_match = m_tz
+
+    if use_dirty_mask and tail_zero_match is not None:
+        # In the Tail-Zero-Split path, we stage ONLY the active prefix [0 .. _tn) in 16 KB LDS
+        # (4 WGs/CU = 2x occupancy vs 31 KB!) and zero-fill [_tn .. shape[1]) directly to global
+        # memory with coalesced 128-bit nontemporal stores — eliminating ALL ds_or_b32 atomics,
+        # the _lds_dirty array, and all per-quad dirty-mask branches!
+        m_tz_clean = tz_pat.search(lds_exec)
+        if m_tz_clean is not None and m_tz_clean.group("a0") != m_tz_clean.group("a1"):
+            tz_base = m_tz_clean.group("base")
+            tz_prefix = lds_exec[: m_tz_clean.start()]
+            tz_suffix = lds_exec[m_tz_clean.end() :]
+            sunk_pre_calls: list[str] = []
+            for ckey in callee_by_key:
+                pre_if_pat = re.compile(
+                    rf"if\s*\(\s*var_\d+\s*\)\s*\{{[^{{}}]*\b{re.escape(ckey)}_\d+\s*\([^{{}}]*(?:{re.escape(l0_name)}|{re.escape(l1_name)})[^{{}}]*\)\s*;[^{{}}]*\}}"
+                )
+                for pm in list(pre_if_pat.finditer(tz_prefix)):
+                    sunk_pre_calls.append(pm.group(0))
+                tz_prefix = pre_if_pat.sub("", tz_prefix)
+            sunk_after = ("\n            " + "\n            ".join(sunk_pre_calls) + "\n") if sunk_pre_calls else ""
+            tz_repl = (
+                f"if (_lds_tid == 0u) {{ "
+                f"const unsigned int _tz_n = ({tz_base} < 0) ? 0u : static_cast<unsigned int>({tz_base}); "
+                f"_lds_tail_n[_lds_sub] = (_tz_n > _lds_n_full) ? _lds_n_full : _tz_n; "
+                f"}} "
+                f"if ({tz_base} > static_cast<wp::int32>(_lds_max_elems)) goto _lds_row_done;"
+            )
+            tz_clean_exec = tz_prefix + tz_repl + sunk_after + tz_suffix
+            code_only = "\n".join(line.split("//", 1)[0] for line in tz_clean_exec.splitlines())
+            for lname in staged_lds_names:
+                if re.search(rf"wp::(?:store|array_store)\([^;]*\b{re.escape(lname)}\b", code_only):
+                    tail_zero_match = None
+                    break
+            if tail_zero_match is not None:
+                lds_exec = tz_clean_exec
+        else:
+            tail_zero_match = None
+
+    if use_dirty_mask and tail_zero_match is None:
         # Wrap all direct `wp::array_store(_lds_<pname>, r, c, val);` with dirty-bit marking.
         for pname, elem_bytes, _ in staged_args:
             lname = f"_lds_{pname}"
@@ -916,13 +1826,247 @@ def rewrite_2d_row_lds_staging(adj, forward_body: str) -> tuple[str, bool]:
                 use_dirty_mask = False
                 break
 
-    if use_dirty_mask:
+    if use_dirty_mask and tail_zero_match is None:
         lds_exec = dirty_exec
 
     lds_exec = _fast_int32_mod1(decl_part + lds_exec)[len(decl_part) :]
 
     # Standard fallback body (with 32-bit tid2d + fast mod1)
     fb_exec = rewrite_tid2d_u32(decl_part + exec_part)[len(decl_part) :]
+
+    # Fast-path: Tail-Zero-Split 16 KB LDS Staging (4 WGs/CU = 2x occupancy on gfx1201!)
+    if use_dirty_mask and tail_zero_match is not None:
+        (p0, eb0, ct0), (p1, eb1, ct1) = staged_args
+        sum_eb = eb0 + eb1
+
+        glb_row_exec = re.sub(
+            r"\bbuiltin_tid2d\(\s*" + re.escape(x_var) + r"\s*,\s*" + re.escape(y_var) + r"\s*\)\s*;",
+            f"{x_var} = static_cast<wp::int32>(_lds_row); {y_var} = static_cast<wp::int32>(_lds_col);",
+            exec_part,
+        )
+        glb_row_exec = re.sub(r"\breturn\s*;", "goto _lds_glb_done;", glb_row_exec)
+        glb_row_exec = re.sub(r"\b((?:start|end)_(?:while|for)_\d+)\b", r"_lds_glb_\1", glb_row_exec)
+        glb_row_exec = _fast_int32_mod1(decl_part + glb_row_exec)[len(decl_part) :]
+
+        guard_checks_tz = [
+            "(_lds_s1 <= blockDim.x)",
+            f"({p0}.strides[1] == {eb0})",
+            f"({p0}.strides[0] >= 0)",
+            f"({p0}.shape[0] == static_cast<int>(_lds_s0))",
+            f"({p0}.shape[1] > 0)",
+            f"({p1}.strides[1] == {eb1})",
+            f"({p1}.strides[0] >= 0)",
+            f"({p1}.shape[0] == static_cast<int>(_lds_s0))",
+            f"({p1}.shape[1] == {p0}.shape[1])",
+            "(_lds_tot_bytes <= 30720u)",
+        ]
+        guard_expr_tz = " && ".join(guard_checks_tz)
+
+        def _emit_tz_flush_fused(pname: str, eb: int, off_expr: str) -> str:
+            if (eb & 7) == 0:
+                return (
+                    f"            {{\n"
+                    f"                unsigned char* __restrict__ _dst = reinterpret_cast<unsigned char*>({pname}.data) + static_cast<size_t>(_lds_row) * static_cast<size_t>({pname}.strides[0]);\n"
+                    f"                const unsigned char* __restrict__ _src = _lds_base + ({off_expr});\n"
+                    f"                const unsigned int _act_b = _tn * {eb}u;\n"
+                    f"                const unsigned int _full_b = _lds_n_full * {eb}u;\n"
+                    f"                if ((reinterpret_cast<size_t>(_dst) & 7u) == 0u) {{\n"
+                    f"                    typedef unsigned int _u32x2 __attribute__((ext_vector_type(2)));\n"
+                    f"                    const unsigned int _nd_act = _act_b >> 3;\n"
+                    f"                    const unsigned int _nd_full = _full_b >> 3;\n"
+                    f"                    _u32x2* __restrict__ _dd = reinterpret_cast<_u32x2*>(_dst);\n"
+                    f"                    const _u32x2* __restrict__ _sd = reinterpret_cast<const _u32x2*>(_src);\n"
+                    f"                    const _u32x2 _z2 = {{0u, 0u}};\n"
+                    f"                    for (unsigned int _fi = _lds_tid; _fi < _nd_full; _fi += _lds_sub_dim) {{\n"
+                    f"                        __builtin_nontemporal_store((_fi < _nd_act) ? _sd[_fi] : _z2, _dd + _fi);\n"
+                    f"                    }}\n"
+                    f"                }} else {{\n"
+                    f"                    const unsigned int _nw_act = _act_b >> 2;\n"
+                    f"                    const unsigned int _nw_full = _full_b >> 2;\n"
+                    f"                    unsigned int* __restrict__ _dw = reinterpret_cast<unsigned int*>(_dst);\n"
+                    f"                    const unsigned int* __restrict__ _sw = reinterpret_cast<const unsigned int*>(_src);\n"
+                    f"                    for (unsigned int _fi = _lds_tid; _fi < _nw_full; _fi += _lds_sub_dim) {{\n"
+                    f"                        __builtin_nontemporal_store((_fi < _nw_act) ? _sw[_fi] : 0u, _dw + _fi);\n"
+                    f"                    }}\n"
+                    f"                }}\n"
+                    f"            }}"
+                )
+            return (
+                f"            {{\n"
+                f"                unsigned char* __restrict__ _dst = reinterpret_cast<unsigned char*>({pname}.data) + static_cast<size_t>(_lds_row) * static_cast<size_t>({pname}.strides[0]);\n"
+                f"                const unsigned char* __restrict__ _src = _lds_base + ({off_expr});\n"
+                f"                const unsigned int _act_b = _tn * {eb}u;\n"
+                f"                const unsigned int _full_b = _lds_n_full * {eb}u;\n"
+                f"                if (((reinterpret_cast<size_t>(_dst) | static_cast<size_t>(_full_b)) & 15u) == 0u) {{\n"
+                f"                    typedef unsigned int _u32x4 __attribute__((ext_vector_type(4)));\n"
+                f"                    const unsigned int _nq_act = _act_b >> 4;\n"
+                f"                    const unsigned int _nq_full = _full_b >> 4;\n"
+                f"                    const unsigned int _rem_w = (_act_b & 15u) >> 2;\n"
+                f"                    _u32x4* __restrict__ _dq = reinterpret_cast<_u32x4*>(_dst);\n"
+                f"                    const _u32x4* __restrict__ _sq = reinterpret_cast<const _u32x4*>(_src);\n"
+                f"                    const _u32x4 _z4 = {{0u, 0u, 0u, 0u}};\n"
+                f"                    for (unsigned int _fi = _lds_tid; _fi < _nq_full; _fi += _lds_sub_dim) {{\n"
+                f"                        _u32x4 _v;\n"
+                f"                        if (_fi < _nq_act) {{\n"
+                f"                            _v = _sq[_fi];\n"
+                f"                        }} else if (_fi == _nq_act && _rem_w != 0u) {{\n"
+                f"                            const unsigned int* __restrict__ _sw = reinterpret_cast<const unsigned int*>(_src) + (_nq_act << 2);\n"
+                f"                            _v = {{(_rem_w > 0u) ? _sw[0] : 0u, (_rem_w > 1u) ? _sw[1] : 0u, (_rem_w > 2u) ? _sw[2] : 0u, 0u}};\n"
+                f"                        }} else {{\n"
+                f"                            _v = _z4;\n"
+                f"                        }}\n"
+                f"                        __builtin_nontemporal_store(_v, _dq + _fi);\n"
+                f"                    }}\n"
+                f"                }} else {{\n"
+                f"                    const unsigned int _nw_act = _act_b >> 2;\n"
+                f"                    const unsigned int _nw_full = _full_b >> 2;\n"
+                f"                    unsigned int* __restrict__ _dw = reinterpret_cast<unsigned int*>(_dst);\n"
+                f"                    const unsigned int* __restrict__ _sw = reinterpret_cast<const unsigned int*>(_src);\n"
+                f"                    for (unsigned int _fi = _lds_tid; _fi < _nw_full; _fi += _lds_sub_dim) {{\n"
+                f"                        __builtin_nontemporal_store((_fi < _nw_act) ? _sw[_fi] : 0u, _dw + _fi);\n"
+                f"                    }}\n"
+                f"                }}\n"
+                f"            }}"
+            )
+
+        bvar_decls_tz = (
+            f"    const unsigned int _lds_b0 = static_cast<unsigned int>({p0}.shape[1]) * {eb0}u;\n"
+            f"    const unsigned int _lds_b1 = static_cast<unsigned int>({p1}.shape[1]) * {eb1}u;\n"
+        )
+        # 16352 B data + 8 B tail_n = 16360 B <= 16384 B -> 4 WGs/CU (2x occupancy vs 31 KB!)
+        max_e2 = 8176 // sum_eb
+        while ((max_e2 * eb0 + 15) & ~15) + ((max_e2 * eb1 + 15) & ~15) > 8176:
+            max_e2 -= 1
+        off1_2 = (max_e2 * eb0 + 15) & ~15
+        max_e1 = 16352 // sum_eb
+        while ((max_e1 * eb0 + 15) & ~15) + ((max_e1 * eb1 + 15) & ~15) > 16352:
+            max_e1 -= 1
+        off1_1 = (max_e1 * eb0 + 15) & ~15
+
+        # Try rewriting all helper calls in lds_exec to `<cname>_lds_raw` using direct
+        # 32-bit address_space(3) LDS pointers (eliminates array_t structs + 64-bit stride math).
+        raw_callees: dict[str, tuple[tuple[int, ...], int, tuple[str, ...]]] = {}
+        for cobj in callee_by_key.values():
+            c_adj = getattr(cobj, "adj", None)
+            rspec = getattr(c_adj, "hip_lds_raw_spec", None) if c_adj is not None else None
+            if rspec is not None:
+                raw_callees[rspec[0]] = (rspec[1], rspec[2], rspec[3])
+        tz_lds_exec = lds_exec
+        use_lds_raw = bool(raw_callees)
+        if use_lds_raw:
+            staged_ptr_map = {
+                f"_lds_{p0}": ("_lds_base", None),
+                f"_lds_{p1}": ("(_lds_base + _lds_off1)", None),
+            }
+            for ckey in callee_by_key:
+                call_pat = re.compile(rf"\b({re.escape(ckey)}_\d+)\s*\(([^;]*)\)\s*;")
+
+                def _repl_raw_call(m: re.Match) -> str:
+                    nonlocal use_lds_raw
+                    cname = m.group(1)
+                    cargs = [a.strip() for a in m.group(2).split(",")]
+                    touched = [i for i, tok in enumerate(cargs) if tok in staged_ptr_map]
+                    if not touched:
+                        return m.group(0)
+                    spec = raw_callees.get(cname)
+                    if spec is None:
+                        use_lds_raw = False
+                        return m.group(0)
+                    arr_pos_tuple, row_pos, ect_tuple = spec
+                    if set(touched) != set(arr_pos_tuple) or row_pos >= len(cargs) or cargs[row_pos] != x_var:
+                        use_lds_raw = False
+                        return m.group(0)
+                    new_args = list(cargs)
+                    for pos, ect in zip(arr_pos_tuple, ect_tuple):
+                        ptr_expr = staged_ptr_map[cargs[pos]][0]
+                        new_args[pos] = f"({ect} __attribute__((address_space(3)))*)({ptr_expr})"
+                    return f"{cname}_lds_raw({', '.join(new_args)});"
+
+                tz_lds_exec = call_pat.sub(_repl_raw_call, tz_lds_exec)
+            # Verify no remaining references to _lds_<p0> or _lds_<p1>
+            tz_code = "\n".join(line.split("//", 1)[0] for line in tz_lds_exec.splitlines())
+            if use_lds_raw and (re.search(rf"\b_lds_{re.escape(p0)}\b", tz_code) or re.search(rf"\b_lds_{re.escape(p1)}\b", tz_code)):
+                use_lds_raw = False
+
+        if use_lds_raw:
+            tz_desc_setup = ""
+            tz_exec_final = tz_lds_exec
+        else:
+            tz_desc_setup = (
+                f"                {ct0} _lds_{p0} = {p0};\n"
+                f"                _lds_{p0}.data = reinterpret_cast<decltype({p0}.data)>(_lds_base);\n"
+                f"                _lds_{p0}.strides[0] = 0;\n"
+                f"                {ct1} _lds_{p1} = {p1};\n"
+                f"                _lds_{p1}.data = reinterpret_cast<decltype({p1}.data)>(_lds_base + _lds_off1);\n"
+                f"                _lds_{p1}.strides[0] = 0;\n"
+            )
+            tz_exec_final = lds_exec
+
+        tz_exec_final, uro_tz_decls = _hoist_uniform_2d_ro_loads(adj, tz_exec_final, x_var, {p0, p1}, guard_checks_tz)
+        guard_expr_tz = " && ".join(guard_checks_tz)
+
+        combined = (
+            f"{decl_part}\n"
+            f"    const unsigned int _lds_s0 = static_cast<unsigned int>(dim.shape[0]);\n"
+            f"    const unsigned int _lds_s1 = static_cast<unsigned int>(dim.shape[1]);\n"
+            f"{bvar_decls_tz}"
+            f"    const unsigned int _lds_tot_bytes = ((_lds_b0 + 15u) & ~15u) + ((_lds_b1 + 15u) & ~15u);\n"
+            f"    if (__builtin_expect(({guard_expr_tz}), 1)) {{\n"
+            f"        __shared__ alignas(16) unsigned char _lds_mem[16352];\n"
+            f"        __shared__ unsigned int _lds_tail_n[2];\n"
+            f"        const unsigned int _lds_n_full = static_cast<unsigned int>({p0}.shape[1]);\n"
+            f"        const unsigned int _lds_rows_per_blk = (_lds_s1 <= 128u && _lds_tot_bytes <= 15360u && blockDim.x == 256u) ? 2u : 1u;\n"
+            f"        const unsigned int _lds_sub_dim = (_lds_rows_per_blk == 2u) ? 128u : blockDim.x;\n"
+            f"        const unsigned int _lds_sub = (_lds_rows_per_blk == 2u) ? (threadIdx.x >> 7) : 0u;\n"
+            f"        const unsigned int _lds_tid = (_lds_rows_per_blk == 2u) ? (threadIdx.x & 127u) : threadIdx.x;\n"
+            f"        unsigned char* _lds_base = _lds_mem + ((_lds_rows_per_blk == 2u) ? (_lds_sub * 8176u) : 0u);\n"
+            f"        const unsigned int _lds_max_elems = (_lds_rows_per_blk == 2u) ? {max_e2}u : {max_e1}u;\n"
+            f"        const unsigned int _lds_off1 = (_lds_rows_per_blk == 2u) ? {off1_2}u : {off1_1}u;\n"
+            f"        for (unsigned int _lds_base_row = blockIdx.x * _lds_rows_per_blk; _lds_base_row < _lds_s0; _lds_base_row += gridDim.x * _lds_rows_per_blk) {{\n"
+            f"            const unsigned int _lds_row = _lds_base_row + _lds_sub;\n"
+            f"            const bool _lds_row_valid = (_lds_row < _lds_s0);\n"
+            f"            if (_lds_tid == 0u) _lds_tail_n[_lds_sub] = _lds_n_full;\n"
+            f"            if (_lds_row_valid && _lds_tid < _lds_s1) {{\n"
+            f"                const unsigned int _lds_col = _lds_tid;\n"
+            + uro_tz_decls
+            + tz_desc_setup
+            + tz_exec_final
+            + "\n            _lds_row_done:;\n"
+            + f"            }}\n"
+            f"            __syncthreads();\n"
+            f"            if (_lds_row_valid) {{\n"
+            f"                const unsigned int _tn = _lds_tail_n[_lds_sub];\n"
+            f"                if (_tn <= _lds_max_elems) {{\n"
+            + _emit_tz_flush_fused(p0, eb0, "0u")
+            + "\n"
+            + _emit_tz_flush_fused(p1, eb1, "_lds_off1")
+            + f"\n                }} else if (_lds_tid < _lds_s1) {{\n"
+            f"                    const unsigned int _lds_col = _lds_tid;\n"
+            + glb_row_exec
+            + f"\n                _lds_glb_done:;\n"
+            f"                }}\n"
+            f"            }}\n"
+            f"            if (_lds_base_row + gridDim.x * _lds_rows_per_blk < _lds_s0) __syncthreads();\n"
+            f"        }}\n"
+            f"    }} else {{\n"
+            f"        if (_idx_u32 >= static_cast<unsigned int>(dim.size)) return;\n"
+            + fb_exec
+            + f"\n    }}\n"
+        )
+        arg_emit_to_idx = {a.emit(): i for i, a in enumerate(adj.args)}
+        target_specs = [
+            [arg_emit_to_idx[pname], elem_bytes]
+            for pname, elem_bytes, _ in staged_args
+            if pname in arg_emit_to_idx
+        ]
+        if len(target_specs) == len(staged_args):
+            adj.hip_row_lds_grid_meta = {
+                "mode": "staging",
+                "target_specs": target_specs,
+                "max_bytes": 30720,
+                "row2_bytes": 15360,
+            }
+        return combined, True
 
     # Build runtime guard, LDS descriptor setup, preload (only if not dirty-tracked), and coalesced flush
     guard_checks = ["(_lds_s1 <= blockDim.x)"]
@@ -2118,11 +3262,68 @@ def rewrite_2d_large_wo_nt_stores(adj, forward_body: str) -> str:
             continue
         target_params.append(pname)
 
-    if not target_params:
-        return forward_body
+    new_exec = exec_part
+    if target_params:
+        new_exec = _defer_wo_zero_init_loop(target_params, decl_part, new_exec)
+        new_exec = _sink_pure_func_def_into_branch(adj, new_exec)
 
-    new_exec = _defer_wo_zero_init_loop(target_params, decl_part, exec_part)
-    new_exec = _sink_pure_func_def_into_branch(adj, new_exec)
+    # 3. For large (>= 16 MB) 2D write-only 16-byte (vec4f / quatf) array outputs in simple
+    #    elementwise 2D kernels, use nontemporal 128-bit stores so huge outputs bypass L2
+    #    instead of evicting hot working-set arrays needed by subsequent kernels.
+    wo16_params: list[str] = []
+    for arg in adj.args:
+        if not (matches_array_class(arg.type, array) and arg.type.ndim == 2):
+            continue
+        if type_size_in_bytes(arg.type.dtype) != 16:
+            continue
+        if getattr(arg.type.dtype, "_wp_scalar_type_", None) != float32:
+            continue
+        pname = arg.emit()
+        ep = re.escape(pname)
+        if not re.search(rf"wp::array_store\(\s*{ep}\s*,", code_only):
+            continue
+        if re.search(rf"wp::(?:load|address|view|store)\([^;]*\b{ep}\b", code_only):
+            continue
+        if re.search(rf"atomic_[^(]*\([^;]*\b{ep}\b", code_only):
+            continue
+        passed_to_callee = False
+        for ckey in callee_keys:
+            if re.search(rf"\b{re.escape(ckey)}_\d+\s*\([^;]*\b{ep}\b", code_only):
+                passed_to_callee = True
+                break
+        if passed_to_callee:
+            continue
+        wo16_params.append(pname)
+
+    for pname in wo16_params:
+        ep = re.escape(pname)
+        astore_pat = re.compile(
+            rf"wp::array_store\(\s*{ep}\s*,\s*(?P<r>[^,]+)\s*,\s*(?P<c>[^,]+)\s*,\s*(?P<v>[^)]+)\s*\)\s*;"
+        )
+
+        def _repl_nt16(m: re.Match, _p: str = pname) -> str:
+            r = m.group("r").strip()
+            c = m.group("c").strip()
+            v = m.group("v").strip()
+            return (
+                f"if (static_cast<unsigned int>(dim.size) >= 1048576u && {_p}.strides[1] == 16 && "
+                f"static_cast<unsigned int>({r}) < static_cast<unsigned int>({_p}.shape[0]) && "
+                f"static_cast<unsigned int>({c}) < static_cast<unsigned int>({_p}.shape[1])) {{ "
+                f"typedef unsigned int _u32x4 __attribute__((ext_vector_type(4))); "
+                f"unsigned char* _nt_p = reinterpret_cast<unsigned char*>({_p}.data) + "
+                f"static_cast<size_t>({r}) * static_cast<size_t>({_p}.strides[0]) + "
+                f"static_cast<size_t>({c}) * 16u; "
+                f"if ((reinterpret_cast<size_t>(_nt_p) & 15u) == 0u) {{ "
+                f"auto _nt_val = ({v}); _u32x4 _nt_v; __builtin_memcpy(&_nt_v, &_nt_val, 16); "
+                f"__builtin_nontemporal_store(_nt_v, reinterpret_cast<_u32x4*>(_nt_p)); "
+                f"}} else {{ wp::array_store({_p}, {r}, {c}, {v}); }} "
+                f"}} else {{ wp::array_store({_p}, {r}, {c}, {v}); }}"
+            )
+
+        new_exec = astore_pat.sub(_repl_nt16, new_exec)
+
+    if new_exec == exec_part:
+        return forward_body
     return decl_part + new_exec
 
 

@@ -59,7 +59,15 @@ __global__ void memset_kernel(int* dest, int value, size_t n)
 // need to recompute its bounds, since their child information are lost for a compact tree such as those from SAH or
 // Median constructor, there is no muted leaf nodes
 #if defined(__HIP_PLATFORM_AMD__)
-static __device__ __forceinline__ void
+static __device__ __forceinline__ void bvh_refit_store_node_xyz(BVHPackedNodeHalf* ptr, const vec3& v)
+{
+    const uint64_t xy = static_cast<uint64_t>(__float_as_uint(v[0]))
+        | (static_cast<uint64_t>(__float_as_uint(v[1])) << 32);
+    *reinterpret_cast<uint64_t*>(ptr) = xy;
+    *(reinterpret_cast<uint32_t*>(ptr) + 2) = __float_as_uint(v[2]);
+}
+
+__device__ __forceinline__ void
 bvh_refit_load_node_xyz_coherent(const BVHPackedNodeHalf* ptr, float& x, float& y, float& z)
 {
     const uint64_t xy = __hip_atomic_load(
@@ -199,16 +207,8 @@ __global__ void bvh_refit_kernel(
                 } else {
                     cur_lo = vec3(fminf(cur_lo[0], sib_lo_x), fminf(cur_lo[1], sib_lo_y), fminf(cur_lo[2], sib_lo_z));
                     cur_hi = vec3(fmaxf(cur_hi[0], sib_hi_x), fmaxf(cur_hi[1], sib_hi_y), fmaxf(cur_hi[2], sib_hi_z));
-                    float4 out_l = *reinterpret_cast<const float4*>(&parent_lower);
-                    out_l.x = cur_lo[0];
-                    out_l.y = cur_lo[1];
-                    out_l.z = cur_lo[2];
-                    *reinterpret_cast<float4*>(&node_lowers[parent]) = out_l;
-                    float4 out_u = *reinterpret_cast<const float4*>(&node_uppers[parent]);
-                    out_u.x = cur_hi[0];
-                    out_u.y = cur_hi[1];
-                    out_u.z = cur_hi[2];
-                    *reinterpret_cast<float4*>(&node_uppers[parent]) = out_u;
+                    bvh_refit_store_node_xyz(&node_lowers[parent], cur_lo);
+                    bvh_refit_store_node_xyz(&node_uppers[parent], cur_hi);
                     has_written = true;
                 }
                 index = parent;

@@ -5449,6 +5449,51 @@ class Adjoint:
             ok_to_unroll = True
 
             contains_static = False
+            static_depends_on_loop = False
+            loop_assigned_names: set[str] = set()
+            if isinstance(loop.target, ast.Name):
+                loop_assigned_names.add(loop.target.id)
+            for stmt in loop.body:
+                for sub_n in ast.walk(stmt):
+                    if isinstance(sub_n, ast.Name) and isinstance(sub_n.ctx, ast.Store):
+                        loop_assigned_names.add(sub_n.id)
+
+            def _func_uses_spatial_query(fn_obj, seen=None) -> builtins.bool:
+                if seen is None:
+                    seen = set()
+                pyfn = getattr(fn_obj, "func", fn_obj)
+                if not hasattr(pyfn, "__code__") or id(pyfn) in seen:
+                    return False
+                seen.add(id(pyfn))
+                cnames = pyfn.__code__.co_names
+                if any(
+                    qn in cnames
+                    for qn in (
+                        "bvh_query_ray",
+                        "bvh_query_aabb",
+                        "mesh_query_ray",
+                        "mesh_query_point",
+                        "mesh_query_aabb",
+                    )
+                ):
+                    return True
+                for cell in pyfn.__closure__ or ():
+                    try:
+                        val = cell.cell_contents
+                    except ValueError:
+                        continue
+                    if hasattr(val, "func") or hasattr(val, "__code__"):
+                        if _func_uses_spatial_query(val, seen):
+                            return True
+                globs = getattr(pyfn, "__globals__", None) or {}
+                for nm in cnames:
+                    val = globs.get(nm)
+                    if val is not None and (hasattr(val, "func") or hasattr(val, "__code__")):
+                        if _func_uses_spatial_query(val, seen):
+                            return True
+                return False
+
+            body_calls_spatial_query = False
             for node in ast.walk(loop):
                 if not isinstance(node, ast.Call):
                     continue
@@ -5458,10 +5503,45 @@ class Adjoint:
                     continue
                 if adj.is_static_expression(func):
                     contains_static = True
-                    break
+                elif max_iters >= 2 and not body_calls_spatial_query:
+                    if _func_uses_spatial_query(func):
+                        body_calls_spatial_query = True
 
-            # Always unroll if the loop contains static expressions
-            if contains_static:
+            if contains_static and body_calls_spatial_query:
+                for stmt in loop.body:
+                    for node in ast.walk(stmt):
+                        if not isinstance(node, ast.Call):
+                            continue
+                        try:
+                            func, _ = adj.resolve_static_expression(node.func, eval_types=False)
+                        except Exception:
+                            continue
+                        if adj.is_static_expression(func):
+                            for arg_n in node.args:
+                                for sub_n in ast.walk(arg_n):
+                                    if isinstance(sub_n, ast.Name) and sub_n.id in loop_assigned_names:
+                                        static_depends_on_loop = True
+                                        break
+                                if static_depends_on_loop:
+                                    break
+                        if static_depends_on_loop:
+                            break
+                    if static_depends_on_loop:
+                        break
+
+            # Avoid statically unrolling constant loops whose body invokes BVH/mesh spatial
+            # queries (which allocate per-query traversal stacks and large intersection code)
+            # unless a wp.static() in the loop body depends on the loop variable.
+            if (
+                body_calls_spatial_query
+                and not static_depends_on_loop
+                and max_iters >= 2
+                and not adj.emits_adjoint()
+                and not adj.deterministic.enabled
+            ):
+                adj.has_non_unrolled_constant_loop = True
+                ok_to_unroll = False
+            elif contains_static:
                 # Forced unrolling for loops with static expressions regardless of max_unroll
                 if max_iters > max_unroll:
                     log_debug(
@@ -5470,7 +5550,7 @@ class Adjoint:
                 return constant_range
 
             # Apply max_unroll check only for regular loops (no static expressions)
-            if max_iters > max_unroll:
+            if ok_to_unroll and max_iters > max_unroll:
                 adj.has_non_unrolled_constant_loop = True
                 log_debug(
                     f"Warning: fixed-size loop count of {max_iters} is larger than the module 'max_unroll' limit of {max_unroll}, will generate dynamic loop."
@@ -9049,6 +9129,53 @@ static inline __device__ void wp_hip_atomic_add_vec_noret(wp::vec_t<Length, floa
         __builtin_amdgcn_global_atomic_fadd_f32(gbase + c, val[c]);
     }}
 }}
+static inline __device__ wp::quat_t<float> wp_hip_fast_normalize(const wp::quat_t<float>& q)
+{{
+    const float l_sq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+    if (l_sq > 0.0f) {{
+        const float inv_l = rsqrtf(l_sq);
+        return wp::quat_t<float>(q.x * inv_l, q.y * inv_l, q.z * inv_l, q.w * inv_l);
+    }}
+    return wp::quat_t<float>(0.0f, 0.0f, 0.0f, 1.0f);
+}}
+template <typename T>
+static inline __device__ T wp_hip_fast_normalize(const T& v)
+{{
+    return wp::normalize(v);
+}}
+static inline __device__ float wp_hip_fast_div(float a, float b)
+{{
+    return a * __builtin_amdgcn_rcpf(b);
+}}
+template <typename A, typename B>
+static inline __device__ auto wp_hip_fast_div(const A& a, const B& b) -> decltype(wp::div(a, b))
+{{
+    return wp::div(a, b);
+}}
+static inline __device__ float wp_hip_fast_atan2(float y, float x)
+{{
+    const float ax = fabsf(x);
+    const float ay = fabsf(y);
+    const float mn = fminf(ax, ay);
+    const float mx = fmaxf(ax, ay);
+    const float z = (mx > 0.0f) ? (mn * __builtin_amdgcn_rcpf(mx)) : 0.0f;
+    const float z2 = z * z;
+    float r = fmaf(z2, 0.00696677668f, -0.0340659246f);
+    r = fmaf(z2, r, 0.0801464021f);
+    r = fmaf(z2, r, -0.132613182f);
+    r = fmaf(z2, r, 0.198149487f);
+    r = fmaf(z2, r, -0.333181262f);
+    r = fmaf(z2, r, 0.999996305f);
+    r *= z;
+    if (ay > ax) r = 1.5707963267948966f - r;
+    if (x < 0.0f) r = 3.1415926535897932f - r;
+    return copysignf(r, y);
+}}
+template <typename A, typename B>
+static inline __device__ auto wp_hip_fast_atan2(const A& y, const B& x) -> decltype(wp::atan2(y, x))
+{{
+    return wp::atan2(y, x);
+}}
 #else
 static inline CUDA_CALLABLE void wp_hip_atomic_add_f32_noret(float* addr, float val)
 {{
@@ -9058,6 +9185,21 @@ template <unsigned Length>
 static inline CUDA_CALLABLE void wp_hip_atomic_add_vec_noret(wp::vec_t<Length, float>* addr, wp::vec_t<Length, float> val)
 {{
     wp::atomic_add(addr, val);
+}}
+template <typename T>
+static inline CUDA_CALLABLE T wp_hip_fast_normalize(const T& v)
+{{
+    return wp::normalize(v);
+}}
+template <typename A, typename B>
+static inline CUDA_CALLABLE auto wp_hip_fast_div(const A& a, const B& b) -> decltype(wp::div(a, b))
+{{
+    return wp::div(a, b);
+}}
+template <typename A, typename B>
+static inline CUDA_CALLABLE auto wp_hip_fast_atan2(const A& y, const B& x) -> decltype(wp::atan2(y, x))
+{{
+    return wp::atan2(y, x);
 }}
 #endif
 
@@ -10828,11 +10970,71 @@ def _build_hip_wg_filter_compact_body(adj, forward_body: str, options: dict, blo
     if "builtin_tid" in heavy_text or "_idx" in heavy_text:
         return None
 
-    # Identify all non-constant variables from filter_lines that are read by heavy_lines.
+    # Task 1: Hoist a leading uniform bound check `if (tid_var >= bound_var) return;`
+    # into `wp_wfc_limit = min(dim.size, max(0, bound_var))` so waves stop spinning
+    # past the active element count (e.g., `ncollision_in[0]` vs `d.naconmax`).
+    var_by_name = {v.emit(): v for v in adj.variables}
+    arg_by_name = {a.emit(): a for a in adj.args}
     var_tok_re = re.compile(r"\b(var_\d+)\b")
+    ge_re = re.compile(r"^(var_\d+) = \((var_\d+) >= (var_\w+)\);$")
+    le_re = re.compile(r"^(var_\d+) = \((var_\w+) <= (var_\d+)\);$")
+    hoist_bound_lines: list[str] = []
+    hoist_bound_var: str | None = None
+    _int_types = (builtins.int, int32, int64, uint32, uint64)
+    _idx_scan = 1
+    _uniform_prefix: list[str] = []
+    while _idx_scan < len(filter_lines):
+        _s = filter_lines[_idx_scan].strip()
+        if not _s or _s.startswith(("//", "#line")):
+            _uniform_prefix.append(filter_lines[_idx_scan])
+            _idx_scan += 1
+            continue
+        _m_ge = ge_re.fullmatch(_s)
+        _m_le = le_re.fullmatch(_s)
+        _cmp_var = _bound_cand = None
+        if _m_ge and _m_ge[2] == tid_var:
+            _cmp_var, _bound_cand = _m_ge[1], _m_ge[3]
+        elif _m_le and _m_le[3] == tid_var:
+            _cmp_var, _bound_cand = _m_le[1], _m_le[2]
+        if _cmp_var is not None and _bound_cand != tid_var:
+            _bv = var_by_name.get(_bound_cand) or arg_by_name.get(_bound_cand)
+            if _bv is not None and _bv.type in _int_types:
+                # Expect `if (_cmp_var) { return; }` right after.
+                _j = _idx_scan + 1
+                while _j < len(filter_lines) and (
+                    not filter_lines[_j].strip() or filter_lines[_j].strip().startswith(("//", "#line"))
+                ):
+                    _j += 1
+                if _j < len(filter_lines) and filter_lines[_j].strip() == f"if ({_cmp_var}) {{":
+                    _k = _j + 1
+                    while _k < len(filter_lines) and (
+                        not filter_lines[_k].strip() or filter_lines[_k].strip().startswith(("//", "#line"))
+                    ):
+                        _k += 1
+                    if _k < len(filter_lines) and filter_lines[_k].strip() == "return;":
+                        _m = _k + 1
+                        while _m < len(filter_lines) and (
+                            not filter_lines[_m].strip() or filter_lines[_m].strip().startswith(("//", "#line"))
+                        ):
+                            _m += 1
+                        if _m < len(filter_lines) and filter_lines[_m].strip() == "}":
+                            _rest_text = "\n".join(filter_lines[_m + 1 :]) + "\n" + heavy_text
+                            if not re.search(rf"\b{re.escape(_cmp_var)}\b", _rest_text):
+                                hoist_bound_lines = _uniform_prefix
+                                hoist_bound_var = _bound_cand
+                                filter_lines = [filter_lines[0], *filter_lines[_m + 1 :]]
+            break
+        # Still in leading uniform setup? Must be straight-line and not reference tid_var.
+        if any(tok in _s for tok in ("{", "}", "if ", "return", "goto ")) or re.search(
+            rf"\b{re.escape(tid_var)}\b", _s
+        ):
+            break
+        _uniform_prefix.append(filter_lines[_idx_scan])
+        _idx_scan += 1
+
+    # Identify all non-constant variables from filter_lines that are read by heavy_lines.
     filter_vars = set(var_tok_re.findall("\n".join(filter_lines)))
     heavy_uses = set(var_tok_re.findall(heavy_text))
-    var_by_name = {v.emit(): v for v in adj.variables}
 
     live_out_vars = []  # list of (name, ctype, vec_len) where vec_len == 0 for scalar
     total_live_bytes = 0
@@ -10900,9 +11102,19 @@ def _build_hip_wg_filter_compact_body(adj, forward_body: str, options: dict, blo
                 smem_stores.append(f"{pad}                    wp_wfc_{name}_{k}[wp_wfc_slot] = {name}[{k}];")
                 smem_loads.append(f"{pad}        {name}[{k}] = wp_wfc_{name}_{k}[wp_wfc_rslot];")
 
+    limit_lines: list[str] = []
+    if hoist_bound_var is not None:
+        limit_lines.extend(hoist_bound_lines)
+        limit_lines.append(
+            f"{pad}const size_t wp_wfc_limit = ({hoist_bound_var} <= static_cast<decltype({hoist_bound_var})>(0)) ? static_cast<size_t>(0) : ((static_cast<size_t>({hoist_bound_var}) < dim.size) ? static_cast<size_t>({hoist_bound_var}) : dim.size);"
+        )
+    else:
+        limit_lines.append(f"{pad}const size_t wp_wfc_limit = dim.size;")
+
     compacted = [
         *decl_lines,
         *smem_decls,
+        *limit_lines,
         f"{pad}const unsigned int wp_wfc_lane = threadIdx.x & 31u;",
         f"{pad}const unsigned int wp_wfc_wave = threadIdx.x >> 5;",
         f"{pad}const size_t wp_wfc_blk = static_cast<size_t>(blockIdx.z * gridDim.y + blockIdx.y) * static_cast<size_t>(gridDim.x) + static_cast<size_t>(blockIdx.x);",
@@ -10910,10 +11122,10 @@ def _build_hip_wg_filter_compact_body(adj, forward_body: str, options: dict, blo
         f"{pad}const size_t wp_wfc_stride = static_cast<size_t>(gridDim.z) * static_cast<size_t>(gridDim.y) * static_cast<size_t>(gridDim.x) * static_cast<size_t>(blockDim.x);",
         f"{pad}unsigned int wp_wfc_cnt = 0u;",
         f"{pad}while (true) {{",
-        f"{pad}    while (wp_wfc_cnt < 32u && wp_wfc_base < dim.size) {{",
+        f"{pad}    while (wp_wfc_cnt < 32u && wp_wfc_base < wp_wfc_limit) {{",
         f"{pad}        const size_t _idx = wp_wfc_base + static_cast<size_t>(wp_wfc_lane);",
         f"{pad}        wp_wfc_base += wp_wfc_stride;",
-        f"{pad}        bool wp_wfc_pass = (_idx < dim.size);",
+        f"{pad}        bool wp_wfc_pass = (_idx < wp_wfc_limit);",
         f"{pad}        if (wp_wfc_pass) {{",
         *rewritten_filter,
         f"{pad}        }}",
@@ -11825,6 +12037,31 @@ def codegen_kernel(kernel, device, options, hip_forward_param_roles=None):
     if lds_wrapper_out is not None:
         template_fmt_args.update(layout_begin=lds_wrapper_out[0], layout_end=lds_wrapper_out[1])
     main_forward_body = forward_body
+    if (
+        device == "cuda"
+        and arch == "gfx1201"
+        and options.get("mode", "release") == "release"
+        and not options.get("enable_backward")
+        and not options.get("verify_fp")
+        and not adj.deterministic.enabled
+        and not is_external_constant_params_entry
+    ):
+        for _sub in getattr(adj, "called_user_functions", ()):
+            _s_adj = getattr(_sub, "adj", None)
+            _fname = getattr(_s_adj, "hip_fast_func_name", None) if _s_adj is not None else None
+            if _fname:
+                _base_c = _fname.rsplit("_hip_", 1)[0]
+                main_forward_body = re.sub(rf"\b{re.escape(_base_c)}\s*\(", f"{_fname}(", main_forward_body)
+        if "wp::normalize(" in main_forward_body:
+            main_forward_body = main_forward_body.replace("wp::normalize(", "wp_hip_fast_normalize(")
+        if "wp::atan2(" in main_forward_body:
+            main_forward_body = main_forward_body.replace("wp::atan2(", "wp_hip_fast_atan2(")
+        if "wp::div(" in main_forward_body and "start_while_" not in main_forward_body and "tile_" not in main_forward_body:
+            main_forward_body = main_forward_body.replace("wp::div(", "wp_hip_fast_div(")
+        if "wp::mod(" in main_forward_body or "wp::floordiv(" in main_forward_body:
+            from warp._src.hip_tendon_wave import _fast_int32_mod1  # noqa: PLC0415
+
+            main_forward_body = _fast_int32_mod1(main_forward_body)
     if device == "cuda" and not is_external_constant_params_entry and getattr(adj, "hip_chol_inc_fast", None):
         from warp._src.hip_cholesky_sideband import rewrite_inc_hessian_forward  # noqa: PLC0415
 
@@ -11896,6 +12133,7 @@ def codegen_kernel(kernel, device, options, hip_forward_param_roles=None):
         )
         template += template_backward
 
+    wgc_body = None
     if (
         device == "cuda"
         and not is_external_constant_params_entry
@@ -12338,6 +12576,20 @@ def codegen_kernel(kernel, device, options, hip_forward_param_roles=None):
                 }
                 hip_forward_param_roles[cu_name] = cu_meta
                 s += "\n#if defined(__gfx1201__)\n" + template_forward.format(**cu_extra) + "\n#endif\n"
+            from warp._src.hip_cold_branch_split import project_cold_branch_split  # noqa: PLC0415
+
+            cold_split = project_cold_branch_split(
+                adj,
+                options,
+                template_fmt_args["forward_name"],
+                template_fmt_args["forward_args"],
+                forward_body,
+                wgc_body=wgc_body,
+            )
+            if cold_split is not None:
+                cs_src, cs_meta = cold_split
+                hip_forward_param_roles[template_fmt_args["forward_name"] + "_cold_split"] = cs_meta
+                s += "\n#if defined(__gfx1201__)\n" + cs_src + "\n#endif\n"
             chol_sb = project_chol_sideband(
                 adj,
                 options,
@@ -12538,12 +12790,38 @@ def codegen_kernel(kernel, device, options, hip_forward_param_roles=None):
             nogs_tmpl = cuda_kernel_template_forward_nogs_2d
             nogs_meta = {"high_store": False, "dim": 3}
         else:
+            if "wp::mod(" in nogs_body or "wp::floordiv(" in nogs_body:
+                from warp._src.hip_tendon_wave import _fast_int32_mod1  # noqa: PLC0415
+
+                nogs_body = _fast_int32_mod1(nogs_body)
             nogs_tmpl = cuda_kernel_template_forward_nogs_1d
             nogs_meta = {"high_store": nogs_body.count("wp::array_store(") >= 4, "dim": 1}
+        if not options.get("verify_fp") and not adj.deterministic.enabled:
+            for _sub in getattr(adj, "called_user_functions", ()):
+                _s_adj = getattr(_sub, "adj", None)
+                _fname = getattr(_s_adj, "hip_fast_func_name", None) if _s_adj is not None else None
+                if _fname:
+                    _base_c = _fname.rsplit("_hip_", 1)[0]
+                    nogs_body = re.sub(rf"\b{re.escape(_base_c)}\s*\(", f"{_fname}(", nogs_body)
+            if "wp::normalize(" in nogs_body:
+                nogs_body = nogs_body.replace("wp::normalize(", "wp_hip_fast_normalize(")
+            if "wp::atan2(" in nogs_body:
+                nogs_body = nogs_body.replace("wp::atan2(", "wp_hip_fast_atan2(")
+            if "wp::div(" in nogs_body and "start_while_" not in nogs_body and "tile_" not in nogs_body:
+                nogs_body = nogs_body.replace("wp::div(", "wp_hip_fast_div(")
+        nogs_lb = launch_bounds_str or "__launch_bounds__(256) "
+        if (
+            not explicit_launch_bounds
+            and hip_nogs_2d
+            and lds_staged
+            and getattr(adj, "hip_row_lds_grid_meta", None) is not None
+            and adj.hip_row_lds_grid_meta.get("mode") == "atomics"
+        ):
+            nogs_lb = "__launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(16, 16))) "
         nogs_extra = template_fmt_args | {
             "forward_name": nogs_name,
             "forward_body": nogs_body,
-            "launch_bounds_str": launch_bounds_str or "__launch_bounds__(256) ",
+            "launch_bounds_str": nogs_lb,
         }
         hip_forward_param_roles[nogs_name] = nogs_meta
         s += "\n#if defined(__gfx1201__)\n" + nogs_tmpl.format(**nogs_extra) + "\n#endif\n"
