@@ -2,7 +2,7 @@
 
 2026-12-03｜Radeon AI PRO R9700｜MuJoCo Warp `three_humanoids`
 
-原版 MuJoCo Warp 可透過 `import warp as wp` 和既有的 `cuda:0` 裝置名稱執行 AMD GPU 模擬。`rocm_warp` 主分支以專案內 HIP runtime 和調校設定跑出 **512,608 world-steps/s**，較先前的 **410,141** 快 **25.0%**。融合初始 Hessian 寫入與稀疏組裝的完整圖層實驗平均達 **528,833 world-steps/s**，24／33 個事件區間達標。
+原版 MuJoCo Warp 可透過 `import warp as wp` 和既有的 `cuda:0` 裝置名稱執行 AMD GPU 模擬。`rocm_warp` 主分支以專案內 HIP runtime 和調校設定跑出 **512,608 world-steps/s**，較先前的 **410,141** 快 **25.0%**。線搜尋改用保留原子語義的 CAS 後，完整圖層實驗平均達 **550,023 world-steps/s**，24／33 個事件區間達標。
 
 **驗收結論。** 原版下游的後端替換已可用。效能尚未達到 NVIDIA 公開成績的三分之一，最新原始碼的全套回歸與完整 API 行為等價也尚未驗收。
 
@@ -25,6 +25,7 @@
 | 相同實驗組合改用主分支的 Hessian 和 RNE（配對平均） | **519,093** | **23.51%** | **24 / 33** |
 | 再融合稀疏力歸零與累加（配對平均） | **521,658** | **23.63%** | **24 / 33** |
 | 再融合初始 Hessian 寫入與稀疏組裝，同時使用主分支的相機與速度核心（配對平均） | **528,833** | **23.96%** | **24 / 33** |
+| 再換用線搜尋的 FP32 CAS 原子更新（配對平均） | **550,023** | **24.91%** | **24 / 33** |
 | NVIDIA 公開對照，RTX PRO 6000 Blackwell | 2,207,603 | 100% | — |
 | NVIDIA 吞吐量的三分之一 | **735,868** | 33.33% | 33 / 33 加整步 wall |
 
@@ -33,11 +34,11 @@
 - 前版的預設設定單次重跑直接呼叫原版 CLI，使用相同場景和量測參數。計時 26.139 秒，首次 JIT 的 72.281 秒另計。8,192 個 worlds 的最終位置均通過 NaN 檢查。 [原始紀錄](../../.rocm-validation/nightly/stage-third/closeout/default-e62b39ca6.log) · [預設設定階段數據](../../.rocm-validation/nightly/stage-third/closeout/default-e62b39ca6-stages.csv)
 - NVIDIA 對照固定為同一下游 commit 的 2026-11-25 公開紀錄。百分比比較的是兩張實體 GPU 在此場景的吞吐量。公開紀錄的整步為 3.711 ms，故三分之一速度的整步上限為 **11.132 ms**。 [Nightly 頁面](https://google-deepmind.github.io/mujoco_warp/nightly/#three_humanoids) · [固定 JSONL 快照](../../.rocm-validation/nightly/three_humanoids.jsonl)
 
-主分支重跑距目標還差 **223,260 world-steps/s**。最快完整場景實驗還差 **207,034 world-steps/s**，需再提高 **39.1%**。獨立 runtime 是可選的 ABI 相符 HIP 7.14 Linux 補丁。 [主分支逐階段數據](../../.rocm-validation/nightly/stage-third/comvel-prefetch/integrated-camera-gather-score.csv) · [合併實驗逐階段數據](../../.rocm-validation/nightly/stage-third/panel-finite-certs/score-all-S.csv) · [HIP 補丁與建置方式](../tools/rocm_event_cut/README.md)
+主分支重跑距目標還差 **223,260 world-steps/s**。最快完整場景實驗還差 **185,844 world-steps/s**，需再提高 **33.8%**。獨立 runtime 是可選的 ABI 相符 HIP 7.14 Linux 補丁。 [主分支逐階段數據](../../.rocm-validation/nightly/stage-third/comvel-prefetch/integrated-camera-gather-score.csv) · [合併實驗逐階段數據](../../.rocm-validation/nightly/stage-third/panel-finite-certs/score-ls-S.csv) · [HIP 補丁與建置方式](../tools/rocm_event_cut/README.md)
 
 ## 仍超過預算的階段
 
-最新合併實驗的整步為 **15.490716 ms**，距 **11.132438 ms** 預算差 **4.358278 ms**。其中 `solve` 為 **12.150781 ms**，距 **7.747833 ms** 預算差 **4.402949 ms**，占整步約 **78%**。另八個超出預算的事件為 `step`、`forward`、`kinematics`、`kinematics1`、`make_constraint`、`fwd_velocity`、`passive` 和 `rne`。 [最新合併實驗的 33 個事件](../../.rocm-validation/nightly/stage-third/panel-finite-certs/score-all-S.csv)
+最新合併實驗的整步為 **14.893943 ms**，距 **11.132438 ms** 預算差 **3.761505 ms**。其中 `solve` 為 **11.557729 ms**，距 **7.747833 ms** 預算差 **3.809896 ms**，占整步約 **78%**。另八個超出預算的事件為 `step`、`forward`、`kinematics`、`kinematics1`、`make_constraint`、`fwd_velocity`、`passive` 和 `rne`。 [最新合併實驗的 33 個事件](../../.rocm-validation/nightly/stage-third/panel-finite-certs/score-ls-S.csv)
 
 下表保留 Hessian 與 RNE 合入前的兩套 HIP 配對結果。每個數字是 8,192 個 worlds 執行一步的毫秒數。各行可以包含其他行，超額時間不能直接相加。
 
@@ -112,5 +113,6 @@ HIP 補丁讓相鄰且依賴相同的預設事件共用同一個硬體時間戳�
 - 將求解步驟中的力歸零與稀疏累加融合，並保留原有累加順序。五組固定輸入皆有 663,552 個輸出與原版逐位元一致。整場四輪平均從 **518,687 提高到 521,658 world-steps/s**（**+0.57%**），`solve` 從 **12.441551 降到 12.356020 ms**。目前使用圖層對實際依賴、資料配置及固定編譯產物的驗證。 [固定輸入和整場測試](../../.rocm-validation/nightly/stage-third/solver-tail-force/README.md)
 - 已合入相機核心的工作群組排程。原版下游透過正常 Warp launch 選到新入口，四輪配對的 `camlight` 從 **50.598 降到 42.087 µs**，兩輪都低於 **47.422 µs**。R9700 的相機位置及矩陣在正常值、NaN、無限值和次正規數輸入下逐位元一致。合入後主分支同時確認相機、RNE、`com_vel` 及 Hessian 四個入口都在實際擷取中啟用，單次整場測得 **512,608 world-steps/s**。最新版 codegen 與 launch 在 gfx1201 有 **267 通過**，在 gfx1036 有 **265 通過、2 跳過**。 [相機四輪及邊界測試](../../.rocm-validation/nightly/stage-third/camlight-traversal/natural/) · [主分支重跑](../../.rocm-validation/nightly/stage-third/comvel-prefetch/integrated-camera-gather-full.log)
 - 融合初始 Hessian 的寫入與稀疏組裝。固定輸入的 75,497,472 個 FP32 輸出逐位元一致，兩個運算合計從 **1.867792 降到 1.646710 ms**。保留相同其餘最佳化的四輪完整場景，平均從 **521,695 提高到 528,833 world-steps/s**（**+1.37%**），`solve` 省 **0.210 ms**。四輪均通過原版最終位置檢查。這項融合仍由圖層實驗驗證實際節點與資料配置。 [整場配對及數值證據](../../.rocm-validation/nightly/stage-third/panel-finite-certs/seed.md)
+- 線搜尋的 `qacc`、`Ma` 和 `Jaref` 三個逐 lane 更新改用帶檢查的整數 CAS。特殊浮點值或 CAS 失敗時仍走原本的 FP32 原子加法。8,192-world 全活躍固定輸入重播從 **318.94 降到 110.68 µs**，另對低活躍度、NaN、無限值、帶符號零及次正規數逐位元比對。四輪整場從 **528,752 提高到 550,023 world-steps/s**（**+4.02%**），`solve` 省 **0.598 ms**。候選使用已驗證的 HIP 圖節點與配置。 [完整配對、原子和數值測試](../../.rocm-validation/nightly/stage-third/linesearch-shared-rows/README.md)
 
 [移植檢查清單](rocm_migration.md) · [兩套 HIP 的配對紀錄與命令](../../.rocm-validation/nightly/stage-third/sparse-force-load4/production/)

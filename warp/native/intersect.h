@@ -172,11 +172,38 @@ CUDA_CALLABLE inline bool intersect_ray_aabb_fma(
     const float lmax = min(min(max(t0x, t1x), max(t0y, t1y)), max(t0z, t1z));
 #endif
 
-    const bool hit = ((lmax >= 0.f) & (lmax >= lmin));
-    if (hit)
-        t = lmin;
+    t = lmin;
+    return ((lmax >= 0.f) & (lmax >= lmin));
+}
 
-    return hit;
+// Fast FMA ray-AABB slab test with [0, max_t] clamping folded into the reduction.
+// Saves comparison/mask instructions in ray BVH inner loops and returns the
+// clamped entry distance t >= 0 for front-to-back child ordering and stack pruning.
+CUDA_CALLABLE inline bool intersect_ray_aabb_fma_max_t(
+    const vec3& rcp_dir, const vec3& neg_origin_rcp, const vec3& lower, const vec3& upper, float max_t, float& t
+)
+{
+    const float t0x = fmaf(lower[0], rcp_dir[0], neg_origin_rcp[0]);
+    const float t1x = fmaf(upper[0], rcp_dir[0], neg_origin_rcp[0]);
+    const float t0y = fmaf(lower[1], rcp_dir[1], neg_origin_rcp[1]);
+    const float t1y = fmaf(upper[1], rcp_dir[1], neg_origin_rcp[1]);
+    const float t0z = fmaf(lower[2], rcp_dir[2], neg_origin_rcp[2]);
+    const float t1z = fmaf(upper[2], rcp_dir[2], neg_origin_rcp[2]);
+
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    const float max3 = fmaxf(fmaxf(fminf(t0x, t1x), fminf(t0y, t1y)), fminf(t0z, t1z));
+    const float min3 = fminf(fminf(fmaxf(t0x, t1x), fmaxf(t0y, t1y)), fmaxf(t0z, t1z));
+    const float lmin = fmaxf(max3, 0.0f);
+    const float lmax = fminf(min3, max_t);
+#else
+    const float max3 = max(max(min(t0x, t1x), min(t0y, t1y)), min(t0z, t1z));
+    const float min3 = min(min(max(t0x, t1x), max(t0y, t1y)), max(t0z, t1z));
+    const float lmin = max(max3, 0.0f);
+    const float lmax = min(min3, max_t);
+#endif
+
+    t = lmin;
+    return lmax >= lmin;
 }
 
 // Robust ray-AABB intersection that correctly handles axis-aligned rays.
@@ -377,17 +404,29 @@ CUDA_CALLABLE inline float diff_product(float a, float b, float c, float d)
 // (which would force stack/LDS promotion of local vec3 values on GPUs).
 CUDA_CALLABLE inline float vec3_select(const vec3& v, int idx)
 {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+    if (__builtin_amdgcn_wavefrontsize() == 32) {
+        // A ternary here can branch for every vertex component in a divergent leaf.
+        // Each active lane selects using its own mask bit, preserving the float bits.
+        const unsigned m0 = static_cast<unsigned>(__ballot(idx == 0));
+        const unsigned m1 = static_cast<unsigned>(__ballot(idx == 1));
+        float r;
+        asm("v_cndmask_b32_e64 %0, %1, %2, %3" : "=v"(r) : "v"(v[2]), "v"(v[1]), "s"(m1));
+        asm("v_cndmask_b32_e64 %0, %1, %2, %3" : "=v"(r) : "v"(r), "v"(v[0]), "s"(m0));
+        return r;
+    }
+#endif
     return (idx == 0) ? v[0] : ((idx == 1) ? v[1] : v[2]);
 }
 
 // Precomputed ray transform for Woop watertight ray-triangle intersection.
+// Axes (kz, kx, ky) are packed into 6 bits of `k` to save 2 live VGPRs across
+// mesh BVH traversal loops.
 struct WoopRay {
     float Sx;
     float Sy;
     float Sz;
-    int kx;
-    int ky;
-    int kz;
+    int k;
 };
 
 CUDA_CALLABLE inline WoopRay woop_ray_init(const vec3& dir)
@@ -415,9 +454,7 @@ CUDA_CALLABLE inline WoopRay woop_ray_init(const vec3& dir)
     ray.Sx = dx * inv_dz;
     ray.Sy = dy * inv_dz;
     ray.Sz = inv_dz;
-    ray.kx = kx;
-    ray.ky = ky;
-    ray.kz = kz;
+    ray.k = kz | (kx << 2) | (ky << 4);
     return ray;
 }
 
@@ -439,16 +476,20 @@ CUDA_CALLABLE inline bool intersect_ray_tri_woop(
     const vec3 B = b - p;
     const vec3 C = c - p;
 
-    const float Az_raw = vec3_select(A, ray.kz);
-    const float Bz_raw = vec3_select(B, ray.kz);
-    const float Cz_raw = vec3_select(C, ray.kz);
+    const int kz = ray.k & 3;
+    const int kx = (ray.k >> 2) & 3;
+    const int ky = (ray.k >> 4) & 3;
 
-    const float Ax = vec3_select(A, ray.kx) - ray.Sx * Az_raw;
-    const float Ay = vec3_select(A, ray.ky) - ray.Sy * Az_raw;
-    const float Bx = vec3_select(B, ray.kx) - ray.Sx * Bz_raw;
-    const float By = vec3_select(B, ray.ky) - ray.Sy * Bz_raw;
-    const float Cx = vec3_select(C, ray.kx) - ray.Sx * Cz_raw;
-    const float Cy = vec3_select(C, ray.ky) - ray.Sy * Cz_raw;
+    const float Az_raw = vec3_select(A, kz);
+    const float Bz_raw = vec3_select(B, kz);
+    const float Cz_raw = vec3_select(C, kz);
+
+    const float Ax = vec3_select(A, kx) - ray.Sx * Az_raw;
+    const float Ay = vec3_select(A, ky) - ray.Sy * Az_raw;
+    const float Bx = vec3_select(B, kx) - ray.Sx * Bz_raw;
+    const float By = vec3_select(B, ky) - ray.Sy * Bz_raw;
+    const float Cx = vec3_select(C, kx) - ray.Sx * Cz_raw;
+    const float Cy = vec3_select(C, ky) - ray.Sy * Cz_raw;
 
     float U = diff_product(Cx, By, Cy, Bx);
     float V = diff_product(Ax, Cy, Ay, Cx);
@@ -480,10 +521,7 @@ CUDA_CALLABLE inline bool intersect_ray_tri_woop(
         return false;
     }
 
-    const float Az = ray.Sz * Az_raw;
-    const float Bz = ray.Sz * Bz_raw;
-    const float Cz = ray.Sz * Cz_raw;
-    const float T = U * Az + V * Bz + W * Cz;
+    const float T = ray.Sz * (U * Az_raw + V * Bz_raw + W * Cz_raw);
 
     int det_sign = sign_mask(det);
     if (xorf(T, det_sign)
@@ -528,16 +566,20 @@ CUDA_CALLABLE inline bool intersect_ray_tri_woop_max_t(
     const vec3 B = b - p;
     const vec3 C = c - p;
 
-    const float Az_raw = vec3_select(A, ray.kz);
-    const float Bz_raw = vec3_select(B, ray.kz);
-    const float Cz_raw = vec3_select(C, ray.kz);
+    const int kz = ray.k & 3;
+    const int kx = (ray.k >> 2) & 3;
+    const int ky = (ray.k >> 4) & 3;
 
-    const float Ax = vec3_select(A, ray.kx) - ray.Sx * Az_raw;
-    const float Ay = vec3_select(A, ray.ky) - ray.Sy * Az_raw;
-    const float Bx = vec3_select(B, ray.kx) - ray.Sx * Bz_raw;
-    const float By = vec3_select(B, ray.ky) - ray.Sy * Bz_raw;
-    const float Cx = vec3_select(C, ray.kx) - ray.Sx * Cz_raw;
-    const float Cy = vec3_select(C, ray.ky) - ray.Sy * Cz_raw;
+    const float Az_raw = vec3_select(A, kz);
+    const float Bz_raw = vec3_select(B, kz);
+    const float Cz_raw = vec3_select(C, kz);
+
+    const float Ax = vec3_select(A, kx) - ray.Sx * Az_raw;
+    const float Ay = vec3_select(A, ky) - ray.Sy * Az_raw;
+    const float Bx = vec3_select(B, kx) - ray.Sx * Bz_raw;
+    const float By = vec3_select(B, ky) - ray.Sy * Bz_raw;
+    const float Cx = vec3_select(C, kx) - ray.Sx * Cz_raw;
+    const float Cy = vec3_select(C, ky) - ray.Sy * Cz_raw;
 
     float U = diff_product(Cx, By, Cy, Bx);
     float V = diff_product(Ax, Cy, Ay, Cx);
@@ -559,7 +601,8 @@ CUDA_CALLABLE inline bool intersect_ray_tri_woop_max_t(
         W = (float)(BxAy - ByAx);
     }
 
-    if ((U < 0.0f || V < 0.0f || W < 0.0f) && (U > 0.0f || V > 0.0f || W > 0.0f)) {
+    // Evaluate the sign tests together so mixed signs take one divergent exit.
+    if (((U < 0.0f) | (V < 0.0f) | (W < 0.0f)) & ((U > 0.0f) | (V > 0.0f) | (W > 0.0f))) {
         return false;
     }
 
@@ -568,10 +611,7 @@ CUDA_CALLABLE inline bool intersect_ray_tri_woop_max_t(
         return false;
     }
 
-    const float Az = ray.Sz * Az_raw;
-    const float Bz = ray.Sz * Bz_raw;
-    const float Cz = ray.Sz * Cz_raw;
-    const float T = U * Az + V * Bz + W * Cz;
+    const float T = ray.Sz * (U * Az_raw + V * Bz_raw + W * Cz_raw);
 
     const int det_sign = sign_mask(det);
     const float T_signed = xorf(T, det_sign);

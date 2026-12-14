@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 import re
+import weakref
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from typing import Any
@@ -39,6 +40,7 @@ _NODE_TYPE_WAIT_EVENT = 6
 _NODE_TYPE_EVENT_RECORD = 7
 _NODE_TYPE_MEM_ALLOC = 10
 _NODE_TYPE_MEM_FREE = 11
+_NODE_TYPE_BATCH_MEM_OP = 14
 
 _RW_TAG_QFRC_DENSE = -101
 _RW_TAG_H_INC_DENSE = -102
@@ -95,6 +97,10 @@ _RW_TAG_FRIC_DOF_SPARSE = -155
 _RW_TAG_LIM_SH_SPARSE = -156
 _RW_TAG_CONTACT_JAC_SPARSE = -157
 _RW_TAG_SOLVE_INIT_DOF_DENSE = -158
+_RW_TAG_CHOL_BLOCKED_SKIP = -159
+_RW_TAG_CHOL_SPARSE_TILES = -160
+_RW_TAG_SPARSE_TILE_HELPER = -161
+_RW_TAG_SMALL_CHOL_SOLVE_BLOCK = -162
 
 
 class _HipMemsetParams(ctypes.Structure):
@@ -365,9 +371,371 @@ def _get_hip_memcpy_node_spans(node_ptr: int) -> tuple[int, int, int] | None:
     return (src, dst, nbytes)
 
 
+class _HipZeroBatch8Struct(ctypes.Structure):
+    _fields_ = [
+        ("ptr", ctypes.c_uint64 * 8),
+        ("n_u4", ctypes.c_uint32 * 8),
+        ("tail_u32", ctypes.c_uint32 * 8),
+        ("prefix", ctypes.c_uint32 * 9),
+        ("count", ctypes.c_uint32),
+    ]
+
+
+def _ptr_to_int(val: Any) -> int:
+    if not val:
+        return 0
+    if isinstance(val, int):
+        return val
+    v = getattr(val, "value", None)
+    return int(v) if v else 0
+
+
+def _get_hip_memops_func_map() -> dict[int, str]:
+    """Return {func_ptr: kind} for warp's HIP memops kernels (zero1/zero2/zero8/copy1)."""
+    from warp._src import context as _wp_ctx  # noqa: PLC0415
+
+    rt = getattr(_wp_ctx, "runtime", None)
+    if rt is None:
+        return {}
+    fmap: dict[int, str] = {}
+    for dev in getattr(rt, "cuda_devices", ()):
+        memops = getattr(dev, "_hip_memops", None)
+        if isinstance(memops, tuple) and len(memops) >= 5:
+            k_z1 = _ptr_to_int(memops[1])
+            k_z2 = _ptr_to_int(memops[2])
+            k_z8 = _ptr_to_int(memops[3])
+            k_c1 = _ptr_to_int(memops[4])
+            if k_z1:
+                fmap[k_z1] = "zero1"
+            if k_z2:
+                fmap[k_z2] = "zero2"
+            if k_z8:
+                fmap[k_z8] = "zero8"
+            if k_c1:
+                fmap[k_c1] = "copy1"
+            if len(memops) >= 9:
+                k_f1 = _ptr_to_int(memops[7])
+                k_m8 = _ptr_to_int(memops[8])
+                if k_f1:
+                    fmap[k_f1] = "fill1"
+                if k_m8:
+                    fmap[k_m8] = "memop8"
+    return fmap
+
+
+def _get_memops_fill32_span(ki: _KernelNodeInfo | None) -> tuple[int, int, int] | None:
+    """If ki is wp_hip_fill32_u4, return (dst_ptr, nbytes, val_u32); else None."""
+    if ki is None or not ki.kernel_params:
+        return None
+    if _get_hip_memops_func_map().get(ki.func) != "fill1":
+        return None
+    p0 = _read_param_ptr(ki.kernel_params, 0)
+    p1 = _read_param_ptr(ki.kernel_params, 1)
+    p2 = _read_param_ptr(ki.kernel_params, 2)
+    p3 = _read_param_ptr(ki.kernel_params, 3)
+    if not (p0 and p1 and p2 and p3):
+        return None
+    ptr = int(ctypes.c_uint64.from_address(p0).value)
+    n_u4 = int(ctypes.c_uint64.from_address(p1).value)
+    tail_u32 = int(ctypes.c_uint32.from_address(p2).value)
+    val = int(ctypes.c_uint32.from_address(p3).value)
+    nb = (n_u4 << 4) + (tail_u32 << 2)
+    if not (ptr and nb > 0):
+        return None
+    return (ptr, nb, val)
+
+
+def _get_memops_batch8_spans(ki: _KernelNodeInfo | None) -> list[tuple[int, int]] | None:
+    """If ki is wp_hip_memop_batch8, return all touched (ptr, nbytes) spans; else None."""
+    if ki is None or not ki.kernel_params:
+        return None
+    if _get_hip_memops_func_map().get(ki.func) != "memop8":
+        return None
+    p0 = _read_param_ptr(ki.kernel_params, 0)
+    if not p0:
+        return None
+    from warp._src.context import _HipMemopBatch8  # noqa: PLC0415
+
+    b = _HipMemopBatch8.from_address(p0)
+    cnt = int(b.count)
+    if cnt <= 0 or cnt > 8:
+        return None
+    spans: list[tuple[int, int]] = []
+    for i in range(cnt):
+        nb = (int(b.n_u4[i]) << 4) + (int(b.tail_u32[i]) << 2)
+        if nb <= 0:
+            continue
+        dst = int(b.ptr[i])
+        src = int(b.src[i])
+        if dst:
+            spans.append((dst, nb))
+        if src:
+            spans.append((src, nb))
+    return spans
+
+
+def _get_memops_zero_spans(ki: _KernelNodeInfo | None) -> list[tuple[int, int]] | None:
+    """If ki is wp_hip_zero_{u4,batch2,batch8}, return list of active (ptr, nbytes) spans; else None."""
+    if ki is None or not ki.kernel_params:
+        return None
+    kind = _get_hip_memops_func_map().get(ki.func)
+    if kind == "zero1":
+        p0 = _read_param_ptr(ki.kernel_params, 0)
+        p1 = _read_param_ptr(ki.kernel_params, 1)
+        p2 = _read_param_ptr(ki.kernel_params, 2)
+        if not (p0 and p1 and p2):
+            return None
+        ptr = int(ctypes.c_uint64.from_address(p0).value)
+        n_u4 = int(ctypes.c_uint64.from_address(p1).value)
+        tail = int(ctypes.c_uint32.from_address(p2).value)
+        nb = (n_u4 << 4) + (tail << 2)
+        return [(ptr, nb)] if (ptr and nb > 0) else []
+    if kind == "zero2":
+        ptrs = [_read_param_ptr(ki.kernel_params, i) for i in range(8)]
+        if not all(ptrs):
+            return None
+        p0 = int(ctypes.c_uint64.from_address(ptrs[0]).value)
+        n0 = int(ctypes.c_uint32.from_address(ptrs[1]).value)
+        t0 = int(ctypes.c_uint32.from_address(ptrs[2]).value)
+        p1 = int(ctypes.c_uint64.from_address(ptrs[4]).value)
+        n1 = int(ctypes.c_uint32.from_address(ptrs[5]).value)
+        t1 = int(ctypes.c_uint32.from_address(ptrs[6]).value)
+        out: list[tuple[int, int]] = []
+        s0 = (n0 << 4) + (t0 << 2)
+        if p0 and s0 > 0:
+            out.append((p0, s0))
+        s1 = (n1 << 4) + (t1 << 2)
+        if p1 and s1 > 0:
+            out.append((p1, s1))
+        return out
+    if kind == "zero8":
+        pb = _read_param_ptr(ki.kernel_params, 0)
+        if not pb:
+            return None
+        b = _HipZeroBatch8Struct.from_address(pb)
+        cnt = min(int(b.count), 8)
+        out = []
+        for i in range(cnt):
+            p = int(b.ptr[i])
+            sz = (int(b.n_u4[i]) << 4) + (int(b.tail_u32[i]) << 2)
+            if p and sz > 0:
+                out.append((p, sz))
+        return out
+    return None
+
+
+def _get_memops_copy_span(ki: _KernelNodeInfo | None) -> tuple[int, int, int] | None:
+    """If ki is wp_hip_copy_u4, return (src_ptr, dst_ptr, nbytes); else None."""
+    if ki is None or not ki.kernel_params:
+        return None
+    if _get_hip_memops_func_map().get(ki.func) != "copy1":
+        return None
+    p0 = _read_param_ptr(ki.kernel_params, 0)
+    p1 = _read_param_ptr(ki.kernel_params, 1)
+    p2 = _read_param_ptr(ki.kernel_params, 2)
+    if not (p0 and p1 and p2):
+        return None
+    dst = int(ctypes.c_uint64.from_address(p0).value)
+    src = int(ctypes.c_uint64.from_address(p1).value)
+    n_u4 = int(ctypes.c_uint64.from_address(p2).value)
+    nb = n_u4 << 4
+    if not (src and dst and nb > 0):
+        return None
+    return (src, dst, nb)
+
+
+def _get_zero_node_spans(
+    core, node_ptr: int, ki: _KernelNodeInfo | None = None
+) -> list[tuple[int, int]] | None:
+    """Return list of (dst_ptr, nbytes) zeroed by a native MEMSET(0) or wp_hip_zero_* kernel node, or None."""
+    if not node_ptr:
+        return None
+    if ki is not None:
+        return _get_memops_zero_spans(ki)
+    nt = int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(node_ptr)))
+    if nt == _NODE_TYPE_MEMSET:
+        info = _get_hip_memset_node_info(node_ptr)
+        if info is not None and info[2] == 0:
+            return [(info[0], info[1])]
+        return None
+    if nt == _NODE_TYPE_KERNEL:
+        ki2, _ = _inspect_kernel_node(core, node_ptr)
+        return _get_memops_zero_spans(ki2)
+    return None
+
+
+def _get_any_memset_node_spans(
+    core, node_ptr: int, ki: _KernelNodeInfo | None = None
+) -> list[tuple[int, int, int]] | None:
+    """Return list of (dst_ptr, nbytes, value) for a native MEMSET or wp_hip_zero_* kernel node, or None."""
+    if not node_ptr:
+        return None
+    if ki is not None:
+        z = _get_memops_zero_spans(ki)
+        return [(p, n, 0) for p, n in z] if z is not None else None
+    nt = int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(node_ptr)))
+    if nt == _NODE_TYPE_MEMSET:
+        info = _get_hip_memset_node_info(node_ptr)
+        return [info] if info is not None else None
+    if nt == _NODE_TYPE_KERNEL:
+        ki2, _ = _inspect_kernel_node(core, node_ptr)
+        z = _get_memops_zero_spans(ki2)
+        return [(p, n, 0) for p, n in z] if z is not None else None
+    return None
+
+
+def _get_any_memcpy_node_spans(
+    core, node_ptr: int, ki: _KernelNodeInfo | None = None
+) -> tuple[int, int, int] | None:
+    """Return (src_ptr, dst_ptr, nbytes) for a native MEMCPY or wp_hip_copy_u4 kernel node, or None."""
+    if not node_ptr:
+        return None
+    if ki is not None:
+        return _get_memops_copy_span(ki)
+    nt = int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(node_ptr)))
+    if nt == _NODE_TYPE_MEMCPY:
+        return _get_hip_memcpy_node_spans(node_ptr)
+    if nt == _NODE_TYPE_KERNEL:
+        ki2, _ = _inspect_kernel_node(core, node_ptr)
+        return _get_memops_copy_span(ki2)
+    return None
+
+
+def _absorb_zero_spans_from_node(
+    core,
+    owner_graph: int,
+    node_graph: int,
+    node_ptr: int,
+    target_spans: set[tuple[int, int]],
+    ok_ret: int = 0,
+) -> tuple[bool, bool]:
+    """Absorb target (ptr, nbytes) spans from a native MEMSET(0) or wp_hip_zero_* node.
+
+    Returns (success, node_destroyed). For batch2/batch8 nodes with remaining non-target
+    slots, allocates a fresh host params buffer and updates the node in place without
+    mutating shared params.
+    """
+    if not node_ptr or not target_spans:
+        return False, False
+    nt = int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(node_ptr)))
+    if nt == _NODE_TYPE_MEMSET:
+        info = _get_hip_memset_node_info(node_ptr)
+        if info is not None and info[2] == 0 and (info[0], info[1]) in target_spans:
+            ok = bool(core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(node_graph), ctypes.c_void_p(node_ptr)))
+            return ok, ok
+        return False, False
+    if nt != _NODE_TYPE_KERNEL:
+        return False, False
+    ki, k_ok = _inspect_kernel_node(core, node_ptr)
+    if ki is None or not ki.kernel_params:
+        return False, False
+    if k_ok is not None:
+        ok_ret = k_ok
+    kind = _get_hip_memops_func_map().get(ki.func)
+    if kind == "zero1":
+        z = _get_memops_zero_spans(ki)
+        if z is not None and (not z or all(sp in target_spans for sp in z)):
+            ok = bool(core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(node_graph), ctypes.c_void_p(node_ptr)))
+            return ok, ok
+        return False, False
+    if kind == "zero2":
+        ptrs = [_read_param_ptr(ki.kernel_params, i) for i in range(8)]
+        if not all(ptrs):
+            return False, False
+        p0 = int(ctypes.c_uint64.from_address(ptrs[0]).value)
+        n0 = int(ctypes.c_uint32.from_address(ptrs[1]).value)
+        t0 = int(ctypes.c_uint32.from_address(ptrs[2]).value)
+        p1 = int(ctypes.c_uint64.from_address(ptrs[4]).value)
+        n1 = int(ctypes.c_uint32.from_address(ptrs[5]).value)
+        t1 = int(ctypes.c_uint32.from_address(ptrs[6]).value)
+        s0 = (n0 << 4) + (t0 << 2)
+        s1 = (n1 << 4) + (t1 << 2)
+        changed = False
+        if p0 and s0 > 0 and (p0, s0) in target_spans:
+            n0, t0 = 0, 0
+            changed = True
+        if p1 and s1 > 0 and (p1, s1) in target_spans:
+            n1, t1 = 0, 0
+            changed = True
+        if not changed:
+            return False, False
+        w0 = n0 + (1 if t0 else 0)
+        w1 = n1 + (1 if t1 else 0)
+        tot = w0 + w1
+        if tot == 0:
+            ok = bool(core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(node_graph), ctypes.c_void_p(node_ptr)))
+            return ok, ok
+        host_buf = core.wp_hip_graph_alloc_host_params(ctypes.c_void_p(owner_graph), ctypes.c_size_t(112))
+        if not host_buf:
+            return False, False
+        base = int(host_buf)
+        new_ptrs = ctypes.cast(ctypes.c_void_p(base), ctypes.POINTER(ctypes.c_void_p))
+        offs = (64, 72, 76, 80, 88, 96, 100, 104)
+        vals = (
+            ctypes.c_uint64(p0),
+            ctypes.c_uint32(n0),
+            ctypes.c_uint32(t0),
+            ctypes.c_uint32(w0),
+            ctypes.c_uint64(p1),
+            ctypes.c_uint32(n1),
+            ctypes.c_uint32(t1),
+            ctypes.c_uint32(tot),
+        )
+        for i, (off, v) in enumerate(zip(offs, vals)):
+            ctypes.memmove(ctypes.c_void_p(base + off), ctypes.byref(v), ctypes.sizeof(v))
+            new_ptrs[i] = ctypes.c_void_p(base + off)
+        new_grid = (min(max((tot + 255) // 256, 1), 1024), 1, 1)
+        ok = _set_kernel_node_info(core, node_ptr, ki.func, new_grid, ki.block, ki.shared_bytes, base, ok_ret)
+        return ok, False
+    if kind == "zero8":
+        pb = _read_param_ptr(ki.kernel_params, 0)
+        if not pb:
+            return False, False
+        old_b = _HipZeroBatch8Struct.from_address(pb)
+        cnt = min(int(old_b.count), 8)
+        new_b = _HipZeroBatch8Struct()
+        kept = 0
+        prefix = 0
+        new_b.prefix[0] = 0
+        changed = False
+        for i in range(cnt):
+            p = int(old_b.ptr[i])
+            nu4 = int(old_b.n_u4[i])
+            tu32 = int(old_b.tail_u32[i])
+            sz = (nu4 << 4) + (tu32 << 2)
+            if sz <= 0 or (p, sz) in target_spans:
+                if sz > 0:
+                    changed = True
+                continue
+            new_b.ptr[kept] = p
+            new_b.n_u4[kept] = nu4
+            new_b.tail_u32[kept] = tu32
+            prefix += nu4 + (1 if tu32 else 0)
+            new_b.prefix[kept + 1] = prefix
+            kept += 1
+        new_b.count = kept
+        if not changed:
+            return False, False
+        if kept == 0 or prefix == 0:
+            ok = bool(core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(node_graph), ctypes.c_void_p(node_ptr)))
+            return ok, ok
+        bsz = ctypes.sizeof(_HipZeroBatch8Struct)
+        host_buf = core.wp_hip_graph_alloc_host_params(ctypes.c_void_p(owner_graph), ctypes.c_size_t(16 + bsz))
+        if not host_buf:
+            return False, False
+        base = int(host_buf)
+        arg_addr = base + 16
+        ctypes.memmove(ctypes.c_void_p(arg_addr), ctypes.byref(new_b), bsz)
+        ctypes.c_uint64.from_address(base).value = arg_addr
+        new_grid = (min(max((prefix + 255) // 256, 1), 1024), 1, 1)
+        ok = _set_kernel_node_info(core, node_ptr, ki.func, new_grid, ki.block, ki.shared_bytes, base, ok_ret)
+        return ok, False
+    return False, False
+
+
 def _is_builtin_1block_helper(ki: _KernelNodeInfo) -> tuple[bool, tuple[int, int] | None]:
     """Recognize warp.so's built-in 1-block fill / conditional-set helper kernels."""
-    if ki.meta is not None or ki.grid != (1, 1, 1):
+    if ki.meta is not None or ki.grid != (1, 1, 1) or ki.func in _get_hip_memops_func_map():
         return False, None
     if ki.block == (32, 1, 1):
         # Built-in HIP conditional-handle eval/set kernel (writes only internal conditional handle).
@@ -437,6 +805,7 @@ _API_SPECS = (
         ],
         ctypes.c_int,
     ),
+    ("wp_hip_graph_matches_loop_wait", [ctypes.c_void_p] * 4, ctypes.c_int),
     ("wp_hip_graph_get_conditional_parent", [ctypes.c_void_p], ctypes.c_void_p),
     ("wp_hip_graph_get_conditional_node", [ctypes.c_void_p], ctypes.c_void_p),
     ("wp_hip_graph_alloc_sideband", [ctypes.c_void_p, ctypes.c_size_t], ctypes.c_void_p),
@@ -504,6 +873,7 @@ _APPLY_FT_SCATTER_REGISTRY: dict[int, bool] = {}
 _FUSED_QFRC_SMOOTH_XFRC_CACHE: dict[tuple, tuple[int, int]] = {}
 
 _SOLVE_INIT_DOF_DENSE_REGISTRY: dict[int, int] = {}
+_DENSE_COPY_OWNERS = weakref.WeakValueDictionary()
 _PACKED_SOLVE_INIT_CACHE: dict[tuple, tuple[int, int]] = {}
 # Global Pass 18b & Pass 19b sparse make_constraint registries
 _EQ_JOINT_SPARSE_REGISTRY: dict[int, dict[str, Any]] = {}
@@ -567,6 +937,8 @@ _FUSED_COMPOS_CAMLIGHT_CACHE: dict[tuple, tuple[int, int]] = {}
 
 # Global small-N Cholesky+solve block registry for Pass 25 subwave-16 packing
 _CHOL_SOLVE_BLOCK_REGISTRY: dict[int, dict[str, Any]] = {}
+_SMALL_CHOL_SOLVE_BLOCK_REGISTRY: dict[int, dict[str, Any]] = {}
+_SMALL_CHOL_SOLVE_BLOCK_CHECKED: set[int] = set()
 _SUBWAVE16_CHOL_CACHE: dict[tuple, tuple[int, int]] = {}
 
 # Capture-time dead-buffer candidates from bypassed dead kernels: device_ordinal -> (list[(ptr, nbytes)], list[body_ptr])
@@ -583,6 +955,9 @@ def register_kernel_rw(
     func_ptr: int | None,
     all_arrays: tuple[int, ...] | list[int],
     write_arrays: tuple[int, ...] | list[int],
+    *,
+    compact_pair_source=None,
+    copy_owner=None,
 ) -> None:
     """Register conservative array read/write parameter indices for a compiled kernel entry."""
     if not func_ptr:
@@ -590,6 +965,9 @@ def register_kernel_rw(
     addr = int(func_ptr.value) if hasattr(func_ptr, "value") else int(func_ptr)
     if not addr:
         return
+    _ROW_LDS_ATOMIC_REGISTRY.pop(addr, None)
+    _SOLVE_INIT_DOF_DENSE_REGISTRY.pop(addr, None)
+    _DENSE_COPY_OWNERS.pop(addr, None)
     raw_writes = [int(i) for i in write_arrays]
     clean_writes: list[int] = []
     i = 0
@@ -650,6 +1028,10 @@ def register_kernel_rw(
         _RW_TAG_LIM_SH_SPARSE,
         _RW_TAG_CONTACT_JAC_SPARSE,
         _RW_TAG_SOLVE_INIT_DOF_DENSE,
+        _RW_TAG_CHOL_BLOCKED_SKIP,
+        _RW_TAG_CHOL_SPARSE_TILES,
+        _RW_TAG_SPARSE_TILE_HELPER,
+        _RW_TAG_SMALL_CHOL_SOLVE_BLOCK,
     )
     while i < n:
         v = raw_writes[i]
@@ -833,6 +1215,47 @@ def register_kernel_rw(
                             "num_args": p[8],
                         },
                     )
+                elif v == _RW_TAG_CHOL_BLOCKED_SKIP and plen == 12:
+                    _ELLIPTIC_ROLE_REGISTRY[addr] = GraphRoleMeta(
+                        role="cholesky_blocked_skip",
+                        sibling_func=0,
+                        num_args=p[11],
+                        kernel_dim=1,
+                        info={
+                            "role": "cholesky_blocked_skip",
+                            "done_idx": p[0], "grad_idx": p[1], "h_idx": p[2], "qcnt_idx": p[3],
+                            "scnt_idx": p[4], "hfactor_idx": p[5], "search_idx": p[6],
+                            "sdot_idx": p[7], "ndec_idx": p[8], "skip_noflip": p[9],
+                            "compact": p[10], "num_args": p[11],
+                        },
+                    )
+                elif v == _RW_TAG_CHOL_SPARSE_TILES and plen == 16:
+                    _ELLIPTIC_ROLE_REGISTRY[addr] = GraphRoleMeta(
+                        role="cholesky_sparse_tiles",
+                        sibling_func=0,
+                        num_args=p[15],
+                        kernel_dim=1,
+                        info={
+                            "role": "cholesky_sparse_tiles",
+                            "done_idx": p[0], "grad_idx": p[1], "rhs_work_idx": p[2], "h_idx": p[3],
+                            "row_mask_idx": p[4], "col_mask_idx": p[5], "tile_diag_idx": p[6],
+                            "hfactor_idx": p[7], "search_idx": p[8], "sdot_idx": p[9], "ndec_idx": p[10],
+                            "is_skip": p[11], "qcnt_idx": p[12], "scnt_idx": p[13], "skip_noflip": p[14],
+                            "num_args": p[15],
+                        },
+                    )
+                elif v == _RW_TAG_SPARSE_TILE_HELPER and plen >= 2:
+                    _ELLIPTIC_ROLE_REGISTRY[addr] = GraphRoleMeta(
+                        role="sparse_tile_helper",
+                        sibling_func=0,
+                        num_args=p[0],
+                        kernel_dim=p[1],
+                        info={
+                            "role": "sparse_tile_helper",
+                            "writes": tuple(int(x) for x in p[2:]),
+                            "num_args": p[0],
+                        },
+                    )
                 elif v == _RW_TAG_MULJAC_SPARSE_NONCOMPACT and plen == 11:
                     _ELLIPTIC_ROLE_REGISTRY[addr] = GraphRoleMeta(
                         role="mul_jac_vec_sparse_noncompact",
@@ -911,7 +1334,10 @@ def register_kernel_rw(
                         "num_args": int(p[2]),
                     }
                 elif v == _RW_TAG_SOLVE_INIT_DOF_DENSE and plen == 1:
-                    _SOLVE_INIT_DOF_DENSE_REGISTRY[addr] = int(p[0])
+                    if int(p[0]) == 5:
+                        _SOLVE_INIT_DOF_DENSE_REGISTRY[addr] = 5
+                    elif int(p[0]) == 6 and copy_owner is not None:
+                        _DENSE_COPY_OWNERS[addr] = copy_owner
                 elif v == _RW_TAG_ROW_LDS_ATOMIC and plen >= 7:
                     tag_int = (
                         (int(p[0]) & 0xFFFF)
@@ -930,6 +1356,7 @@ def register_kernel_rw(
                             "tag": tag_hex,
                             "num_args": num_args,
                             "has_non_target_writes": has_ntw,
+                            "compact_pair_source": compact_pair_source,
                             "target_indices": t_indices,
                             "arg_sizes": a_sizes,
                         }
@@ -1087,6 +1514,11 @@ def register_kernel_rw(
                         "n": int(p[0]),
                         "upper": bool(p[1]),
                         "num_args": int(p[2]),
+                    }
+                elif v == _RW_TAG_SMALL_CHOL_SOLVE_BLOCK and plen == 2:
+                    _SMALL_CHOL_SOLVE_BLOCK_REGISTRY[addr] = {
+                        "n": int(p[0]),
+                        "num_args": int(p[1]),
                     }
                 i += 2 + plen
                 continue
@@ -1726,6 +2158,8 @@ def _append_elliptic_rw_tags(adj, writes_out: list[int]) -> None:
     """Append negative-tag role payloads for elliptic Pass 14 & dense-init kernels."""
     from warp._src.hip_persistent_solver import (  # noqa: PLC0415
         match_cholesky_blocked_compact,
+        match_cholesky_blocked_skip_unchanged,
+        match_cholesky_sparse_tiles,
         match_h_seed_compact,
         match_jtdacj_sparse_elliptic,
         match_jtdaj_dense_tiled,
@@ -1745,6 +2179,33 @@ def _append_elliptic_rw_tags(adj, writes_out: list[int]) -> None:
                     ch_c["ncdof_idx"], ch_c["done_idx"], ch_c["grad_idx"], ch_c["h_idx"],
                     ch_c["hfactor_idx"], ch_c["search_idx"], ch_c["sdot_idx"], ch_c["ndec_idx"],
                     ch_c["num_args"],
+                ]
+            )
+            return
+        ch_s = match_cholesky_blocked_skip_unchanged(adj)
+        if ch_s is not None:
+            writes_out.extend(
+                [
+                    _RW_TAG_CHOL_BLOCKED_SKIP,
+                    12,
+                    ch_s["done_idx"], ch_s["grad_idx"], ch_s["h_idx"], ch_s["qcnt_idx"],
+                    ch_s["scnt_idx"], ch_s["hfactor_idx"], ch_s["search_idx"],
+                    ch_s["sdot_idx"], ch_s["ndec_idx"], ch_s["skip_noflip"],
+                    ch_s["compact"], ch_s["num_args"],
+                ]
+            )
+            return
+        ch_st = match_cholesky_sparse_tiles(adj)
+        if ch_st is not None:
+            writes_out.extend(
+                [
+                    _RW_TAG_CHOL_SPARSE_TILES,
+                    16,
+                    ch_st["done_idx"], ch_st["grad_idx"], ch_st["rhs_work_idx"], ch_st["h_idx"],
+                    ch_st["row_mask_idx"], ch_st["col_mask_idx"], ch_st["tile_diag_idx"],
+                    ch_st["hfactor_idx"], ch_st["search_idx"], ch_st["sdot_idx"], ch_st["ndec_idx"],
+                    ch_st["is_skip"], ch_st["qcnt_idx"], ch_st["scnt_idx"], ch_st["skip_noflip"],
+                    ch_st["num_args"],
                 ]
             )
             return
@@ -1879,6 +2340,49 @@ def _append_elliptic_rw_tags(adj, writes_out: list[int]) -> None:
                     jt_s["dof_cdof_idx"], jt_s["num_args"],
                 ]
             )
+            return
+
+    if adj.kernel_dim in (1, 2) and adj.tree is not None and adj.tree.body and not adj.uses_grad_call:
+        import ast as _ast  # noqa: PLC0415
+        from warp._src.types import array as _wp_array, int32 as _wp_i32, matches_array_class as _mac, uint64 as _wp_u64  # noqa: PLC0415
+
+        has_u64_3d = any(
+            _mac(a.type, _wp_array) and a.type.ndim == 3 and a.type.dtype == _wp_u64
+            for a in adj.args
+        )
+        if has_u64_3d:
+            arg_idx_by_name = {a.label: i for i, a in enumerate(adj.args)}
+            arr_arg_names = {a.label for a in adj.args if _mac(a.type, _wp_array)}
+            w_idxs: set[int] = set()
+            ok_helper = True
+            for node in _ast.walk(adj.tree.body[0]):
+                if isinstance(node, _ast.Assign):
+                    for t in node.targets:
+                        if isinstance(t, _ast.Subscript) and isinstance(t.value, _ast.Name) and t.value.id in arr_arg_names:
+                            w_idxs.add(arg_idx_by_name[t.value.id])
+                elif isinstance(node, _ast.AugAssign):
+                    t = node.target
+                    if isinstance(t, _ast.Subscript) and isinstance(t.value, _ast.Name) and t.value.id in arr_arg_names:
+                        w_idxs.add(arg_idx_by_name[t.value.id])
+                elif isinstance(node, _ast.Call):
+                    fn_attr = node.func.attr if isinstance(node.func, _ast.Attribute) else None
+                    if fn_attr and fn_attr.startswith("atomic_") and node.args:
+                        a0 = node.args[0]
+                        if isinstance(a0, _ast.Name) and a0.id in arr_arg_names:
+                            w_idxs.add(arg_idx_by_name[a0.id])
+                        else:
+                            ok_helper = False
+                            break
+            if ok_helper and w_idxs and all(
+                _mac(adj.args[wi].type, _wp_array)
+                and (
+                    (adj.args[wi].type.ndim == 3 and adj.args[wi].type.dtype == _wp_u64)
+                    or (adj.args[wi].type.ndim == 2 and adj.args[wi].type.dtype == _wp_i32)
+                )
+                for wi in w_idxs
+            ):
+                ws = sorted(w_idxs)
+                writes_out.extend([_RW_TAG_SPARSE_TILE_HELPER, 2 + len(ws), len(adj.args), adj.kernel_dim, *ws])
 
 
 def register_kernel_role(
@@ -1971,12 +2475,29 @@ def _plan_pass15_dead_kernel_pruning(
                         if sp is not None and sp[1] > 0:
                             written_spans.append((n, sp[0], sp[1]))
                 else:
-                    is_helper, h_span = _is_builtin_1block_helper(ki)
-                    if is_helper:
-                        if h_span is not None:
-                            written_spans.append((n, h_span[0], h_span[1]))
+                    z_spans = _get_memops_zero_spans(ki)
+                    if z_spans is not None:
+                        for zp, zn in z_spans:
+                            written_spans.append((n, zp, zn))
                     else:
-                        has_opaque_writer = True
+                        csp = _get_memops_copy_span(ki)
+                        if csp is not None:
+                            written_spans.append((n, csp[1], csp[2]))
+                        else:
+                            f32_sp = _get_memops_fill32_span(ki)
+                            b8_sps = _get_memops_batch8_spans(ki) if f32_sp is None else None
+                            if f32_sp is not None:
+                                written_spans.append((n, f32_sp[0], f32_sp[1]))
+                            elif b8_sps is not None:
+                                for bp, bn in b8_sps:
+                                    written_spans.append((n, bp, bn))
+                            else:
+                                is_helper, h_span = _is_builtin_1block_helper(ki)
+                                if is_helper:
+                                    if h_span is not None:
+                                        written_spans.append((n, h_span[0], h_span[1]))
+                                else:
+                                    has_opaque_writer = True
             else:
                 ntype = core.wp_hip_graph_node_get_type(ctypes.c_void_p(n))
                 if ntype == _NODE_TYPE_MEMSET:
@@ -2100,9 +2621,22 @@ def _plan_pass15b_dead_buffer_pruning(
         for n in g_nodes:
             ki, _ = _inspect_kernel_node(core, n)
             if ki is not None:
-                all_kernels.append((g_ptr, ki))
-                if g_ptr == root_graph:
-                    root_kernels[n] = ki
+                z_spans = _get_memops_zero_spans(ki)
+                if z_spans is not None:
+                    if g_ptr == root_graph:
+                        for zp, zn in z_spans:
+                            root_memsets.append((n, zp, zn))
+                    else:
+                        for zp, zn in z_spans:
+                            memcpy_spans.append((0, zp, zn))
+                else:
+                    csp = _get_memops_copy_span(ki)
+                    if csp is not None:
+                        memcpy_spans.append(csp)
+                    else:
+                        all_kernels.append((g_ptr, ki))
+                        if g_ptr == root_graph:
+                            root_kernels[n] = ki
             else:
                 ntype = core.wp_hip_graph_node_get_type(ctypes.c_void_p(n))
                 if g_ptr == root_graph and ntype == _NODE_TYPE_MEMSET:
@@ -2216,8 +2750,10 @@ def _plan_pass15b_dead_buffer_pruning(
                 and mp == buf_ptr
                 and mb == buf_bytes
             ):
-                if core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(root_graph), ctypes.c_void_p(mn)):
-                    destroyed_nodes.add(mn)
+                ok_a, dest_a = _absorb_zero_spans_from_node(core, root_graph, root_graph, mn, {(mp, mb)})
+                if ok_a:
+                    if dest_a:
+                        destroyed_nodes.add(mn)
                     pruned += 1
 
     return pruned
@@ -2276,12 +2812,820 @@ def _get_capturing_hip_graph(stream_ptr: int) -> int:
     return 0
 
 
-def _plan_root_graph_before_end(device_ordinal: int) -> None:
+def _plan_pass_reset_fill1(
+    core,
+    device_ordinal: int,
+    root_graph: int,
+    r_nodes: list[int],
+    r_edges: list[tuple[int, int]],
+    r_kernels: dict[int, _KernelNodeInfo],
+    r_fwd: dict[int, list[int]],
+    r_rev: dict[int, list[int]],
+    ok_ret: int,
+) -> int:
+    """Fold a subsequent `wp_hip_fill32_u4(arr, 1.0f)` into a preceding 1D `reset_fill1_f32` reader."""
+    if not r_kernels:
+        return 0
+    destroyed: set[int] = set()
+    replaced = 0
+    for u, ki in list(r_kernels.items()):
+        if u in destroyed or ki.meta is None or ki.meta.role != "reset_fill1_f32":
+            continue
+        reset_idx = int(ki.meta.info.get("reset_arg_idx", 2))
+        desc = _read_array_desc(ki.kernel_params, reset_idx)
+        bounds = _read_launch_bounds(ki.kernel_params, 1)
+        if desc is None or bounds is None:
+            continue
+        ptr = int(desc.data)
+        size = int(desc.shape[0])
+        stride = int(desc.strides[0])
+        if ptr == 0 or size <= 0 or stride != 4 or int(bounds.size) != size:
+            continue
+        nbytes = size * 4
+        span_end = ptr + nbytes
+        cur = u
+        target_fill = 0
+        for _ in range(32):
+            nxt_list = r_fwd.get(cur)
+            if not nxt_list or len(nxt_list) != 1:
+                break
+            v = nxt_list[0]
+            if v in destroyed:
+                break
+            prev_list = r_rev.get(v)
+            if not prev_list or len(prev_list) != 1:
+                break
+            vki = r_kernels.get(v)
+            if vki is None:
+                # Non-kernel node (e.g. native memset/memcpy): check if disjoint
+                nt = int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(v)))
+                if nt == _NODE_TYPE_MEMSET:
+                    minfo = _get_hip_memset_node_info(v)
+                    if minfo is not None and not (minfo[0] < span_end and ptr < minfo[0] + minfo[1]):
+                        cur = v
+                        continue
+                elif nt == _NODE_TYPE_MEMCPY:
+                    cinfo = _get_hip_memcpy_node_spans(v)
+                    if cinfo is not None:
+                        s0, d0, nb0 = cinfo
+                        if not (s0 < span_end and ptr < s0 + nb0) and not (d0 < span_end and ptr < d0 + nb0):
+                            cur = v
+                            continue
+                break
+            fspan = _get_memops_fill32_span(vki)
+            if fspan is not None:
+                fp, fnb, fval = fspan
+                if fp == ptr and fnb == nbytes and fval == 0x3F800000:
+                    target_fill = v
+                    break
+                if not (fp < span_end and ptr < fp + fnb):
+                    cur = v
+                    continue
+                break
+            zspans = _get_memops_zero_spans(vki)
+            if zspans is not None:
+                if all(not (zp < span_end and ptr < zp + znb) for zp, znb in zspans):
+                    cur = v
+                    continue
+                break
+            cspan = _get_memops_copy_span(vki)
+            if cspan is not None:
+                cs, cd, cnb = cspan
+                if not (cs < span_end and ptr < cs + cnb) and not (cd < span_end and ptr < cd + cnb):
+                    cur = v
+                    continue
+                break
+            m8spans = _get_memops_batch8_spans(vki)
+            if m8spans is not None:
+                if all(not (mp < span_end and ptr < mp + mnb) for mp, mnb in m8spans):
+                    cur = v
+                    continue
+                break
+            rw = _RW_REGISTRY.get(vki.func)
+            if rw is None:
+                break
+            safe = True
+            for idx in rw[0]:
+                d_v = _read_array_desc(vki.kernel_params, idx)
+                if d_v is None:
+                    safe = False
+                    break
+                if not int(d_v.data):
+                    continue
+                if d_v.ndim > 0:
+                    if any(int(d_v.shape[ax]) == 0 for ax in range(d_v.ndim)):
+                        continue
+                    min_st = min(int(d_v.strides[ax]) for ax in range(d_v.ndim))
+                    if min_st < 0:
+                        safe = False
+                        break
+                    max_off = max(1, min_st)
+                    for ax in range(d_v.ndim):
+                        sh = int(d_v.shape[ax])
+                        st = int(d_v.strides[ax])
+                        if sh < 0 or st < 0:
+                            safe = False
+                            break
+                        max_off += (sh - 1) * st
+                    if not safe:
+                        break
+                else:
+                    max_off = 16
+                d_ptr = int(d_v.data)
+                if d_ptr < span_end and ptr < d_ptr + max_off:
+                    safe = False
+                    break
+            if not safe:
+                break
+            cur = v
+        if target_fill:
+            if _set_kernel_node_info(
+                core, u, ki.meta.sibling_func, ki.grid, ki.block, ki.shared_bytes, ki.kernel_params, ok_ret
+            ):
+                if core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(root_graph), ctypes.c_void_p(target_fill)):
+                    destroyed.add(target_fill)
+                    replaced += 1
+    return replaced
+
+
+def _node_array_spans_direct(vki: _KernelNodeInfo) -> list[tuple[int, int]] | None:
+    """Return exact (ptr, nbytes) spans for all array params of a registered kernel, or None if unknown."""
+    rw = _RW_REGISTRY.get(vki.func)
+    if rw is None:
+        return None
+    spans: list[tuple[int, int]] = []
+    for idx in rw[0]:
+        d_v = _read_array_desc(vki.kernel_params, idx)
+        if d_v is None:
+            return None
+        if not int(d_v.data):
+            continue
+        if d_v.ndim > 0:
+            if any(int(d_v.shape[ax]) == 0 for ax in range(d_v.ndim)):
+                continue
+            min_st = min(int(d_v.strides[ax]) for ax in range(d_v.ndim))
+            if min_st < 0:
+                return None
+            max_off = max(1, min_st)
+            for ax in range(d_v.ndim):
+                sh = int(d_v.shape[ax])
+                st = int(d_v.strides[ax])
+                if sh < 0 or st < 0:
+                    return None
+                max_off += (sh - 1) * st
+        else:
+            max_off = 16
+        spans.append((int(d_v.data), max_off))
+    return spans
+
+
+def _plan_pass_reset_zero5_color(
+    core,
+    device_ordinal: int,
+    root_graph: int,
+    r_nodes: list[int],
+    r_edges: list[tuple[int, int]],
+    r_kernels: dict[int, _KernelNodeInfo],
+    r_fwd: dict[int, list[int]],
+    r_rev: dict[int, list[int]],
+    ok_ret: int,
+) -> int:
+    """Fold repeated `wp_hip_zero_u4(scratch, nbytes)` into preceding color-partitioned `reset_zero5_color` readers."""
+    # Matching array identities alone cannot prove that each writer and reader
+    # use the same, unique indices on every graph replay.
+    if os.environ.get("WARP_EXPERIMENTAL_HIP_RESET_ZERO5_COLOR") != "1":
+        return 0
+    if not any(ki.meta is not None and ki.meta.role == "reset_zero5_color" for ki in r_kernels.values()):
+        return 0
+    fmap = _get_hip_memops_func_map()
+    destroyed: set[int] = set()
+    replaced = 0
+    # Process in topological order by walking chains from zero1 nodes
+    for z_start, zki in list(r_kernels.items()):
+        if z_start in destroyed or fmap.get(zki.func) != "zero1":
+            continue
+        zspans = _get_memops_zero_spans(zki)
+        if not zspans or len(zspans) != 1:
+            continue
+        s_ptr, s_nb = zspans[0]
+        if s_nb < 1024:
+            continue
+        s_end = s_ptr + s_nb
+        cur_zero = z_start
+        while True:
+            cur = cur_zero
+            readers: list[tuple[int, _KernelNodeInfo]] = []
+            written_colors: set[tuple[int, int]] = set()
+            reset_colors: set[tuple[int, int]] = set()
+            next_zero = 0
+            for _ in range(32):
+                nl = r_fwd.get(cur)
+                if not nl or len(nl) != 1:
+                    break
+                v = nl[0]
+                if v in destroyed:
+                    break
+                pl = r_rev.get(v)
+                if not pl or len(pl) != 1:
+                    break
+                vki = r_kernels.get(v)
+                if vki is None:
+                    nt = int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(v)))
+                    if nt == _NODE_TYPE_MEMSET:
+                        mi = _get_hip_memset_node_info(v)
+                        if mi is not None and not (mi[0] < s_end and s_ptr < mi[0] + mi[1]):
+                            cur = v
+                            continue
+                    elif nt == _NODE_TYPE_MEMCPY:
+                        ci = _get_hip_memcpy_node_spans(v)
+                        if ci is not None and not (ci[0] < s_end and s_ptr < ci[0] + ci[2]) and not (ci[1] < s_end and s_ptr < ci[1] + ci[2]):
+                            cur = v
+                            continue
+                    break
+                mkind = fmap.get(vki.func)
+                if mkind == "zero1":
+                    nz = _get_memops_zero_spans(vki)
+                    if nz and len(nz) == 1 and nz[0] == (s_ptr, s_nb):
+                        next_zero = v
+                        break
+                    if nz and all(not (zp < s_end and s_ptr < zp + znb) for zp, znb in nz):
+                        cur = v
+                        continue
+                    break
+                if mkind in ("zero2", "zero8"):
+                    nz = _get_memops_zero_spans(vki)
+                    if nz and all(not (zp < s_end and s_ptr < zp + znb) for zp, znb in nz):
+                        cur = v
+                        continue
+                    break
+                if mkind == "fill1":
+                    fs = _get_memops_fill32_span(vki)
+                    if fs and not (fs[0] < s_end and s_ptr < fs[0] + fs[1]):
+                        cur = v
+                        continue
+                    break
+                if mkind == "copy1":
+                    cs = _get_memops_copy_span(vki)
+                    if cs and not (cs[0] < s_end and s_ptr < cs[0] + cs[2]) and not (cs[1] < s_end and s_ptr < cs[1] + cs[2]):
+                        cur = v
+                        continue
+                    break
+                if mkind == "memop8":
+                    m8 = _get_memops_batch8_spans(vki)
+                    if m8 and all(not (mp < s_end and s_ptr < mp + mnb) for mp, mnb in m8):
+                        cur = v
+                        continue
+                    break
+                # Check if v is a reset_zero5_color reader
+                if vki.meta is not None and vki.meta.role == "reset_zero5_color":
+                    c_idx = int(vki.meta.info["color_arg_idx"])
+                    a_idxs = vki.meta.info["arr_indices"]
+                    rw = _RW_REGISTRY.get(vki.func)
+                    if rw is None or c_idx not in rw[0] or len(a_idxs) != 5 or any(ai not in rw[0] for ai in a_idxs):
+                        break
+                    cd = _read_array_desc(vki.kernel_params, c_idx)
+                    lb = _read_launch_bounds(vki.kernel_params, 1)
+                    if (
+                        cd is None or lb is None or not int(cd.data) or cd.ndim != 1 or cd.strides[0] != 4
+                        or cd.shape[0] <= 0 or lb.size != cd.shape[0]
+                    ):
+                        break
+                    ok_arrs = True
+                    for ai, itemsize in zip(a_idxs, (12, 12, 36, 36, 36), strict=True):
+                        ad = _read_array_desc(vki.kernel_params, int(ai))
+                        if ad is None or not ad.data or ad.ndim != 1 or ad.strides[0] != itemsize or ad.shape[0] <= 0:
+                            ok_arrs = False
+                            break
+                        ap = int(ad.data)
+                        if ap < s_ptr or ap + ad.shape[0] * itemsize > s_end:
+                            ok_arrs = False
+                            break
+                    if not ok_arrs:
+                        break
+                    color = (int(cd.data), int(cd.shape[0]))
+                    if color in reset_colors:
+                        break
+                    reset_colors.add(color)
+                    readers.append((v, vki))
+                    cur = v
+                    continue
+                # Otherwise check if v touches [s_ptr, s_end)
+                vspans = _node_array_spans_direct(vki)
+                if vspans is None:
+                    break
+                touches = any(vp < s_end and s_ptr < vp + vnb for vp, vnb in vspans)
+                if not touches:
+                    cur = v
+                    continue
+                # v touches the scratch buffer: allow ONLY if it is a color-indexed writer
+                # whose arg 1 is a 1D int32 color_group array matching a reset_zero5_color reader.
+                # A scratch overlap does not imply that a second parameter exists
+                # or has the storage required for an array descriptor.
+                rw = _RW_REGISTRY.get(vki.func)
+                if rw is None or 1 not in rw[0]:
+                    break
+                w_cd = _read_array_desc(vki.kernel_params, 1)
+                if w_cd is None or not int(w_cd.data) or int(w_cd.ndim) != 1 or int(w_cd.strides[0]) != 4:
+                    break
+                color = (int(w_cd.data), int(w_cd.shape[0]))
+                if color[1] <= 0 or color in reset_colors:
+                    break
+                written_colors.add(color)
+                cur = v
+            if not next_zero or not readers or not written_colors.issubset(reset_colors):
+                break
+            all_swapped = True
+            for ru, rki in readers:
+                if not _set_kernel_node_info(
+                    core, ru, rki.meta.sibling_func, rki.grid, rki.block, rki.shared_bytes, rki.kernel_params, ok_ret
+                ):
+                    all_swapped = False
+                    break
+            if not all_swapped:
+                break
+            if core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(root_graph), ctypes.c_void_p(next_zero)):
+                destroyed.add(next_zero)
+                replaced += 1
+                cur_zero = next_zero
+                # Bridge cur_zero to next_zero's successor for the next iteration in the while loop
+                # Note: r_fwd[next_zero] still holds the original successor!
+                continue
+            break
+    return replaced
+
+
+def _record_disjoint_zero_launch(records, device, stream, hooks, args):
+    import weakref  # noqa: PLC0415
+    import warp  # noqa: PLC0415
+    from warp._src.context import CudaDefaultAllocator, CudaMempoolAllocator  # noqa: PLC0415
+
+    _, root, owners, sources = records
+    if stream.cuda_stream != root:
+        return
+    source = hooks.hip_disjoint_zero
+    if source and hooks.hip_nogs_forward:
+        func = hooks.hip_nogs_forward
+        sources[int(func.value) if hasattr(func, "value") else int(func)] = source
+    # Other kernels can authenticate the root allocation behind a fill via a view.
+    for view in args:
+        if type(view) is not warp.array or not view.ptr or view.device is not device:
+            continue
+        if not source and getattr(view, "_ref", None) is None:
+            continue
+        owner = view
+        for _ in range(8):
+            if type(owner) is not warp.array or owner.device is not device:
+                break
+            base = getattr(owner, "_allocation_ptr", None)
+            cap = getattr(owner, "_allocation_capacity", 0)
+            if base and cap > 0 and type(getattr(owner, "_allocator", None)) in (CudaDefaultAllocator, CudaMempoolAllocator):
+                if base <= view.ptr < base + cap:
+                    evidence = (base, cap, weakref.ref(owner))
+                    owners[base] = owners[view.ptr] = evidence
+                break
+            owner = getattr(owner, "_ref", None)
+
+
+def _disjoint_zero_meta(adj, element_only=False):
+    """Prove all memory reachable from this 1D producer belongs to explicit array parameters."""
+    from warp._src.types import is_array, matches_array_class, array, type_is_struct, type_is_value, type_size_in_bytes  # noqa: PLC0415
+
+    if adj.deterministic.enabled or adj.kernel_dim != 1:
+        return None
+    plain = set("""
+        abs acos add address array_store atan2 builtin_tid1d clamp copy cos cross div dot extract float
+        identity length load matrix_from_cols matrix_from_rows max min mod mul neg normalize outer
+        quat_from_axis_angle quat_from_matrix quat_identity quat_inverse quat_rotate quat_rotate_inv
+        quat_to_axis_angle quat_to_matrix quaternion round sign sin skew sub transform_get_rotation
+        transform_get_translation transpose unot vector where
+    """.split())
+    if element_only:
+        plain.update(("spatial_top", "spatial_bottom", "spatial_vector", "transformation"))
+    pending = [adj]
+    seen = set()
+    while pending:
+        cur = pending.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        if cur.hip_scalar_calls is None or cur.ref_params or cur.uses_grad_call:
+            return None
+        constructors = set()
+        for v in [*cur.variables, *cur.args, *(cur.return_var or ())]:
+            if type_is_struct(v.type):
+                if not all(type_is_value(f.type) for f in v.type.vars.values()):
+                    return None
+                constructors.add(v.type.native_name)
+            if is_array(v.type) and (not matches_array_class(v.type, array) or not type_is_value(v.type.dtype)):
+                return None
+        if not cur.hip_scalar_calls <= plain | constructors:
+            return None
+        for child in cur.called_user_functions:
+            if child.native_snippet is not None or child.replay_snippet is not None or child.adj is None:
+                return None
+            pending.append(child.adj)
+    layouts = []
+    sizes = []
+    for i, arg in enumerate(adj.args):
+        if matches_array_class(arg.type, array):
+            layouts.append((i, arg.type.ndim, type_size_in_bytes(arg.type.dtype)))
+            sizes.append(ctypes.sizeof(array_t))
+        elif type_is_value(arg.type):
+            sizes.append(type_size_in_bytes(arg.type))
+        else:
+            return None
+    if not layouts:
+        return None
+    meta = {"layouts": layouts, "arg_sizes": sizes}
+    if element_only:
+        meta["element_only"] = True
+    return meta
+
+
+def _disjoint_zero_layout_ok(owners, ki, layouts, ptr, nb):
+    alloc = owners.get(ptr)
+    if not alloc or alloc[0] != ptr or alloc[1] < nb or alloc[2]() is None or ptr % 16 or nb % 4:
+        return False
+    rw = _RW_REGISTRY.get(ki.func)
+    if not rw or tuple(i for i, _, _ in layouts) != tuple(rw[0]):
+        return False
+    for i, ndim, itemsize in layouts:
+        d = _read_array_desc(ki.kernel_params, i)
+        if d is None or not 1 <= ndim <= 4 or d.ndim != ndim:
+            return False
+        if any(int(d.shape[a]) == 0 for a in range(ndim)):
+            continue
+        if not d.data:
+            return False
+        if any(d.shape[a] < 0 or d.strides[a] < 0 for a in range(ndim)):
+            return False
+        size = itemsize + sum((int(d.shape[a]) - 1) * int(d.strides[a]) for a in range(ndim))
+        owner = owners.get(int(d.data))
+        if (not owner or owner[2]() is None or int(d.data) < owner[0] or int(d.data) + size > owner[0] + owner[1]
+                or _ranges_overlap(int(d.data), size, ptr, nb)):
+            return False
+    return True
+
+
+def _disjoint_zero_source(src, name):
+    pattern = rf'extern "C" __launch_bounds__\(256\) __global__ void {re.escape(name)}\(([^()]*)\)\n\{{'
+    matches = list(re.finditer(pattern, src))
+    if len(matches) != 1:
+        return None
+    m = matches[0]
+    end = src.find("\n}", m.end())
+    if end < 0:
+        return None
+    body = src[m.end():end]
+    if not body.lstrip().startswith("const size_t _idx = static_cast<size_t>(blockDim.x) * blockIdx.x + threadIdx.x;"):
+        return None
+    if "gridDim" in body:
+        return None
+    return (src[:m.start()] + f'extern "C" __launch_bounds__(256) __global__ void {name}_zero('
+            + m[1] + ", uint4* dst, unsigned words, unsigned original_blocks) {\n"
+            + """    if (blockIdx.x >= original_blocks) {
+        const unsigned i = (blockIdx.x - original_blocks) * blockDim.x + threadIdx.x;
+        const unsigned stride = (gridDim.x - original_blocks) * blockDim.x;
+        for (unsigned j = i; j < words / 4u; j += stride) dst[j] = make_uint4(0, 0, 0, 0);
+        if (i < (words & 3u)) reinterpret_cast<unsigned*>(dst + words / 4u)[i] = 0u;
+        return;
+    }
+""" + src[m.end():])
+
+
+def _element_zero_memset(node):
+    # A pitched rectangle has gaps. The regular span helper conservatively
+    # includes those gaps for overlap checks; fusion needs the exact write set.
+    if _get_hip_memset_node_info(node) is None:
+        return None
+    mp = _HipMemsetParams()
+    if _HIP_MEMSET_GET_PARAMS_FN(ctypes.c_void_p(node), ctypes.byref(mp)) != 0:
+        return None
+    if mp.value != 0 or mp.height != 1 or mp.elementSize not in (1, 2, 4) or not mp.width or not mp.dst:
+        return None
+    return [(int(mp.dst), int(mp.width) * int(mp.elementSize))]
+
+
+def _element_zero_spans(core, node, zero, kinds):
+    if zero is None:
+        if int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(node))) == _NODE_TYPE_MEMSET:
+            return _element_zero_memset(node)
+        return None
+    kind = kinds.get(zero.func)
+    if kind not in ("zero1", "zero2") or zero.grid[1:] != (1, 1) or zero.block[1:] != (1, 1):
+        return None
+    spans = _get_memops_zero_spans(zero)
+    if kind == "zero2" and spans:
+        args = [_read_param_ptr(zero.kernel_params, k) for k in range(8)]
+        n0, t0, work0, n1, t1, total = (ctypes.c_uint32.from_address(args[k]).value for k in (1, 2, 3, 5, 6, 7))
+        if (len(spans) != 2 or max(t0,t1) > 3 or work0 != n0 + bool(t0)
+            or total != work0 + n1 + bool(t1) or total + zero.grid[0] * zero.block[0] >= 2**32):
+            return None
+    return spans
+
+
+def _element_zero_targets(owners, ki, layouts, spans, resident=None):
+    layout = _element_zero_layout(owners, ki, layouts, spans, resident)
+    return layout[0] if layout else None
+
+
+def _element_zero_layout(owners, ki, layouts, spans, resident=None, allow_disjoint_word=False):
+    bounds = _read_launch_bounds(ki.kernel_params, 1)
+    if bounds is None or bounds.coord_mult != 1 or not 0 < bounds.size <= 0x7fffffff or bounds.shape[0] != bounds.size:
+        return None
+    if (ki.block[1:] != (1, 1) or not 1 <= ki.block[0] <= 256
+        or ki.grid != ((bounds.size + ki.block[0] - 1) // ki.block[0], 1, 1)):
+        return None
+    rw = _RW_REGISTRY.get(ki.func)
+    if not rw or tuple(i for i, _, _ in layouts) != tuple(rw[0]) or not 1 <= len(spans) <= 2:
+        return None
+    targets = {}
+    for i, ndim, itemsize in layouts:
+        d = _read_array_desc(ki.kernel_params, i)
+        if d is None:
+            return None
+        if not d.data and not any(d.shape):
+            continue  # Null optional array (including the all-zero descriptor).
+        if d.ndim != ndim or not 1 <= ndim <= 4 or any(d.shape[a] <= 0 or d.strides[a] < 0 for a in range(ndim)):
+            return None
+        addr = int(d.data or 0)
+        nbytes = itemsize + sum((int(d.shape[a])-1) * int(d.strides[a]) for a in range(ndim))
+        owner = owners.get(addr)
+        if not owner or addr < owner[0] or addr + nbytes > owner[0] + owner[1]:
+            return None
+        # Dead Python owners are allowed only for an exact allocation physically
+        # retained by this capture. Views still need their original span proof.
+        if owner[2]() is None and (resident is None or resident.get(owner[0]) != owner[1]):
+            return None
+        for dest, size in spans:
+            if _ranges_overlap(addr, nbytes, dest, size):
+                if (addr != dest or nbytes != size or ndim != 1 or d.shape[0] != bounds.size
+                    or d.strides[0] != itemsize or i in rw[1] or dest in targets):
+                    return None
+                targets[dest] = (i, itemsize)
+    slots = tuple(sorted(targets.values()))
+    if len(targets) == len(spans):
+        return slots, None
+    if not allow_disjoint_word or len(spans) != 2 or len(targets) != 1:
+        return None
+    # Every argument above was checked against *both* spans. A span can reach
+    # this point unmatched only if the producer never touches its allocation.
+    missing = [(dest, size) for dest, size in spans if dest not in targets]
+    if len(missing) != 1:
+        return None
+    dest, size = missing[0]
+    owner = owners.get(dest)
+    if not owner or dest % 16 or size != 4 * bounds.size or owner[:2] != (dest, size):
+        return None
+    if owner[2]() is None and (resident is None or resident.get(dest) != size):
+        return None
+    return slots, dest
+
+
+def _element_zero_source(src, name, targets, disjoint_word=False):
+    pattern = rf'extern "C" __launch_bounds__\(256\) __global__ void {re.escape(name)}\(([^()]*)\)\n\{{'
+    matches = list(re.finditer(pattern, src))
+    if len(matches) != 1:
+        return None
+    m = matches[0]
+    end = src.find("\n}", m.end())
+    if end < 0:
+        return None
+    body = src[m.end():end]
+    header = re.match(r"\s*const size_t _idx = static_cast<size_t>\(blockDim.x\) \* blockIdx.x \+ threadIdx.x;\s*if \(_idx >= dim.size\) return;", body)
+    if not header:
+        return None
+    body = body[header.end():]
+    # No raw/shared addressing or codegen-specific cooperative memory traffic.
+    if any(x in body for x in ("threadIdx", "blockDim", "blockIdx", "gridDim", "__shared__", "asm ", "#")):
+        return None
+    decl, sep, code = body.partition("// forward\n")
+    if not sep:
+        return None
+    lines = [line.strip() for line in code.splitlines() if line.strip() and not line.lstrip().startswith("//")]
+    var = r"var_\d+"
+    tid = re.fullmatch(rf"({var}) = builtin_tid1d\(\);", lines[0]) if lines else None
+    if not tid:
+        return None
+    tid = tid[1]
+    def uses(symbol):
+        token = re.compile(rf"\b{re.escape(symbol)}\b")
+        return [line for line in lines if token.search(line)]
+    for line in uses(tid)[1:]:
+        if not (re.fullmatch(rf"{var} = wp::address\(var_\w+, {tid}\);", line)
+                or re.fullmatch(rf"wp::array_store\(var_\w+, {tid}, {var}\);", line)):
+            return None
+    args = re.findall(r"\b(var_\w+)\s*(?:,\s*\n|$)", m[1].strip())
+    clear = []
+    for i, size in targets:
+        if i >= len(args):
+            return None
+        arg = args[i]
+        addresses = set()
+        for line in uses(arg):
+            if addr := re.fullmatch(rf"({var}) = wp::address\({arg}, {tid}\);", line):
+                addresses.add(addr[1])
+            elif alias := re.fullmatch(rf"({var}) = wp::copy\({arg}\);", line):
+                # A copied array descriptor may only be tested for null.
+                for use in uses(alias[1]):
+                    if use == line or use == f"if ({alias[1]}) {{":
+                        continue
+                    where = re.fullmatch(rf"({var}) = wp::where\({alias[1]}, ({var}), ({var})\);", use)
+                    if not where or alias[1] in where.groups():
+                        return None
+                    # Only allow a scalar select, including a scalar temporary
+                    # derived from an array. The descriptor itself cannot escape.
+                    scalar = r"(?:bool|wp::(?:float(?:16|32|64)|u?int(?:8|16|32|64)))"
+                    if not re.search(rf"^\s*{scalar} {where[1]};$", decl, re.M):
+                        return None
+            elif not re.fullmatch(rf"{var} = wp::load\({var}, {arg}, {var}\);", line):
+                return None
+        if not addresses:
+            return None
+        for addr in addresses:
+            if any(line != f"{addr} = wp::address({arg}, {tid});"
+                   and not re.fullmatch(rf"{var} = wp::load\({addr}, {arg}, {var}\);", line)
+                   for line in uses(addr)):
+                return None
+        clear.append(f"    __builtin_memset(reinterpret_cast<char*>({arg}.data) + _idx * {size}u, 0, {size});")
+    # Every original return exits only the lambda. All real lanes execute the
+    # epilogue, including lanes which return without reading the cleared input.
+    signature = m[0].replace(name+"(", name+"_zero(")
+    if disjoint_word:
+        signature = signature.replace(")\n{", ", unsigned char* wp_clear_word)\n{")
+        clear.append("    __builtin_memset(static_cast<unsigned char*>(__builtin_assume_aligned(wp_clear_word, 4)) + _idx * 4u, 0, 4);")
+    return (src[:m.start()] + signature + header[0]
+            + "\n    [&]() {" + body + "\n    }();\n" + "\n".join(clear) + src[end:])
+
+
+def _compile_disjoint_zero(device, runtime, entry, targets=(), disjoint_word=False):
+    import threading  # noqa: PLC0415
+    from types import SimpleNamespace  # noqa: PLC0415
+    import warp  # noqa: PLC0415
+    from warp._src import build  # noqa: PLC0415
+    from warp._src.context import ModuleExec, _apic_prepare_cuda_source  # noqa: PLC0415
+
+    target_name = entry["name"]
+    if targets:
+        entry = entry.setdefault(("element_zero", targets, disjoint_word), {k: entry[k] for k in ("arch", "name", "artifact", "hash")})
+    ticket = object()
+    if entry.setdefault("build", ticket) is not ticket:
+        return entry.get("compiled")
+    entry["compiled"] = None
+    if entry["arch"] != device.arch_str:
+        return None
+    artifact = entry["artifact"]
+    try:
+        _, data, digest, _ = _apic_prepare_cuda_source({
+            "module_exec": SimpleNamespace(compile_arch=entry["arch"]), "cuda_compile_artifact": artifact,
+        })
+        recipe = artifact["recipe"]
+        if recipe["debug"] or recipe["verify_fp"]:
+            return None
+        text = data.decode("utf-8")
+        source = _element_zero_source(text, target_name, targets, disjoint_word) if targets else _disjoint_zero_source(text, target_name)
+        if source is None:
+            return None
+        signature = ("disjoint_zero_v2", device.arch_str, entry["name"], digest, entry["hash"].hex(), sorted(recipe.items()), runtime._hip_jit_cache_key)
+        if targets:
+            signature += ("element_zero_v1", targets)
+            if disjoint_word:
+                signature += ("disjoint_word_v1",)
+        key = hashlib.sha256(repr(signature).encode()).hexdigest()[:32]
+        root = os.path.join(warp.config.kernel_cache_dir, "hip_disjoint_zero")
+        os.makedirs(root, exist_ok=True)
+        cu, hsaco = (os.path.join(root, key + ext) for ext in (".cu", ".hsaco"))
+        if not os.path.isfile(hsaco):
+            tmp = f".tmp.{os.getpid()}.{threading.get_ident()}"
+            with open(cu + tmp, "w", encoding="utf8") as f:
+                f.write(source)
+            os.replace(cu + tmp, cu)
+            build.build_cuda(cu, device.arch_str, hsaco + tmp, pch_dir=None, config="release",
+                             use_precompiled_headers=False, **{k: v for k, v in recipe.items() if k != "debug"})
+            os.replace(hsaco + tmp, hsaco)
+        module = runtime.core.wp_cuda_load_module(device.context, hsaco.encode())
+        if module:
+            loaded = ModuleExec(module, bytes.fromhex(key), device, {}, 256, entry["arch"])
+            func = runtime.core.wp_cuda_get_kernel(device.context, module, (entry["name"] + "_zero").encode())
+            if func:
+                entry["module"] = loaded  # Retained via the producer module's kernel hooks.
+                entry["compiled"] = int(func.value) if hasattr(func, "value") else int(func)
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return entry["compiled"]
+
+
+def _finish_disjoint_zero(records, device, stream, runtime, resident=None):
+    # All other graph rewrites have finished. The replacement kernel introduces
+    # a write through a raw pointer which their array-only effect registries cannot represent.
+    capture_id, root, owners, sources = records
+    core = runtime.core
+    if stream.cuda_stream != root or not core.wp_cuda_stream_is_capturing(root):
+        return
+    if core.wp_cuda_stream_get_capture_id(root) != capture_id:
+        return
+    graph = _get_capturing_hip_graph(root)
+    if not graph or not _ensure_native_api(core):
+        return
+    nodes = _get_graph_nodes(core, graph)
+    edges = _get_graph_edges(core, graph)
+    if not nodes or edges is None:
+        return
+    fwd, rev = _build_adj(edges)
+    inspected = {n: _inspect_kernel_node(core, n) for n in nodes}
+    kinds = _get_hip_memops_func_map()
+    for n, succ in fwd.items():
+        if len(succ) != 1 or len(rev.get(succ[0], ())) != 1:
+            continue
+        ki, ok_ret = inspected[n]
+        if ki is None or ki.func not in sources:
+            continue
+        zero, _ = inspected[succ[0]]
+        entry = sources[ki.func]
+        if os.environ.get("WARP_EXPERIMENTAL_HIP_ELEMENT_ZERO", "1") != "0":
+            first = succ[0]
+            spans = _element_zero_spans(core, first, zero, kinds)
+            if spans:
+                candidates = [([first], spans)]
+                following = fwd.get(first, ())
+                if len(spans) == 1 and len(following) == 1 and len(rev.get(following[0], ())) == 1:
+                    second = following[0]
+                    second_spans = _element_zero_spans(core, second, inspected[second][0], kinds)
+                    if second_spans and len(second_spans) == 1:
+                        candidates.insert(0, ([first, second], spans + second_spans))
+                fused = False
+                for fills, fill_spans in candidates:
+                    allow_word = (len(fills) == 1 and zero and kinds.get(zero.func) == "zero2"
+                                  and os.environ.get("WARP_EXPERIMENTAL_HIP_ELEMENT_ZERO_DISJOINT", "1") != "0")
+                    layout = _element_zero_layout(owners, ki, entry["meta"]["layouts"], fill_spans, resident, allow_word)
+                    if not layout:
+                        continue
+                    targets, extra = layout
+                    with _HipRelaxedCaptureMode():
+                        func = _compile_disjoint_zero(device, runtime, entry, targets, extra is not None)
+                    if not func:
+                        continue
+                    if extra is None:
+                        patched = _set_kernel_node_info(core, n, func, ki.grid, ki.block, ki.shared_bytes, ki.kernel_params, ok_ret)
+                    else:
+                        from dataclasses import replace  # noqa: PLC0415
+
+                        sizes = entry["meta"]["arg_sizes"]
+                        role = GraphRoleMeta("element_zero", 0, len(sizes), 1, {"arg_sizes": sizes})
+                        ptr = ctypes.c_void_p(extra)
+                        patched = _patch_node_append_params(core, graph, replace(ki, meta=role), func, ki.grid,
+                                                           ki.block, [(ptr, ctypes.sizeof(ptr))], ok_ret)
+                    if patched:
+                        # If bypass fails the original fill still runs after the
+                        # producer; both write the same zeros. Keep the remaining chain.
+                        for fill in fills:
+                            if not core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(graph), ctypes.c_void_p(fill)):
+                                break
+                        fused = True
+                        break
+                if fused:
+                    continue
+        if zero is not None and kinds.get(zero.func) == "zero1" and not entry["meta"].get("element_only"):
+            _fuse_disjoint_zero(core, device, runtime, graph, owners, entry, ki, zero, ok_ret)
+
+
+def _fuse_disjoint_zero(core, device, runtime, graph, owners, entry, ki, zero, ok_ret):
+    from dataclasses import replace  # noqa: PLC0415
+
+    if not 1 <= ki.block[0] <= 256 or ki.block[1:] != (1, 1) or ki.grid[1:] != (1, 1):
+        return
+    spans = _get_memops_zero_spans(zero)
+    if not spans or len(spans) != 1:
+        return
+    ptr, nb = spans[0]
+    if not 2048 <= nb <= 2**21 or not _disjoint_zero_layout_ok(owners, ki, entry["meta"]["layouts"], ptr, nb):
+        return
+    bytes_per_block = 16 * ki.block[0]
+    extra = min(128, (nb + bytes_per_block - 1) // bytes_per_block)
+    if ki.grid[0] <= 0 or ki.grid[0] + extra > 0x7fffffff:
+        return
+    with _HipRelaxedCaptureMode():
+        func = _compile_disjoint_zero(device, runtime, entry)
+    if not func:
+        return
+    sizes = entry["meta"]["arg_sizes"]
+    role = GraphRoleMeta("disjoint_zero", 0, len(sizes), 1, {"arg_sizes": sizes})
+    args = (ctypes.c_uint64(ptr), ctypes.c_uint32(nb // 4), ctypes.c_uint32(ki.grid[0]))
+    if _patch_node_append_params(core, graph, replace(ki, meta=role), func, (ki.grid[0] + extra, 1, 1),
+                                 ki.block, [(a, ctypes.sizeof(a)) for a in args], ok_ret):
+        # Failure only leaves an idempotent second zero on this direct edge.
+        core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(graph), ctypes.c_void_p(zero.node))
+
+
+def _plan_root_graph_before_end(device_ordinal: int, ending_stream=None) -> None:
     """Run safe root-graph planner passes on the full captured graph right before capture_end."""
     entry = _LAST_PARENT_GRAPH.pop(device_ordinal, None)
     if os.environ.get("WARP_HIP_GRAPH_PLANNER", "1") == "0":
         _DEAD_BUFFER_CANDIDATES.pop(device_ordinal, None)
         return
+    if ending_stream is not None and entry is not None:
+        if entry[0] != _get_capturing_hip_graph(ending_stream.cuda_stream):
+            entry = None
     if entry is None:
         # Graph had no conditional node (e.g. render-only graph); query active capture graph from stream.
         try:
@@ -2295,7 +3639,8 @@ def _plan_root_graph_before_end(device_ordinal: int) -> None:
             if dev is None or not dev.is_hip or dev.stream is None:
                 _DEAD_BUFFER_CANDIDATES.pop(device_ordinal, None)
                 return
-            rg = _get_capturing_hip_graph(int(dev.stream.cuda_stream))
+            active_stream = ending_stream if ending_stream is not None else dev.stream
+            rg = _get_capturing_hip_graph(active_stream.cuda_stream)
             if not rg:
                 _DEAD_BUFFER_CANDIDATES.pop(device_ordinal, None)
                 return
@@ -2316,21 +3661,32 @@ def _plan_root_graph_before_end(device_ordinal: int) -> None:
             _DEAD_BUFFER_CANDIDATES.pop(device_ordinal, None)
             return
         _plan_pass15b_dead_buffer_pruning(core, device_ordinal, root_graph)
-        r_nodes = _get_graph_nodes(core, root_graph)
-        r_edges = _get_graph_edges(core, root_graph)
-        if not r_nodes or r_edges is None:
-            return
-        r_kernels: dict[int, _KernelNodeInfo] = {}
-        ok_ret: int | None = None
-        for rn in r_nodes:
-            ki, kr = _inspect_kernel_node(core, rn)
-            if ki is not None:
-                r_kernels[rn] = ki
-                if ok_ret is None:
+        def snapshot():
+            nodes = _get_graph_nodes(core, root_graph)
+            edges = _get_graph_edges(core, root_graph)
+            if not nodes or edges is None:
+                return None
+            kernels = {}
+            ok_ret = None
+            for node in nodes:
+                ki, kr = _inspect_kernel_node(core, node)
+                if ki is not None:
+                    kernels[node] = ki
                     ok_ret = kr
-        if not r_kernels or ok_ret is None:
+            if not kernels or ok_ret is None:
+                return None
+            fwd, rev = _build_adj(edges)
+            return nodes, edges, kernels, fwd, rev, ok_ret
+
+        graph = snapshot()
+        for reset_pass in (_plan_pass_reset_fill1, _plan_pass_reset_zero5_color):
+            if graph is None:
+                return
+            if reset_pass(core, device_ordinal, root_graph, *graph):
+                graph = snapshot()
+        if graph is None:
             return
-        r_fwd, _ = _build_adj(r_edges)
+        _, _, r_kernels, r_fwd, _, ok_ret = graph
         _plan_pass2_zero_force_fusion(core, device_ordinal, root_graph, root_graph, r_kernels, r_fwd, ok_ret)
         if device is not None and runtime is not None:
             with _HipRelaxedCaptureMode():
@@ -2350,14 +3706,14 @@ def _plan_root_graph_before_end(device_ordinal: int) -> None:
         return
 
 
-def clear_capture_provenance(device_ordinal: int | None = None) -> None:
+def clear_capture_provenance(device_ordinal: int | None = None, ending_stream=None) -> None:
     """Clear recorded capture-time provenance entries (all or for a specific device)."""
     if device_ordinal is None:
         _LAST_PARENT_GRAPH.clear()
         _DEAD_BUFFER_CANDIDATES.clear()
         _CAPTURE_PROVENANCE.clear()
         return
-    _plan_root_graph_before_end(device_ordinal)
+    _plan_root_graph_before_end(device_ordinal, ending_stream)
     stale = [k for k in _CAPTURE_PROVENANCE if k[0] == device_ordinal]
     for k in stale:
         _CAPTURE_PROVENANCE.pop(k, None)
@@ -3060,7 +4416,10 @@ def _plan_pass2_zero_force_fusion(
         return fi
 
     for m_node, succs in body_fwd.items():
-        if m_node in used_nodes or m_node in body_kernels or len(succs) != 1:
+        if m_node in used_nodes or len(succs) != 1:
+            continue
+        m_spans = _get_zero_node_spans(core, m_node, body_kernels.get(m_node))
+        if not m_spans:
             continue
         first_succ = succs[0]
         skip_info: _KernelNodeInfo | None = None
@@ -3079,14 +4438,6 @@ def _plan_pass2_zero_force_fusion(
             if f_info is None:
                 continue
             skip_info = k_info
-        if core.wp_hip_graph_node_get_type(ctypes.c_void_p(m_node)) != _NODE_TYPE_MEMSET:
-            continue
-        m_info = _get_hip_memset_node_info(m_node)
-        if m_info is None:
-            continue
-        m_dst, m_bytes, m_val = m_info
-        if m_val != 0:
-            continue
 
         f_out = _read_array_desc(f_info.kernel_params, f_info.meta.info["out_idx"])
         if f_out is None:
@@ -3102,7 +4453,9 @@ def _plan_pass2_zero_force_fusion(
         ):
             continue
         out_bytes = nrows * int(f_out.strides[0])
-        if m_dst != int(f_out.data) or m_bytes != out_bytes:
+        m_dst = int(f_out.data)
+        m_bytes = out_bytes
+        if (m_dst, m_bytes) not in m_spans:
             continue
         if _has_local_provenance(device_ordinal, f_out, out_bytes) is None:
             continue
@@ -3176,9 +4529,14 @@ def _plan_pass2_zero_force_fusion(
             ok_ret,
         ):
             continue
-        if not core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(body_graph), ctypes.c_void_p(m_node)):
+        ok_abs, dest_abs = _absorb_zero_spans_from_node(
+            core, owner_graph, body_graph, m_node, {(m_dst, m_bytes)}, ok_ret
+        )
+        if not ok_abs:
             _rollback_nodes(core, [f_info], ok_ret)
             continue
+        if dest_abs:
+            used_nodes.add(m_node)
 
         _STORE_ONLY_ZEROED_NODES.add(f_info.node)
         used_nodes.add(m_node)
@@ -4089,7 +5447,7 @@ def _plan_pass7_linesearch_efc_fusion(
             and l_info.grid[2] == 1
             and int(l_bounds.size) == nworld * 32
         ):
-            new_grid = (min((nworld + 127) // 128, 512), 1, 1) if use_ballot32 else ((nworld + 3) // 4, 1, 1)
+            new_grid = ((nworld + 3) // 4, 1, 1)
             new_block = (128, 1, 1)
         elif l_info.block != (32, 1, 1):
             continue
@@ -4728,19 +6086,20 @@ def _plan_pass9_passive_fusion(
                 continue
             mid = g_succs[0]
             mid_memset_node = 0
-            memset_info = None
-            if mid in kernels:
-                p_node = mid
-                p_info = kernels[p_node]
-            elif int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(mid))) == _NODE_TYPE_MEMSET:
+            memset_spans: list[tuple[int, int]] | None = None
+            mid_z_spans = _get_zero_node_spans(core, mid, kernels.get(mid))
+            if mid_z_spans is not None:
                 if len(rev.get(mid, ())) != 1 or len(fwd.get(mid, ())) != 1:
                     continue
                 p_node = fwd[mid][0]
                 p_info = kernels.get(p_node)
-                memset_info = _get_hip_memset_node_info(mid)
-                if p_info is None or memset_info is None:
+                if p_info is None or not mid_z_spans:
                     continue
                 mid_memset_node = mid
+                memset_spans = mid_z_spans
+            elif mid in kernels:
+                p_node = mid
+                p_info = kernels[p_node]
             else:
                 continue
             if p_node in used_nodes or p_info.meta is None or p_info.meta.role != "passive_sum" or len(rev.get(p_node, ())) != 1:
@@ -4838,9 +6197,9 @@ def _plan_pass9_passive_fusion(
             # Check if mid memset can be folded into the kernel
             has_zero_buf = False
             zero_buf_ptr = 0
-            if mid_memset_node and memset_info is not None:
-                m_ptr, m_sz, m_val = memset_info
-                # Verify memset is disjoint from all arrays of sd, g, p
+            zero_buf_sz = 0
+            if mid_memset_node and memset_spans:
+                # Verify all memset spans are disjoint from all arrays of sd, g, p
                 all_spans9: list[tuple[int, int]] = []
                 spans_ok = True
                 for d_chk in (*sd_ds[:17], sd_ds[18], sd_ds[19], *g_ds, p_act, p_jnt, p_out):
@@ -4850,11 +6209,16 @@ def _plan_pass9_passive_fusion(
                         break
                     if sp[1] > 0:
                         all_spans9.append(sp)
-                if not spans_ok or any(_ranges_overlap(m_ptr, m_sz, sp[0], sp[1]) for sp in all_spans9):
+                if not spans_ok or any(
+                    _ranges_overlap(mp, ms, sp[0], sp[1]) for mp, ms in memset_spans for sp in all_spans9
+                ):
                     continue
-                if m_val == 0 and (m_ptr % 4) == 0 and m_sz == nworld * nv * 4:
-                    has_zero_buf = True
-                    zero_buf_ptr = m_ptr
+                for m_ptr, m_sz in memset_spans:
+                    if (m_ptr % 4) == 0 and m_sz == nworld * nv * 4:
+                        has_zero_buf = True
+                        zero_buf_ptr = m_ptr
+                        zero_buf_sz = m_sz
+                        break
 
             fn_ptr = _compile_fused_full_passive_1dof(
                 device, runtime, nv, has_gravcomp, has_zero_buf, has_spring, has_dpoly, has_act_damp
@@ -4904,8 +6268,11 @@ def _plan_pass9_passive_fusion(
                 core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(g_info.node))
                 core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(p_node))
                 if has_zero_buf and mid_memset_node:
-                    core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(mid_memset_node))
-                    used_nodes.add(mid_memset_node)
+                    _, dest_m9 = _absorb_zero_spans_from_node(
+                        core, parent_graph, parent_graph, mid_memset_node, {(zero_buf_ptr, zero_buf_sz)}, ok_ret
+                    )
+                    if dest_m9:
+                        used_nodes.add(mid_memset_node)
                 used_nodes.add(sd_info.node)
                 used_nodes.add(g_info.node)
                 used_nodes.add(p_node)
@@ -4924,18 +6291,9 @@ def _plan_pass9_passive_fusion(
         if len(g_succs) != 1:
             continue
         mid = g_succs[0]
-        memset_span: tuple[int, int] | None = None
-        if mid in kernels:
-            p_node = mid
-            p_info = kernels[p_node]
-            if (
-                p_node in used_nodes
-                or p_info.meta is None
-                or p_info.meta.role != "passive_sum"
-                or len(rev.get(p_node, ())) != 1
-            ):
-                continue
-        elif core.wp_hip_graph_node_get_type(ctypes.c_void_p(mid)) == _NODE_TYPE_MEMSET:
+        memset_spans2: list[tuple[int, int]] | None = None
+        mid_z_spans2 = _get_zero_node_spans(core, mid, kernels.get(mid))
+        if mid_z_spans2 is not None:
             if len(rev.get(mid, ())) != 1 or len(fwd.get(mid, ())) != 1:
                 continue
             p_node = fwd[mid][0]
@@ -4948,8 +6306,16 @@ def _plan_pass9_passive_fusion(
                 or len(rev.get(p_node, ())) != 1
             ):
                 continue
-            memset_span = _get_hip_memset_node_span(mid)
-            if memset_span is None:
+            memset_spans2 = mid_z_spans2
+        elif mid in kernels:
+            p_node = mid
+            p_info = kernels[p_node]
+            if (
+                p_node in used_nodes
+                or p_info.meta is None
+                or p_info.meta.role != "passive_sum"
+                or len(rev.get(p_node, ())) != 1
+            ):
                 continue
         else:
             continue
@@ -5043,11 +6409,12 @@ def _plan_pass9_passive_fusion(
         # g_out must be disjoint from p inputs.
         if any(_ranges_overlap(g_out_sp[0], g_out_sp[1], sp[0], sp[1]) for sp in p_in_spans):
             continue
-        # If fusing across a memset node, the memset span must be disjoint from all g and p arrays.
-        if memset_span is not None:
-            m_start, m_size = memset_span
+        # If fusing across a memset node, the memset spans must be disjoint from all g and p arrays.
+        if memset_spans2 is not None:
             if any(
-                _ranges_overlap(m_start, m_size, sp[0], sp[1]) for sp in (*g_all_spans, *p_in_spans, p_out_sp)
+                _ranges_overlap(m_start, m_size, sp[0], sp[1])
+                for m_start, m_size in memset_spans2
+                for sp in (*g_all_spans, *p_in_spans, p_out_sp)
             ):
                 continue
 
@@ -5121,6 +6488,12 @@ def _plan_pass11_muljac_efc(
         if ki is not None:
             rw = _RW_REGISTRY.get(ki.func)
             if rw is None:
+                z_sp = _get_memops_zero_spans(ki)
+                if z_sp is not None:
+                    return list(z_sp), list(z_sp)
+                c_sp = _get_memops_copy_span(ki)
+                if c_sp is not None:
+                    return [(c_sp[0], c_sp[2]), (c_sp[1], c_sp[2])], [(c_sp[1], c_sp[2])]
                 return None
             all_idx, write_idx = rw
             write_set = set(write_idx)
@@ -5152,15 +6525,13 @@ def _plan_pass11_muljac_efc(
             prev = preds[0]
             if len(fwd.get(prev, ())) != 1:
                 return 0
-            if core.wp_hip_graph_node_get_type(ctypes.c_void_p(prev)) == _NODE_TYPE_MEMSET:
-                info = _get_hip_memset_node_info(prev)
-                if info is None:
-                    return 0
-                dst, nbytes, val = info
-                if val == 0 and dst <= skip_sp[0] and dst + nbytes >= skip_sp[0] + skip_sp[1]:
-                    return prev
-                if _ranges_overlap(dst, nbytes, skip_sp[0], skip_sp[1]):
-                    return 0
+            ms_spans = _get_any_memset_node_spans(core, prev, kernels.get(prev))
+            if ms_spans is not None:
+                for dst, nbytes, val in ms_spans:
+                    if val == 0 and dst <= skip_sp[0] and dst + nbytes >= skip_sp[0] + skip_sp[1]:
+                        return prev
+                    if _ranges_overlap(dst, nbytes, skip_sp[0], skip_sp[1]):
+                        return 0
             elif prev in kernels:
                 rw_sp = _node_rw_spans(prev)
                 if rw_sp is None:
@@ -5394,7 +6765,7 @@ def _plan_pass11_muljac_efc(
         kill_skip_memset = 0
         param_overrides = None
         if skip_memset_node and rev.get(m_info.node, ()) == [skip_memset_node]:
-            ms_info = _get_hip_memset_node_info(skip_memset_node)
+            ms_spans = _get_zero_node_spans(core, skip_memset_node, kernels.get(skip_memset_node))
             ms_preds = rev.get(skip_memset_node, ())
             done_zeroed = False
             if len(ms_preds) == 1 and ms_preds[0] in kernels:
@@ -5403,7 +6774,7 @@ def _plan_pass11_muljac_efc(
                     p_done = _read_array_desc(p_ki.kernel_params, int(p_ki.meta.info["done_idx"]))
                     if p_done is not None and _array_sig(p_done, 1) == _array_sig(u_done, 1):
                         done_zeroed = True
-            if done_zeroed and ms_info is not None and ms_info[0] == m_skip_sp[0] and ms_info[1] == m_skip_sp[1]:
+            if done_zeroed and ms_spans is not None and (m_skip_sp[0], m_skip_sp[1]) in ms_spans:
                 other_uses = False
                 for n in nodes:
                     if n in (m_info.node, skip_memset_node):
@@ -5423,6 +6794,18 @@ def _plan_pass11_muljac_efc(
                                 if sp is None or (sp[1] > 0 and _ranges_overlap(sp[0], sp[1], m_skip_sp[0], m_skip_sp[1])):
                                     other_uses = True
                                     break
+                        elif _get_memops_zero_spans(ki) is not None:
+                            for zp, zn in _get_memops_zero_spans(ki) or ():
+                                if _ranges_overlap(zp, zn, m_skip_sp[0], m_skip_sp[1]):
+                                    other_uses = True
+                                    break
+                        elif _get_memops_copy_span(ki) is not None:
+                            csp = _get_memops_copy_span(ki)
+                            assert csp is not None
+                            if _ranges_overlap(csp[0], csp[2], m_skip_sp[0], m_skip_sp[1]) or _ranges_overlap(
+                                csp[1], csp[2], m_skip_sp[0], m_skip_sp[1]
+                            ):
+                                other_uses = True
                         elif ki.grid == (1, 1, 1):
                             # Check 1-block fill/control kernels via their dst pointer arg[0].
                             p0 = _read_param_ptr(ki.kernel_params, 0)
@@ -5506,8 +6889,8 @@ def _plan_pass11_muljac_efc(
             continue
 
         if kill_skip_memset:
-            core.wp_hip_graph_bypass_and_destroy_node(
-                ctypes.c_void_p(parent_graph), ctypes.c_void_p(kill_skip_memset)
+            _absorb_zero_spans_from_node(
+                core, parent_graph, parent_graph, kill_skip_memset, {(m_skip_sp[0], m_skip_sp[1])}, ok_ret
             )
             fused += 2
         else:
@@ -5548,8 +6931,8 @@ class _PackedSolveInitArgs(ctypes.Structure):
     ]
 
 
-def _compile_packed_solve_init(device, runtime, lanes: int, is_sparse: bool) -> int | None:
-    key = (device.ordinal, lanes, is_sparse)
+def _compile_packed_solve_init(device, runtime, lanes: int, is_sparse: bool, copy_only=False) -> int | None:
+    key = (device.ordinal, lanes, is_sparse, copy_only)
     cached = _PACKED_SOLVE_INIT_CACHE.get(key)
     if cached is not None:
         return cached[1]
@@ -5563,7 +6946,23 @@ def _compile_packed_solve_init(device, runtime, lanes: int, is_sparse: bool) -> 
 
     wpb = 128 // lanes
     kernel_name = f"hip_packed_solve_init_l{lanes}_s{int(is_sparse)}"
-    if lanes <= 32:
+    if copy_only:
+        kernel_name += "_copy_ieee"
+        red_code = """
+    float trace = 0.0f;
+    if (valid_w) {
+        const float* row = reinterpret_cast<const float*>(a.M_in) + static_cast<size_t>(w) * a.s0_M;
+        const float* src = reinterpret_cast<const float*>(a.qwarm_in) + static_cast<size_t>(w) * a.s0_qwarm;
+        float* dst = reinterpret_cast<float*>(a.qacc_out) + static_cast<size_t>(w) * a.s0_qacc;
+        #pragma clang loop unroll_count(4)
+        for (int i = 0; i < a.nv; ++i) {
+            int adr = reinterpret_cast<const int*>(a.M_rowadr)[i] + reinterpret_cast<const int*>(a.M_rownnz)[i] - 1;
+            trace += row[adr];
+            dst[i] = src[i];
+        }
+    }
+"""
+    elif lanes <= 32:
         red_code = """
     float trace = dval;
     if constexpr (LANES >= 32) trace += __shfl_xor(trace, 16, LANES);
@@ -5608,7 +7007,8 @@ extern "C" __launch_bounds__(128) __global__ void {kernel_name}(PackedSolveInitA
     const bool valid_w = (w < a.nworld);
 
     float dval = 0.0f;
-    if (valid_w && lane < a.nv) {{
+    constexpr bool COPY_ONLY = {"true" if copy_only else "false"};
+    if (!COPY_ONLY && valid_w && lane < a.nv) {{
         const int adr = reinterpret_cast<const int*>(a.M_rowadr)[lane] + reinterpret_cast<const int*>(a.M_rownnz)[lane] - 1;
         dval = reinterpret_cast<const float*>(a.M_in)[static_cast<size_t>(w) * static_cast<size_t>(a.s0_M) + adr];
         const int nefc_w = reinterpret_cast<const int*>(a.nefc_in)[w];
@@ -5655,7 +7055,7 @@ extern "C" __launch_bounds__(128) __global__ void {kernel_name}(PackedSolveInitA
         try:
             _wp_build.build_cuda(
                 cu_path, device.arch_str, tmp_hsaco, pch_dir=None, config="release",
-                optimization_level=3, verify_fp=False, fast_math=True, fuse_fp=True,
+                optimization_level=3, verify_fp=False, fast_math=not copy_only, fuse_fp=True,
                 use_precompiled_headers=False,
             )
             os.replace(tmp_hsaco, hsaco_path)
@@ -5709,6 +7109,14 @@ def _plan_pass11c_solve_init_fusion(
         if ki is not None:
             rw = _RW_REGISTRY.get(ki.func)
             if rw is None:
+                z_sp = _get_memops_zero_spans(ki)
+                if z_sp is not None:
+                    return any(_ranges_overlap(zp, zn, base, nbytes) for zp, zn in z_sp)
+                c_sp = _get_memops_copy_span(ki)
+                if c_sp is not None:
+                    return _ranges_overlap(c_sp[0], c_sp[2], base, nbytes) or _ranges_overlap(
+                        c_sp[1], c_sp[2], base, nbytes
+                    )
                 return True
             for idx in rw[0]:
                 sp = _array_span_proven(device_ordinal, ki.kernel_params, idx)
@@ -5844,39 +7252,35 @@ def _plan_pass11c_solve_init_fusion(
                     and fn_ki.grid == (1, 1, 1)
                     and len(fwd.get(fn_node, ())) == 1
                     and len(rev.get(fn_node, ())) == 1
+                    and _get_memops_fill32_span(fn_ki) == (nsolving_ptr, 4, nworld)
                 ):
-                    p0 = _read_param_ptr(fn_ki.kernel_params, 0)
-                    p1 = _read_param_ptr(fn_ki.kernel_params, 1)
-                    p2 = _read_param_ptr(fn_ki.kernel_params, 2)
-                    if p0 and p1 and p2:
-                        dst_val = int(ctypes.c_uint64.from_address(p0).value)
-                        fill_val = int(ctypes.c_int32.from_address(p1).value)
-                        cnt_val = int(ctypes.c_uint64.from_address(p2).value)
-                        if dst_val == nsolving_ptr and fill_val == nworld and cnt_val == 1:
-                            # Verify no node between e_node and fn_node touches [nsolving_ptr, nsolving_ptr + 4).
-                            cur = fn_node
-                            reached = False
-                            safe = True
-                            for _ in range(32):
-                                ps = rev.get(cur, ())
-                                if len(ps) != 1:
-                                    safe = False
-                                    break
-                                cur = ps[0]
-                                if cur == e_node:
-                                    reached = True
-                                    break
-                                if _node_touches_span(cur, nsolving_ptr, 4):
-                                    safe = False
-                                    break
-                            if reached and safe and not any(
-                                _ranges_overlap(s, nb, nsolving_ptr, 4) for s, nb in (*in_spans, *out_spans)
-                            ):
-                                fold_nsolving_ptr = nsolving_ptr
-                                fold_fill_node = fn_node
+                    # Verify no node between e_node and fn_node touches [nsolving_ptr, nsolving_ptr + 4).
+                    cur = fn_node
+                    reached = False
+                    safe = True
+                    for _ in range(32):
+                        ps = rev.get(cur, ())
+                        if len(ps) != 1:
+                            safe = False
+                            break
+                        cur = ps[0]
+                        if cur == e_node:
+                            reached = True
+                            break
+                        if len(fwd.get(cur, ())) != 1 or (
+                            int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(cur))) == _NODE_TYPE_EVENT_RECORD
+                        ) or _node_touches_span(cur, nsolving_ptr, 4):
+                            safe = False
+                            break
+                    if reached and safe and not any(
+                        _ranges_overlap(s, nb, nsolving_ptr, 4) for s, nb in (*in_spans, *out_spans)
+                    ):
+                        fold_nsolving_ptr = nsolving_ptr
+                        fold_fill_node = fn_node
 
         # Optionally fuse preceding solve_init_dof (sparse or dense) -> inertia_scale -> solve_init_efc (+ memsets + nsolving.fill_).
         dof_info: _KernelNodeInfo | None = None
+        copy_only = False
         dof_is_sparse = True
         dof_descs = None
         dof_extra: list[tuple[Any, int]] = []
@@ -5887,7 +7291,14 @@ def _plan_pass11c_solve_init_fusion(
                 cand = kernels.get(i_preds[0])
                 is_sp_cand = cand is not None and cand.meta is not None and cand.meta.role == "solve_init_dof"
                 is_dn_cand = cand is not None and cand.func in _SOLVE_INIT_DOF_DENSE_REGISTRY
-                if is_sp_cand or is_dn_cand:
+                # Retain the executable through the rewrite. A stale function
+                # address alone cannot establish the five-argument signature.
+                owner = _DENSE_COPY_OWNERS.get(cand.func) if cand is not None else None
+                copy_only = (
+                    owner is not None and owner.device is device and not is_sp_cand
+                    and _RW_REGISTRY.get(cand.func) == ((0, 1, 2, 3, 4), (3,))
+                )
+                if is_sp_cand or is_dn_cand or copy_only:
                     d_bounds = _read_launch_bounds(cand.kernel_params, 2)
                     if (
                         d_bounds is not None
@@ -5948,6 +7359,12 @@ def _plan_pass11c_solve_init_fusion(
                                             d_ok = False
                                         if not d_ok:
                                             break
+                                    if copy_only and (
+                                        nv > 16 or int(d_qacc.strides[0]) < 4 * nv or is_sp_cand
+                                        or d_bounds.size != nworld * nv
+                                        or im.get("minval") != 1.0e-15 or im.get("fast_math", True)
+                                    ):
+                                        d_ok = False
                                     if d_ok and fold_nsolving_ptr:
                                         if any(_ranges_overlap(s, nb, fold_nsolving_ptr, 4) for s, nb in d_in_sp):
                                             d_ok = False
@@ -5978,11 +7395,20 @@ def _plan_pass11c_solve_init_fusion(
             and os.environ.get("WARP_HIP_PACKED_SOLVE_INIT", "1") != "0"
         ):
             d_nefc, d_qwarm, d_qsmooth, d_qacc, d_qfrc = dof_descs
+            def adjacent_zero(node):
+                if copy_only:
+                    return _element_zero_spans(core, node, kernels.get(node), _get_hip_memops_func_map())
+                return _get_zero_node_spans(core, node, kernels.get(node))
+
+            protected = [*in_spans, *out_spans, *d_in_sp, *d_out_sp]
+            if fold_nsolving_ptr:
+                protected.append((fold_nsolving_ptr, 4))
             pre_ms_node = 0
             pre_zero_ptr = 0
             pre2_ms_node = 0
             pre2_zero_ptr = 0
             pre2_zero_cols = 0
+            pre2_zero_bytes = 0
             cur_pre = dof_info.node
             for _ in range(4):
                 dp = rev.get(cur_pre, ())
@@ -5990,50 +7416,60 @@ def _plan_pass11c_solve_init_fusion(
                     break
                 p_cand = dp[0]
                 nt_p = int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(p_cand)))
+                if copy_only and nt_p == _NODE_TYPE_EVENT_RECORD:
+                    break
                 if nt_p in (_NODE_TYPE_EMPTY, _NODE_TYPE_EVENT_RECORD):
                     cur_pre = p_cand
                     continue
-                if nt_p == _NODE_TYPE_MEMSET:
-                    ms_i = _get_hip_memset_node_info(p_cand)
-                    if ms_i is not None and ms_i[2] == 0:
-                        if ms_i[1] == nworld and not pre_ms_node:
-                            if not any(_ranges_overlap(ms_i[0], nworld, s, nb) for s, nb in (*in_spans, *out_spans)):
-                                pre_ms_node = p_cand
-                                pre_zero_ptr = ms_i[0]
-                                cur_pre = p_cand
-                                continue
+                z_spans = adjacent_zero(p_cand)
+                if z_spans:
+                    matched_any = False
+                    for zp, zn in z_spans:
+                        if zn == nworld and not pre_ms_node:
+                            if not any(_ranges_overlap(zp, nworld, s, nb) for s, nb in protected):
+                                if pre2_zero_ptr == 0 or not _ranges_overlap(zp, nworld, pre2_zero_ptr, pre2_zero_bytes):
+                                    pre_ms_node = p_cand
+                                    pre_zero_ptr = zp
+                                    matched_any = True
                         elif (
                             not pre2_ms_node
-                            and (ms_i[0] % 4) == 0
-                            and ms_i[1] >= nworld * 4
-                            and (ms_i[1] % (nworld * 4)) == 0
-                            and (ms_i[1] // (nworld * 4)) <= 256
+                            and (zp % 4) == 0
+                            and zn >= nworld * 4
+                            and (zn % (nworld * 4)) == 0
+                            and (zn // (nworld * 4)) <= 256
                         ):
-                            if not any(_ranges_overlap(ms_i[0], ms_i[1], s, nb) for s, nb in (*in_spans, *out_spans)):
-                                if pre_zero_ptr == 0 or not _ranges_overlap(ms_i[0], ms_i[1], pre_zero_ptr, nworld):
+                            if not any(_ranges_overlap(zp, zn, s, nb) for s, nb in protected):
+                                if pre_zero_ptr == 0 or not _ranges_overlap(zp, zn, pre_zero_ptr, nworld):
                                     pre2_ms_node = p_cand
-                                    pre2_zero_ptr = ms_i[0]
-                                    pre2_zero_cols = ms_i[1] // (nworld * 4)
-                                    cur_pre = p_cand
-                                    continue
+                                    pre2_zero_ptr = zp
+                                    pre2_zero_bytes = zn
+                                    pre2_zero_cols = zn // (nworld * 4)
+                                    matched_any = True
+                    if matched_any:
+                        cur_pre = p_cand
+                        continue
                 break
 
             post_ms_node = 0
             post_zero_ptr = 0
             es = fwd.get(e_node, ())
             if len(es) == 1 and len(rev.get(es[0], ())) == 1:
-                if int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(es[0]))) == _NODE_TYPE_MEMSET:
-                    ms_i = _get_hip_memset_node_info(es[0])
-                    if ms_i is not None and ms_i[1] == nworld and ms_i[2] == 0:
-                        if not any(_ranges_overlap(ms_i[0], nworld, s, nb) for s, nb in (*in_spans, *out_spans)):
-                            if pre_zero_ptr == 0 or not _ranges_overlap(ms_i[0], nworld, pre_zero_ptr, nworld):
-                                post_ms_node = es[0]
-                                post_zero_ptr = ms_i[0]
+                z_post = adjacent_zero(es[0])
+                if z_post:
+                    for zp, zn in z_post:
+                        if zn == nworld:
+                            if not any(_ranges_overlap(zp, nworld, s, nb) for s, nb in protected):
+                                if pre2_zero_ptr and _ranges_overlap(zp, nworld, pre2_zero_ptr, pre2_zero_bytes):
+                                    continue
+                                if pre_zero_ptr == 0 or not _ranges_overlap(zp, nworld, pre_zero_ptr, nworld):
+                                    post_ms_node = es[0]
+                                    post_zero_ptr = zp
+                                    break
 
-            p_lanes = 16 if nv <= 16 else (32 if nv <= 32 else 64)
+            p_lanes = 1 if copy_only else 16 if nv <= 16 else (32 if nv <= 32 else 64)
             p_wpb = 128 // p_lanes
             with _HipRelaxedCaptureMode():
-                p_fn = _compile_packed_solve_init(device, runtime, p_lanes, dof_is_sparse)
+                p_fn = _compile_packed_solve_init(device, runtime, p_lanes, dof_is_sparse, copy_only)
             if p_fn:
                 p_args = _PackedSolveInitArgs(
                     nworld=nworld, nv=nv,
@@ -6063,12 +7499,33 @@ def _plan_pass11c_solve_init_fusion(
                     if _set_kernel_node_info(core, i_info.node, p_fn, p_grid, (128, 1, 1), 0, int(p_buf), ok_ret):
                         core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(e_node))
                         core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(dof_info.node))
-                        if pre_ms_node:
-                            core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(pre_ms_node))
-                        if pre2_ms_node:
-                            core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(pre2_ms_node))
+                        if pre_ms_node and pre2_ms_node == pre_ms_node:
+                            _absorb_zero_spans_from_node(
+                                core,
+                                parent_graph,
+                                parent_graph,
+                                pre_ms_node,
+                                {(pre_zero_ptr, nworld), (pre2_zero_ptr, pre2_zero_bytes)},
+                                ok_ret,
+                            )
+                        else:
+                            if pre_ms_node:
+                                _absorb_zero_spans_from_node(
+                                    core, parent_graph, parent_graph, pre_ms_node, {(pre_zero_ptr, nworld)}, ok_ret
+                                )
+                            if pre2_ms_node:
+                                _absorb_zero_spans_from_node(
+                                    core,
+                                    parent_graph,
+                                    parent_graph,
+                                    pre2_ms_node,
+                                    {(pre2_zero_ptr, pre2_zero_bytes)},
+                                    ok_ret,
+                                )
                         if post_ms_node:
-                            core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(post_ms_node))
+                            _absorb_zero_spans_from_node(
+                                core, parent_graph, parent_graph, post_ms_node, {(post_zero_ptr, nworld)}, ok_ret
+                            )
                         if fold_fill_node:
                             core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(fold_fill_node))
                         fused += 2 + (1 if pre_ms_node else 0) + (1 if pre2_ms_node else 0) + (1 if post_ms_node else 0) + (1 if fold_fill_node else 0)
@@ -6357,6 +7814,72 @@ def _read_scalar_i32(kernel_params_addr: int, arg_idx: int) -> int | None:
     return int(ctypes.c_int32.from_address(addr).value)
 
 
+@dataclass(frozen=True)
+class _ClearedWhile:
+    writer: int
+    function: int
+    predicate: int
+
+
+def _fused_solver_result(target_node, fn_ptr, args) -> int | _ClearedWhile:
+    # Single-dispatch fused initialization writes zero in world 0 before
+    # checking done. The per-iteration decrement is compiled out. The
+    # condition must own a separate four-byte allocation (checked by the
+    # caller). No other device pointer may reference that allocation.
+    word = int(args.nsolving)
+    if not word or args.nworld <= 0:
+        return 2
+    for field, ctype in args._fields_:
+        if ctype is ctypes.c_uint64 and field != "nsolving" and word <= getattr(args, field) < word + 4:
+            return 2
+    return _ClearedWhile(target_node, fn_ptr, word)
+
+
+def _remove_solver_init(core, graph, chain, fill):
+    # The first kernel now performs the entire initialization and solve.
+    # A partial rewrite must prevent the capture from being launched.
+    for node in (*chain[1:], fill):
+        if node and not core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(graph), ctypes.c_void_p(node)):
+            raise RuntimeError("Unable to remove fused HIP solver initialization")
+
+
+def _remove_cleared_while(core, graph, seed, proof, predicate, body):
+    """Remove a terminal HIP device loop whose predicate is provably zero.
+
+    Capture is paused immediately after inserting the loop. Its registered
+    controller has a single trailing batch wait. Do not touch host bridges,
+    nested loops, exit validation nodes or externally recorded graphs.
+    Resume finds the new frontier from the remaining leaves.
+    """
+    if not graph or not seed or not predicate or predicate != proof.predicate:
+        return 0
+    edges = _get_graph_edges(core, graph)
+    if not edges:
+        return 0
+    fwd, rev = _build_adj(edges)
+
+    def kind(node):
+        return int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(node)))
+
+    if kind(seed) != _NODE_TYPE_KERNEL or len(fwd.get(seed, ())) != 1:
+        return 0
+    wait = fwd[seed][0]
+    if kind(wait) != _NODE_TYPE_BATCH_MEM_OP or fwd.get(wait) or rev[wait] != [seed]:
+        return 0
+    if rev[seed] != [proof.writer] or fwd[proof.writer] != [seed]:
+        return 0
+    if not core.wp_hip_graph_matches_loop_wait(body, seed, wait, predicate):
+        return 0
+    ki, _ = _inspect_kernel_node(core, proof.writer)
+    if ki is None or ki.func != proof.function:
+        return 0
+    for node in (wait, seed):
+        if not core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(graph), ctypes.c_void_p(node)):
+            # A remaining seed retires a zero-trip loop synchronously.
+            return 0
+    return 1
+
+
 def _plan_pass14_dense_pyramidal(
     core,
     device,
@@ -6368,7 +7891,7 @@ def _plan_pass14_dense_pyramidal(
     body_kernels: dict[int, _KernelNodeInfo],
     ok_ret: int,
     init_fuse: dict[str, Any] | None = None,
-) -> int:
+) -> int | _ClearedWhile:
     """Pass 14 (dense pyramidal): fuse the 10-node dense pyramidal Newton solver loop body
     (with or without h_stream fork/join) into a single persistent wave32-per-world HIP kernel.
     """
@@ -6836,10 +8359,16 @@ def _plan_pass14_dense_pyramidal(
     ):
         do_fuse_init = True
 
-    half_wave = do_fuse_init and tile_size <= 16 and nv <= 16 and njmax1 <= 32
-    if half_wave:
+    # Keep all active rows and the triangular solve inside one subgroup.
+    # Narrow systems can share a hardware wave across four independent worlds.
+    if do_fuse_init and tile_size <= 8 and njmax1 <= 8:
+        lanes = 8
+        rc_cap = 8
+    elif do_fuse_init and tile_size <= 16 and njmax1 <= 32:
+        lanes = 16
         rc_cap = 16 if njmax1 <= 16 else 32
     else:
+        lanes = 32
         rc_cap = 32 if njmax1 <= 32 else (64 if njmax1 <= 64 else 128)
 
     fn_ptr = get_or_compile_persistent_solver(
@@ -6858,7 +8387,7 @@ def _plan_pass14_dense_pyramidal(
         rc_cap=rc_cap,
         always_rc=always_rc,
         fuse_init=do_fuse_init,
-        subwave_size=16 if half_wave else 32,
+        subwave_size=lanes,
     )
     if not fn_ptr:
         return 0
@@ -6955,7 +8484,7 @@ def _plan_pass14_dense_pyramidal(
     ctypes.memmove(arg_addr, ctypes.byref(args), ctypes.sizeof(PersistentSolveArgs))
     ctypes.c_uint64.from_address(int(host_buf)).value = arg_addr
 
-    worlds_per_wg = 8 if half_wave else 4
+    worlds_per_wg = 128 // lanes
     grid_arr = (ctypes.c_uint32 * 3)((nworld + worlds_per_wg - 1) // worlds_per_wg, 1, 1)
     block_arr = (ctypes.c_uint32 * 3)(128, 1, 1)
     target_node = init_fuse["chain_nodes"][0] if do_fuse_init else n_mulm
@@ -6973,11 +8502,8 @@ def _plan_pass14_dense_pyramidal(
         return 0
 
     if do_fuse_init:
-        for node_ptr in init_fuse["chain_nodes"][1:]:
-            core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(owner_graph), ctypes.c_void_p(node_ptr))
-        if init_fuse.get("fill_nsolving_node"):
-            core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(owner_graph), ctypes.c_void_p(init_fuse["fill_nsolving_node"]))
-        return 2
+        _remove_solver_init(core, owner_graph, init_fuse["chain_nodes"], init_fuse.get("fill_nsolving_node"))
+        return _fused_solver_result(target_node, fn_ptr, args)
 
     for node_ptr in (n_ls, n_zcc, n_uefc, n_hinc, n_qfrc, n_zgd, n_grad, n_chol, n_done):
         core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(body_ptr), ctypes.c_void_p(node_ptr))
@@ -6997,7 +8523,7 @@ def _plan_pass14_elliptic(
     init_fuse: dict[str, Any] | None = None,
     parent_graph: int = 0,
     cond_node: int = 0,
-) -> int:
+) -> int | _ClearedWhile:
     """Pass 14 (elliptic): fuse 9-node dense elliptic or 11-node sparse elliptic Newton
     solver loop body into a single persistent wave32-per-world HIP kernel.
     """
@@ -7529,15 +9055,7 @@ def _plan_pass14_elliptic(
                 if prv in p_kernels:
                     ki_p = p_kernels[prv]
                     if not rev_k and ki_p.meta is None and ki_p.grid == (1, 1, 1) and sp_fill_nsolving_node == 0:
-                        p0 = _read_param_ptr(ki_p.kernel_params, 0)
-                        p1 = _read_param_ptr(ki_p.kernel_params, 1)
-                        p2 = _read_param_ptr(ki_p.kernel_params, 2)
-                        if (
-                            p0 and p1 and p2
-                            and int(ctypes.c_uint64.from_address(p0).value) == nsolving_ptr_ell
-                            and int(ctypes.c_int32.from_address(p1).value) == nworld
-                            and int(ctypes.c_uint64.from_address(p2).value) == 1
-                        ):
+                        if _get_memops_fill32_span(ki_p) == (nsolving_ptr_ell, 4, nworld):
                             sp_fill_nsolving_node = prv
                             cur_p = prv
                             continue
@@ -7563,31 +9081,32 @@ def _plan_pass14_elliptic(
                 if all(x is not None for x in (im0, im1, im2, im3, im4, im5, im6, im7, im8, im9)):
                     assert im0 and im1 and im2 and im3 and im4 and im5 and im6 and im7 and im8 and im9
                     if int(im0.get("aref_idx", -1)) >= 0 and int(im9["tile_size"]) == tile_size:
-                        ms_node = 0
+                        ms_spans = None
                         cp2 = ik[0].node
                         for _ in range(4):
                             ps2 = p_rev.get(cp2, ())
                             if len(ps2) != 1:
                                 break
                             pn2 = ps2[0]
-                            nt2 = int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(pn2)))
-                            if nt2 == _NODE_TYPE_MEMSET:
-                                ms_node = pn2
+                            z_sp = _get_zero_node_spans(core, pn2)
+                            if z_sp is not None:
+                                ms_spans = z_sp
                                 break
+                            nt2 = int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(pn2)))
                             if nt2 in (_NODE_TYPE_EVENT_RECORD, _NODE_TYPE_EMPTY):
                                 cp2 = pn2
                                 continue
                             break
-                        ms_info = _get_hip_memset_node_info(ms_node) if ms_node else None
                         d_skip0 = _rd(ik[0], int(im0["skip_idx"]))
                         d_ar0 = _rd(ik[0], int(im0["aref_idx"]))
                         if (
-                            ms_info is not None
+                            ms_spans is not None
                             and d_skip0 is not None
                             and d_ar0 is not None
-                            and ms_info[2] == 0
-                            and ms_info[0] <= int(d_skip0.data)
-                            and ms_info[0] + ms_info[1] >= int(d_skip0.data) + int(d_skip0.shape[0])
+                            and any(
+                                zp <= int(d_skip0.data) and zp + zn >= int(d_skip0.data) + int(d_skip0.shape[0])
+                                for zp, zn in ms_spans
+                            )
                             and int(d_ar0.strides[1]) == 4
                             and (int(d_ar0.strides[0]) & 3) == 0
                             and _same(_rd(ik[0], int(im0["vec_idx"])), d_qacc, 2)
@@ -7760,16 +9279,10 @@ def _plan_pass14_elliptic(
 
     if do_fuse_init:
         if sp_init_chain_nodes:
-            for node_ptr in sp_init_chain_nodes[1:]:
-                core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(node_ptr))
-            if sp_fill_nsolving_node:
-                core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(sp_fill_nsolving_node))
+            _remove_solver_init(core, parent_graph, sp_init_chain_nodes, sp_fill_nsolving_node)
         else:
-            for node_ptr in init_fuse["chain_nodes"][1:]:
-                core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(owner_graph), ctypes.c_void_p(node_ptr))
-            if init_fuse.get("fill_nsolving_node"):
-                core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(owner_graph), ctypes.c_void_p(init_fuse["fill_nsolving_node"]))
-        return 2
+            _remove_solver_init(core, owner_graph, init_fuse["chain_nodes"], init_fuse.get("fill_nsolving_node"))
+        return _fused_solver_result(target_node, fn_ptr, args)
 
     for node_ptr in chain[1:]:
         core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(body_ptr), ctypes.c_void_p(node_ptr))
@@ -7788,7 +9301,7 @@ def _plan_pass14_elliptic_compact(
     ok_ret: int,
     parent_graph: int = 0,
     cond_node: int = 0,
-) -> int:
+) -> int | _ClearedWhile:
     """Pass 14 (compact sparse elliptic, nv <= 64): fuse the 12-node compact sparse elliptic
     Newton solver loop body into a single persistent wave32-per-world (block_dim=64, 2 worlds/WG)
     HIP kernel with in-place LDS wave32 Cholesky over dynamic active DOFs (ncdof).
@@ -7824,32 +9337,54 @@ def _plan_pass14_elliptic_compact(
             return [s for s in ss if s in body_kernels]
         return out
 
-    # Identify the 2 parallel start kernels (mul_jac_vec_sparse_compact & mul_m_sparse_compact)
+    # Identify the 2 start kernels (mul_jac_vec_sparse_compact & mul_m_sparse_compact),
+    # either in parallel (2 roots) or sequential (linearized capture stream, 1 root).
     starts = [n for n in body_nodes if len(rev.get(n, ())) == 0 and n in body_kernels]
-    if len(starts) != 2:
-        return 0
-
     k_mjv = k_mulm = None
     m_mjv = m_mulm = None
-    for sn in starts:
-        ki = body_kernels[sn]
-        mmj = _ell_meta(ki, "mul_jac_vec_sparse_compact")
-        mmm = _ell_meta(ki, "mul_m_sparse_compact")
-        if mmj is not None and k_mjv is None:
-            k_mjv, m_mjv = ki, mmj
-        elif mmm is not None and k_mulm is None:
-            k_mulm, m_mulm = ki, mmm
-    if k_mjv is None or k_mulm is None or m_mjv is None or m_mulm is None:
-        return 0
-
-    s_mjv = _next_k(k_mjv.node)
-    s_mulm = _next_k(k_mulm.node)
-    if len(s_mjv) != 1 or len(s_mulm) != 1 or s_mjv[0] != s_mulm[0]:
+    first_tail_node = None
+    if len(starts) == 2:
+        for sn in starts:
+            ki = body_kernels[sn]
+            mmj = _ell_meta(ki, "mul_jac_vec_sparse_compact")
+            mmm = _ell_meta(ki, "mul_m_sparse_compact")
+            if mmj is not None and k_mjv is None:
+                k_mjv, m_mjv = ki, mmj
+            elif mmm is not None and k_mulm is None:
+                k_mulm, m_mulm = ki, mmm
+        if k_mjv is None or k_mulm is None or m_mjv is None or m_mulm is None:
+            return 0
+        s_mjv = _next_k(k_mjv.node)
+        s_mulm = _next_k(k_mulm.node)
+        if len(s_mjv) != 1 or len(s_mulm) != 1 or s_mjv[0] != s_mulm[0]:
+            return 0
+        first_tail_node = s_mjv[0]
+    elif len(starts) == 1:
+        s0 = starts[0]
+        n1s = _next_k(s0)
+        if len(n1s) != 1:
+            return 0
+        s1 = n1s[0]
+        for sn in (s0, s1):
+            ki = body_kernels[sn]
+            mmj = _ell_meta(ki, "mul_jac_vec_sparse_compact")
+            mmm = _ell_meta(ki, "mul_m_sparse_compact")
+            if mmj is not None and k_mjv is None:
+                k_mjv, m_mjv = ki, mmj
+            elif mmm is not None and k_mulm is None:
+                k_mulm, m_mulm = ki, mmm
+        if k_mjv is None or k_mulm is None or m_mjv is None or m_mulm is None:
+            return 0
+        n2s = _next_k(s1)
+        if len(n2s) != 1:
+            return 0
+        first_tail_node = n2s[0]
+    else:
         return 0
 
     # Walk the remaining 10-kernel linear chain starting at k_ls
     tail: list[int] = []
-    cur = s_mjv[0]
+    cur = first_tail_node
     seen = {k_mjv.node, k_mulm.node}
     while True:
         if cur in seen or cur not in body_kernels:
@@ -7881,7 +9416,7 @@ def _plan_pass14_elliptic_compact(
     if any(x is None for x in (m_ls, m_uefc, m_zero, m_fscat, m_zgd, m_grad, m_hseed, m_h, m_chol, m_done)):
         return 0
     assert m_ls and m_uefc and m_zero and m_fscat and m_zgd and m_grad and m_hseed and m_h and m_chol and m_done
-    if int(m_ls["is_sparse"]) != 2 or int(m_h.get("dof_cdof_idx", -1)) < 0 or int(m_mjv.get("aref_idx", -1)) >= 0:
+    if int(m_ls["is_sparse"]) != 2 or int(m_h.get("dof_cdof_idx", -1)) < 0 or int(m_mjv.get("aref_idx", -1)) >= 0 or int(m_chol.get("ncdof_idx", -1)) < 0:
         return 0
     if m_zgd.get("stable_fast") or m_grad.get("stable_fast"):
         return 0
@@ -8191,15 +9726,7 @@ def _plan_pass14_elliptic_compact(
                 if prv in p_kernels:
                     ki_p = p_kernels[prv]
                     if not rev_k and ki_p.meta is None and ki_p.grid == (1, 1, 1) and fill_nsolving_node == 0:
-                        p0 = _read_param_ptr(ki_p.kernel_params, 0)
-                        p1 = _read_param_ptr(ki_p.kernel_params, 1)
-                        p2 = _read_param_ptr(ki_p.kernel_params, 2)
-                        if (
-                            p0 and p1 and p2
-                            and int(ctypes.c_uint64.from_address(p0).value) == nsolving_ptr
-                            and int(ctypes.c_int32.from_address(p1).value) == nworld
-                            and int(ctypes.c_uint64.from_address(p2).value) == 1
-                        ):
+                        if _get_memops_fill32_span(ki_p) == (nsolving_ptr, 4, nworld):
                             fill_nsolving_node = prv
                             cur_p = prv
                             continue
@@ -8226,31 +9753,32 @@ def _plan_pass14_elliptic_compact(
                     assert im0 and im1 and im2 and im3 and im4 and im5 and im6 and im7 and im8 and im9
                     if int(im0.get("aref_idx", -1)) >= 0:
                         # Verify skip of ik[0] is provably zeroed by preceding hipMemset(0)
-                        ms_node = 0
+                        ms_spans = None
                         cp2 = ik[0].node
                         for _ in range(4):
                             ps2 = p_rev.get(cp2, ())
                             if len(ps2) != 1:
                                 break
                             pn2 = ps2[0]
-                            nt2 = int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(pn2)))
-                            if nt2 == _NODE_TYPE_MEMSET:
-                                ms_node = pn2
+                            z_sp = _get_zero_node_spans(core, pn2)
+                            if z_sp is not None:
+                                ms_spans = z_sp
                                 break
+                            nt2 = int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(pn2)))
                             if nt2 in (_NODE_TYPE_EVENT_RECORD, _NODE_TYPE_EMPTY):
                                 cp2 = pn2
                                 continue
                             break
-                        ms_info = _get_hip_memset_node_info(ms_node) if ms_node else None
                         d_skip0 = _rd(ik[0], int(im0["skip_idx"]))
                         d_ar0 = _rd(ik[0], int(im0["aref_idx"]))
                         if (
-                            ms_info is not None
+                            ms_spans is not None
                             and d_skip0 is not None
                             and d_ar0 is not None
-                            and ms_info[2] == 0
-                            and ms_info[0] <= int(d_skip0.data)
-                            and ms_info[0] + ms_info[1] >= int(d_skip0.data) + int(d_skip0.shape[0])
+                            and any(
+                                zp <= int(d_skip0.data) and zp + zn >= int(d_skip0.data) + int(d_skip0.shape[0])
+                                for zp, zn in ms_spans
+                            )
                             and int(d_ar0.strides[1]) == 4
                             and (int(d_ar0.strides[0]) & 3) == 0
                             and _same(_rd(ik[0], int(im0["vec_idx"])), d_qacc, 2)
@@ -8438,11 +9966,8 @@ def _plan_pass14_elliptic_compact(
         return 0
 
     if do_fuse_init:
-        for node_ptr in init_chain_nodes[1:]:
-            core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(node_ptr))
-        if fill_nsolving_node:
-            core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(fill_nsolving_node))
-        return 2
+        _remove_solver_init(core, parent_graph, init_chain_nodes, fill_nsolving_node)
+        return _fused_solver_result(target_node, fn_ptr, args)
 
     for node_ptr in (k_mjv.node, k_mulm.node, *tail[1:]):
         core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(body_ptr), ctypes.c_void_p(node_ptr))
@@ -8461,13 +9986,13 @@ def _plan_pass14_sparse_pyramidal_multiwave(
     ok_ret: int,
     parent_graph: int = 0,
     cond_node: int = 0,
-) -> int:
-    """Pass 14 (high-DOF sparse pyramidal, 48 < nv <= 96): fuse the 12-node sparse pyramidal
-    Newton solver loop body (and optionally the preceding 10-node sparse pyramidal init chain
-    + nsolving.fill_(nworld) in parent_graph) into a single persistent multi-wave (block_dim=128,
-    1 world/WG) HIP kernel with in-place LDS H/L Cholesky & incremental rank updates.
+) -> int | _ClearedWhile:
+    """Pass 14 (high-DOF sparse pyramidal, 48 < nv <= 96): fuse the 12-node (or 6-node tiled)
+    sparse pyramidal Newton solver loop body (and optionally the preceding 10-node sparse pyramidal
+    init chain + nsolving.fill_(nworld) in parent_graph) into a single persistent wave32-per-world
+    HIP kernel with blocked Cholesky & incremental rank updates.
     """
-    if len(body_kernels) != 12:
+    if len(body_kernels) != 6 and not (12 <= len(body_kernels) <= 17):
         return 0
     for n in body_nodes:
         if n not in body_kernels:
@@ -8483,58 +10008,14 @@ def _plan_pass14_sparse_pyramidal_multiwave(
             return ki.meta.info
         return None
 
-    # Map each of the 12 body kernels by role (every role is unique in the 12-kernel DAG).
-    role_names = (
-        "mul_jac_vec_sparse_noncompact",
-        "mul_m_sparse",
-        "linesearch_iter",
-        "zero_change_counters",
-        "update_efc_pyramidal",
-        "h_incremental",
-        "zero_2d",
-        "force_scatter_lds",
-        "zero_grad_dot",
-        "grad_2d",
-        "chol_loop",
-        "solve_done",
-    )
-    by_role: dict[str, tuple[_KernelNodeInfo, dict[str, Any]]] = {}
-    for ki in body_kernels.values():
-        matched = None
-        for rname in role_names:
-            rm = _role_meta(ki, rname)
-            if rm is not None:
-                matched = (rname, rm)
-                break
-        if matched is None or matched[0] in by_role:
-            return 0
-        by_role[matched[0]] = (ki, matched[1])
-    if len(by_role) != 12:
-        return 0
+    def _rd(kinfo: _KernelNodeInfo, idx: int) -> array_t | None:
+        d = _read_array_desc(kinfo.kernel_params, idx)
+        if d is None or not int(d.data):
+            return None
+        return d
 
-    k_mjv, m_mjv = by_role["mul_jac_vec_sparse_noncompact"]
-    k_mulm, m_mulm = by_role["mul_m_sparse"]
-    k_ls, m_ls_outer = by_role["linesearch_iter"]
-    k_zcc, m_zcc = by_role["zero_change_counters"]
-    k_uefc, m_uefc = by_role["update_efc_pyramidal"]
-    k_hinc, m_hinc_outer = by_role["h_incremental"]
-    k_zero, m_zero = by_role["zero_2d"]
-    k_fscat, m_fscat = by_role["force_scatter_lds"]
-    k_zgd, m_zgd = by_role["zero_grad_dot"]
-    k_grad, m_grad = by_role["grad_2d"]
-    k_chol, m_chol = by_role["chol_loop"]
-    k_done, m_done = by_role["solve_done"]
-
-    m_ls = m_ls_outer.get("persistent")
-    m_hinc = m_hinc_outer.get("persistent")
-    if not isinstance(m_ls, dict) or not isinstance(m_hinc, dict):
-        return 0
-    if m_ls.get("fuse_jv") or not m_ls.get("incremental") or m_ls.get("is_elliptic"):
-        return 0
-    if int(m_mjv.get("aref_idx", -1)) >= 0:
-        return 0
-    if not m_zgd.get("stable_fast") or not m_grad.get("stable_fast"):
-        return 0
+    def _same(a: array_t | None, b: array_t | None, ndim: int) -> bool:
+        return a is not None and b is not None and _array_sig(a, ndim) == _array_sig(b, ndim)
 
     # Collapse non-kernel nodes to verify exact kernel->kernel DAG topology.
     fwd, _rev = _build_adj(body_edges)
@@ -8558,219 +10039,596 @@ def _plan_pass14_sparse_pyramidal_multiwave(
                         q.append(nxt)
         kfwd[kn] = succs
 
-    n_mjv, n_mulm, n_ls, n_zcc = k_mjv.node, k_mulm.node, k_ls.node, k_zcc.node
-    n_uefc, n_hinc, n_zero, n_fscat = k_uefc.node, k_hinc.node, k_zero.node, k_fscat.node
-    n_zgd, n_grad, n_chol, n_done = k_zgd.node, k_grad.node, k_chol.node, k_done.node
+    if len(body_kernels) == 6:
+        # 6-node tiled sparse pyramidal loop (48 < nv <= 64, e.g., nv in {49, 50}):
+        # mul_m_sparse -> linesearch_iter(fuse_jv) -> tiled_constraint_grad -> h_incremental -> cholesky_blocked_skip -> solve_done
+        starts = [n for n in body_kernels if not krev[n]]
+        if len(starts) != 1:
+            return 0
+        chain: list[int] = []
+        cur_n = starts[0]
+        seen_k: set[int] = set()
+        while True:
+            if cur_n in seen_k:
+                return 0
+            seen_k.add(cur_n)
+            chain.append(cur_n)
+            nxts = kfwd[cur_n]
+            if not nxts:
+                break
+            if len(nxts) != 1:
+                return 0
+            nxt_n = next(iter(nxts))
+            if len(krev[nxt_n]) != 1:
+                return 0
+            cur_n = nxt_n
+        if len(chain) != 6:
+            return 0
 
-    # Allow mjv/mulm in parallel or sequential before ls; h_incremental parallel with zero->fscat->zgd->grad.
-    prefix_par = (
-        not krev[n_mjv]
-        and not krev[n_mulm]
-        and krev[n_ls] == {n_mjv, n_mulm}
-        and kfwd[n_mulm] == {n_ls}
-        and kfwd[n_mjv].issubset({n_ls, n_hinc})
-        and n_ls in kfwd[n_mjv]
-    )
-    if not prefix_par:
-        return 0
-    if (
-        kfwd[n_ls] != {n_zcc}
-        or krev[n_zcc] != {n_ls}
-        or kfwd[n_zcc] != {n_uefc}
-        or krev[n_uefc] != {n_zcc}
-        or kfwd[n_uefc] != {n_hinc, n_zero}
-        or not krev[n_hinc].issubset({n_uefc, n_mjv})
-        or n_uefc not in krev[n_hinc]
-        or kfwd[n_hinc] != {n_chol}
-        or krev[n_zero] != {n_uefc}
-        or kfwd[n_zero] != {n_fscat}
-        or krev[n_fscat] != {n_zero}
-        or kfwd[n_fscat] != {n_zgd}
-        or krev[n_zgd] != {n_fscat}
-        or kfwd[n_zgd] != {n_grad}
-        or krev[n_grad] != {n_zgd}
-        or kfwd[n_grad] != {n_chol}
-        or krev[n_chol] != {n_hinc, n_grad}
-        or kfwd[n_chol] != {n_done}
-        or krev[n_done] != {n_chol}
-        or kfwd[n_done]
-    ):
-        return 0
+        k_mulm, k_ls, k_tcg, k_hinc, k_chol, k_done = (body_kernels[n] for n in chain)
+        m_mulm = _role_meta(k_mulm, "mul_m_sparse")
+        m_ls_outer = _role_meta(k_ls, "linesearch_iter")
+        m_tcg = _role_meta(k_tcg, "tiled_constraint_grad")
+        m_hinc_outer = _role_meta(k_hinc, "h_incremental")
+        m_chol = _role_meta(k_chol, "cholesky_blocked_skip")
+        m_done = _role_meta(k_done, "solve_done")
+        if any(x is None for x in (m_mulm, m_ls_outer, m_tcg, m_hinc_outer, m_chol, m_done)):
+            return 0
+        assert m_mulm and m_ls_outer and m_tcg and m_hinc_outer and m_chol and m_done
+        if int(m_chol.get("compact", 0)) != 0:
+            return 0
+        m_ls = m_ls_outer.get("persistent")
+        m_hinc = m_hinc_outer.get("persistent")
+        if not isinstance(m_ls, dict) or not isinstance(m_hinc, dict):
+            return 0
+        if not (m_ls.get("fuse_jv") and m_ls.get("is_sparse") and m_ls.get("incremental") and not m_ls.get("is_elliptic")):
+            return 0
+        if m_mulm.get("skip_idx") is None:
+            return 0
 
-    lb_mulm = _read_launch_bounds(k_mulm.kernel_params, 2)
-    lb_ls = _read_launch_bounds(k_ls.kernel_params, 2)
-    lb_uefc = _read_launch_bounds(k_uefc.kernel_params, 2)
-    lb_hinc = _read_launch_bounds(k_hinc.kernel_params, 3)
-    lb_zgd = _read_launch_bounds(k_zgd.kernel_params, 1)
-    lb_grad = _read_launch_bounds(k_grad.kernel_params, 2)
-    lb_chol = _read_launch_bounds(k_chol.kernel_params, 1)
-    lb_done = _read_launch_bounds(k_done.kernel_params, 1)
-    if any(lb is None for lb in (lb_mulm, lb_ls, lb_uefc, lb_hinc, lb_zgd, lb_grad, lb_chol, lb_done)):
-        return 0
+        lb_mulm = _read_launch_bounds(k_mulm.kernel_params, 2)
+        lb_ls = _read_launch_bounds(k_ls.kernel_params, 2)
+        lb_tcg = _read_launch_bounds(k_tcg.kernel_params, 2)
+        lb_hinc = _read_launch_bounds(k_hinc.kernel_params, 3)
+        lb_chol = _read_launch_bounds(k_chol.kernel_params, 1)
+        lb_done = _read_launch_bounds(k_done.kernel_params, 1)
+        if any(lb is None for lb in (lb_mulm, lb_ls, lb_tcg, lb_hinc, lb_chol, lb_done)):
+            return 0
+        assert lb_mulm and lb_ls and lb_tcg and lb_hinc and lb_chol and lb_done
 
-    nworld = int(lb_mulm.shape[0])
-    nv = int(lb_mulm.shape[1])
-    if nworld < 64 or not (48 < nv <= 96):
-        return 0
-    if (
-        int(lb_ls.shape[0]) != nworld
-        or int(lb_uefc.shape[0]) != nworld
-        or int(lb_hinc.shape[0]) != nworld
-        or int(lb_zgd.shape[0]) != nworld
-        or int(lb_grad.shape[0]) != nworld
-        or int(lb_grad.shape[1]) != nv
-        or int(lb_chol.shape[0]) != nworld
-        or int(lb_done.shape[0]) != nworld
-    ):
-        return 0
+        nworld = int(lb_mulm.shape[0])
+        nv = int(lb_mulm.shape[1])
+        if nworld < 64 or not (48 < nv <= 64):
+            return 0
+        if (
+            int(lb_ls.shape[0]) != nworld
+            or int(lb_tcg.shape[0]) != nworld
+            or int(lb_hinc.shape[0]) != nworld
+            or int(lb_chol.shape[0]) not in (nworld, nworld * 32)
+            or int(lb_done.shape[0]) != nworld
+        ):
+            return 0
 
-    nv_ls = _read_scalar_i32(k_ls.kernel_params, int(m_ls["nv_idx"]))
-    opt_iters = _read_scalar_i32(k_done.kernel_params, int(m_done["iters_idx"]))
-    njmax1 = _read_scalar_i32(k_ls.kernel_params, int(m_ls["njmax_idx"]))
-    njmax_u = _read_scalar_i32(k_uefc.kernel_params, int(m_uefc["njmax_idx"]))
-    njmax_mjv = _read_scalar_i32(k_mjv.kernel_params, int(m_mjv["njmax_idx"]))
-    if (
-        nv_ls != nv
-        or opt_iters is None or opt_iters <= 0
-        or njmax1 is None or njmax1 <= 0
-        or njmax1 != njmax_u or njmax1 != njmax_mjv
-    ):
-        return 0
+        nv_ls = _read_scalar_i32(k_ls.kernel_params, int(m_ls["nv_idx"]))
+        nv_c = int(m_tcg["nv_const"])
+        opt_iters = _read_scalar_i32(k_done.kernel_params, int(m_done["iters_idx"]))
+        njmax1 = _read_scalar_i32(k_ls.kernel_params, int(m_ls["njmax_idx"]))
+        njmax2 = _read_scalar_i32(k_tcg.kernel_params, int(m_tcg["njmax_idx"]))
+        if (
+            nv_ls != nv
+            or nv_c != nv
+            or opt_iters is None or opt_iters <= 0
+            or njmax1 is None or njmax1 <= 0 or njmax1 != njmax2
+            or int(m_tcg["st_quad"]) != int(m_hinc["active_value"])
+        ):
+            return 0
 
-    def _rd(kinfo: _KernelNodeInfo, idx: int) -> array_t | None:
-        d = _read_array_desc(kinfo.kernel_params, idx)
-        if d is None or not int(d.data):
-            return None
-        return d
+        d_rowadr_m = _rd(k_mulm, int(m_mulm["rowadr_idx"]))
+        d_entry_m = _rd(k_mulm, int(m_mulm["entry_idx"]))
+        d_M = _rd(k_mulm, int(m_mulm["m_idx"]))
+        d_search0 = _rd(k_mulm, int(m_mulm["vec_idx"]))
+        d_mv0 = _rd(k_mulm, int(m_mulm["res_idx"]))
+        d_done0 = _rd(k_mulm, int(m_mulm["skip_idx"]))
 
-    def _same(a: array_t | None, b: array_t | None, ndim: int) -> bool:
-        return a is not None and b is not None and _array_sig(a, ndim) == _array_sig(b, ndim)
+        d_tol1 = _rd(k_ls, int(m_ls["tol_idx"]))
+        d_ls_tol = _rd(k_ls, int(m_ls["ls_tol_idx"]))
+        d_ne1 = _rd(k_ls, int(m_ls["ne_idx"]))
+        d_nf1 = _rd(k_ls, int(m_ls["nf_idx"]))
+        d_nefc1 = _rd(k_ls, int(m_ls["nefc_idx"]))
+        d_qs1 = _rd(k_ls, int(m_ls["qfrc_smooth_idx"]))
+        d_rownnz = _rd(k_ls, int(m_ls["rownnz_idx"]))
+        d_rowadr = _rd(k_ls, int(m_ls["rowadr_idx"]))
+        d_colind = _rd(k_ls, int(m_ls["colind_idx"]))
+        d_J = _rd(k_ls, int(m_ls["j_idx"]))
+        d_D1 = _rd(k_ls, int(m_ls["d_idx"]))
+        d_floss1 = _rd(k_ls, int(m_ls["floss_idx"]))
+        d_scale1 = _rd(k_ls, int(m_ls["scale_idx"]))
+        d_su_z = _rd(k_ls, int(m_ls["search_unchanged_idx"]))
+        d_ja_in1 = _rd(k_ls, int(m_ls["jaref_in_idx"]))
+        d_ja_out1 = _rd(k_ls, int(m_ls["jaref_out_idx"]))
+        d_search1 = _rd(k_ls, int(m_ls["search_idx"]))
+        d_sdot1 = _rd(k_ls, int(m_ls["sdot_idx"]))
+        d_mv1 = _rd(k_ls, int(m_ls["mv_idx"]))
+        d_jv_in1 = _rd(k_ls, int(m_ls["jv_in_idx"]))
+        d_jv_out1 = _rd(k_ls, int(m_ls["jv_out_idx"]))
+        d_done1 = _rd(k_ls, int(m_ls["done_idx"]))
+        d_qacc = _rd(k_ls, int(m_ls["qacc_idx"]))
+        d_Ma1 = _rd(k_ls, int(m_ls["ma_idx"]))
+        d_ov1 = _rd(k_ls, int(m_ls["overflow_idx"]))
+        d_imp1 = _rd(k_ls, int(m_ls["imp_idx"]))
+        d_alpha1 = _rd(k_ls, int(m_ls["alpha_idx"]))
+        d_lsexh1 = _rd(k_ls, int(m_ls["ls_exh_idx"]))
 
-    # Read descriptors across the 12 body stages
-    d_nefc_mjv = _rd(k_mjv, int(m_mjv["nefc_idx"]))
-    d_rownnz = _rd(k_mjv, int(m_mjv["rownnz_idx"]))
-    d_rowadr = _rd(k_mjv, int(m_mjv["rowadr_idx"]))
-    d_colind = _rd(k_mjv, int(m_mjv["colind_idx"]))
-    d_J = _rd(k_mjv, int(m_mjv["j_idx"]))
-    d_search_mjv = _rd(k_mjv, int(m_mjv["vec_idx"]))
-    d_jv_mjv = _rd(k_mjv, int(m_mjv["out_idx"]))
+        d_qfrc_g = _rd(k_tcg, int(m_tcg["qfrc_constraint_idx"]))
+        d_force = _rd(k_tcg, int(m_tcg["force_idx"]))
+        d_state = _rd(k_tcg, int(m_tcg["state_idx"]))
+        d_qids = _rd(k_tcg, int(m_tcg["qids_idx"]))
+        d_qcnt = _rd(k_tcg, int(m_tcg["qcnt_idx"]))
+        d_scnt = _rd(k_tcg, int(m_tcg["scnt_idx"]))
+        d_grad_g = _rd(k_tcg, int(m_tcg["grad_idx"]))
+        d_gdot_z = _rd(k_tcg, int(m_tcg["grad_dot_idx"]))
+        d_ndec_z = _rd(k_tcg, int(m_tcg["ndec_idx"]))
+        d_gscale = _rd(k_tcg, int(m_tcg["grad_scale_idx"]))
 
-    d_rowadr_m = _rd(k_mulm, int(m_mulm["rowadr_idx"]))
-    d_entry_m = _rd(k_mulm, int(m_mulm["entry_idx"]))
-    d_M = _rd(k_mulm, int(m_mulm["m_idx"]))
-    d_search0 = _rd(k_mulm, int(m_mulm["vec_idx"]))
-    d_mv0 = _rd(k_mulm, int(m_mulm["res_idx"]))
+        d_H3 = _rd(k_hinc, int(m_hinc["h_idx"]))
+        d_H4 = _rd(k_chol, int(m_chol["h_idx"]))
+        d_Hfactor = _rd(k_chol, int(m_chol["hfactor_idx"]))
+        d_grad_c = _rd(k_chol, int(m_chol["grad_idx"]))
+        d_search_c = _rd(k_chol, int(m_chol["search_idx"]))
+        d_sdot_c = _rd(k_chol, int(m_chol["sdot_idx"]))
+        d_ndec_c = _rd(k_chol, int(m_chol["ndec_idx"]))
+        d_done_c = _rd(k_chol, int(m_chol["done_idx"]))
+        d_qcnt_c = _rd(k_chol, int(m_chol["qcnt_idx"]))
+        d_scnt_c = _rd(k_chol, int(m_chol["scnt_idx"])) if int(m_chol.get("skip_noflip", 0)) else d_scnt
 
-    d_tol1 = _rd(k_ls, int(m_ls["tol_idx"]))
-    d_ls_tol = _rd(k_ls, int(m_ls["ls_tol_idx"]))
-    d_ne1 = _rd(k_ls, int(m_ls["ne_idx"]))
-    d_nf1 = _rd(k_ls, int(m_ls["nf_idx"]))
-    d_nefc1 = _rd(k_ls, int(m_ls["nefc_idx"]))
-    d_qs1 = _rd(k_ls, int(m_ls["qfrc_smooth_idx"]))
-    d_D1 = _rd(k_ls, int(m_ls["d_idx"]))
-    d_floss1 = _rd(k_ls, int(m_ls["floss_idx"]))
-    d_scale1 = _rd(k_ls, int(m_ls["scale_idx"]))
-    d_ja_in1 = _rd(k_ls, int(m_ls["jaref_in_idx"]))
-    d_ja_out1 = _rd(k_ls, int(m_ls["jaref_out_idx"]))
-    d_search1 = _rd(k_ls, int(m_ls["search_idx"]))
-    d_sdot1 = _rd(k_ls, int(m_ls["sdot_idx"]))
-    d_mv1 = _rd(k_ls, int(m_ls["mv_idx"]))
-    d_jv_in1 = _rd(k_ls, int(m_ls["jv_in_idx"]))
-    d_done1 = _rd(k_ls, int(m_ls["done_idx"]))
-    d_qacc = _rd(k_ls, int(m_ls["qacc_idx"]))
-    d_Ma1 = _rd(k_ls, int(m_ls["ma_idx"]))
-    d_ov1 = _rd(k_ls, int(m_ls["overflow_idx"]))
-    d_imp1 = _rd(k_ls, int(m_ls["imp_idx"]))
-    d_alpha1 = _rd(k_ls, int(m_ls["alpha_idx"]))
-    d_lsexh1 = _rd(k_ls, int(m_ls["ls_exh_idx"]))
+        d_niter = _rd(k_done, int(m_done["niter_idx"]))
+        d_nsolving = _rd(k_done, int(m_done["nsolving_idx"]))
 
-    d_qcnt_zcc = _rd(k_zcc, int(m_zcc["arr0_idx"]))
-    d_scnt_zcc = _rd(k_zcc, int(m_zcc["arr1_idx"]))
+        req6 = (
+            d_rowadr_m, d_entry_m, d_M, d_search0, d_mv0, d_done0,
+            d_tol1, d_ls_tol, d_ne1, d_nf1, d_nefc1, d_qs1, d_rownnz, d_rowadr, d_colind, d_J,
+            d_D1, d_floss1, d_scale1, d_su_z, d_ja_in1, d_ja_out1, d_search1, d_sdot1, d_mv1,
+            d_jv_in1, d_jv_out1, d_done1, d_qacc, d_Ma1, d_ov1, d_imp1, d_alpha1, d_lsexh1,
+            d_qfrc_g, d_force, d_state, d_qids, d_qcnt, d_scnt, d_grad_g, d_gdot_z, d_ndec_z, d_gscale,
+            d_H3, d_H4, d_Hfactor, d_grad_c, d_search_c, d_sdot_c, d_ndec_c, d_done_c, d_qcnt_c, d_scnt_c,
+            d_niter, d_nsolving,
+        )
+        if any(x is None for x in req6):
+            return 0
+        if not (
+            (_same(d_done0, d_su_z, 1) or _same(d_done0, d_done1, 1))
+            and _same(d_search0, d_search1, 2)
+            and _same(d_mv0, d_mv1, 2)
+            and _same(d_ja_in1, d_ja_out1, 2)
+            and _same(d_jv_in1, d_jv_out1, 2)
+            and _same(_rd(k_tcg, int(m_tcg["ne_idx"])), d_ne1, 1)
+            and _same(_rd(k_tcg, int(m_tcg["nf_idx"])), d_nf1, 1)
+            and _same(_rd(k_tcg, int(m_tcg["nefc_idx"])), d_nefc1, 1)
+            and _same(_rd(k_tcg, int(m_tcg["qfrc_smooth_idx"])), d_qs1, 2)
+            and _same(_rd(k_tcg, int(m_tcg["rownnz_idx"])), d_rownnz, 2)
+            and _same(_rd(k_tcg, int(m_tcg["rowadr_idx"])), d_rowadr, 2)
+            and _same(_rd(k_tcg, int(m_tcg["colind_idx"])), d_colind, 3)
+            and _same(_rd(k_tcg, int(m_tcg["j_idx"])), d_J, 3)
+            and _same(_rd(k_tcg, int(m_tcg["d_idx"])), d_D1, 2)
+            and _same(_rd(k_tcg, int(m_tcg["floss_idx"])), d_floss1, 2)
+            and _same(_rd(k_tcg, int(m_tcg["ma_idx"])), d_Ma1, 2)
+            and _same(_rd(k_tcg, int(m_tcg["jaref_idx"])), d_ja_in1, 2)
+            and _same(_rd(k_tcg, int(m_tcg["ls_exh_idx"])), d_lsexh1, 1)
+            and _same(_rd(k_tcg, int(m_tcg["alpha_idx"])), d_alpha1, 1)
+            and _same(_rd(k_tcg, int(m_tcg["done_idx"])), d_done1, 1)
+            and _same(_rd(k_tcg, int(m_tcg["search_unchanged_idx"])), d_su_z, 1)
+            and _same(_rd(k_hinc, int(m_hinc["rownnz_idx"])), d_rownnz, 2)
+            and _same(_rd(k_hinc, int(m_hinc["rowadr_idx"])), d_rowadr, 2)
+            and _same(_rd(k_hinc, int(m_hinc["colind_idx"])), d_colind, 3)
+            and _same(_rd(k_hinc, int(m_hinc["j_idx"])), d_J, 3)
+            and _same(_rd(k_hinc, int(m_hinc["d_idx"])), d_D1, 2)
+            and _same(_rd(k_hinc, int(m_hinc["state_idx"])), d_state, 2)
+            and _same(_rd(k_hinc, int(m_hinc["qids_idx"])), d_qids, 2)
+            and _same(_rd(k_hinc, int(m_hinc["qcnt_idx"])), d_qcnt, 1)
+            and _same(d_H3, d_H4, 3)
+            and int(d_grad_c.data) == int(d_grad_g.data)
+            and int(d_search_c.data) == int(d_search0.data)
+            and _same(d_sdot_c, d_sdot1, 1)
+            and _same(d_ndec_c, d_ndec_z, 1)
+            and _same(d_done_c, d_done1, 1)
+            and _same(d_qcnt_c, d_qcnt, 1)
+            and _same(d_scnt_c, d_scnt, 1)
+            and _same(_rd(k_done, int(m_done["tol_idx"])), d_tol1, 1)
+            and _same(_rd(k_done, int(m_done["scale_idx"])), d_scale1, 1)
+            and _same(_rd(k_done, int(m_done["grad_dot_idx"])), d_gdot_z, 1)
+            and _same(_rd(k_done, int(m_done["ndec_idx"])), d_ndec_z, 1)
+            and _same(_rd(k_done, int(m_done["imp_idx"])), d_imp1, 1)
+            and _same(_rd(k_done, int(m_done["alpha_idx"])), d_alpha1, 1)
+            and _same(_rd(k_done, int(m_done["done_in_idx"])), d_done1, 1)
+            and _same(_rd(k_done, int(m_done["done_out_idx"])), d_done1, 1)
+            and _same(_rd(k_done, int(m_done["overflow_idx"])), d_ov1, 1)
+        ):
+            return 0
 
-    d_force = _rd(k_uefc, int(m_uefc["force_idx"]))
-    d_state = _rd(k_uefc, int(m_uefc["state_idx"]))
-    d_qids = _rd(k_uefc, int(m_uefc["qids_idx"]))
-    d_qcnt = _rd(k_uefc, int(m_uefc["qcnt_idx"]))
-    d_scnt = _rd(k_uefc, int(m_uefc["scnt_idx"]))
+        st_sat = int(m_tcg["st_sat"])
+        st_quad = int(m_tcg["st_quad"])
+        st_lneg = int(m_tcg["st_lneg"])
+        st_lpos = int(m_tcg["st_lpos"])
+    else:
+        # Map the 12 core body kernels by role; for 13..17 kernels allow 1..5 private-scratch
+        # sparse-tile Cholesky preprocessing helpers between (h_incremental, grad_2d) and cholesky_sparse_tiles.
+        is_sparse_tiles = len(body_kernels) > 12
+        chol_role = "cholesky_sparse_tiles" if is_sparse_tiles else "chol_loop"
+        role_names = (
+            "mul_jac_vec_sparse_noncompact",
+            "mul_m_sparse",
+            "linesearch_iter",
+            "zero_change_counters",
+            "update_efc_pyramidal",
+            "h_incremental",
+            "zero_2d",
+            "force_scatter_lds",
+            "zero_grad_dot",
+            "grad_2d",
+            chol_role,
+            "solve_done",
+        )
+        by_role: dict[str, tuple[_KernelNodeInfo, dict[str, Any]]] = {}
+        helper_kernels: list[_KernelNodeInfo] = []
+        for ki in body_kernels.values():
+            matched = None
+            for rname in role_names:
+                rm = _role_meta(ki, rname)
+                if rm is not None:
+                    matched = (rname, rm)
+                    break
+            if matched is None:
+                if is_sparse_tiles:
+                    helper_kernels.append(ki)
+                    continue
+                return 0
+            if matched[0] in by_role:
+                return 0
+            by_role[matched[0]] = (ki, matched[1])
+        if len(by_role) != 12:
+            return 0
+        if is_sparse_tiles and not (1 <= len(helper_kernels) <= 5):
+            return 0
 
-    d_H3 = _rd(k_hinc, int(m_hinc["h_idx"]))
-    d_qfrc_z = _rd(k_zero, int(m_zero["out_idx"]))
-    d_qfrc_f = _rd(k_fscat, int(m_fscat["out_idx"]))
+        k_mjv, m_mjv = by_role["mul_jac_vec_sparse_noncompact"]
+        k_mulm, m_mulm = by_role["mul_m_sparse"]
+        k_ls, m_ls_outer = by_role["linesearch_iter"]
+        k_zcc, m_zcc = by_role["zero_change_counters"]
+        k_uefc, m_uefc = by_role["update_efc_pyramidal"]
+        k_hinc, m_hinc_outer = by_role["h_incremental"]
+        k_zero, m_zero = by_role["zero_2d"]
+        k_fscat, m_fscat = by_role["force_scatter_lds"]
+        k_zgd, m_zgd = by_role["zero_grad_dot"]
+        k_grad, m_grad = by_role["grad_2d"]
+        k_chol, m_chol = by_role[chol_role]
+        k_done, m_done = by_role["solve_done"]
 
-    d_gdot_z = _rd(k_zgd, int(m_zgd["grad_dot_idx"]))
-    d_ndec_z = _rd(k_zgd, int(m_zgd["ndec_idx"]))
-    d_gscale = _rd(k_zgd, int(m_zgd["scale_idx"]))
-    d_su_z = _rd(k_zgd, int(m_zgd["unchanged_idx"]))
+        if is_sparse_tiles and int(m_chol.get("is_skip", 0)) != 1:
+            return 0
 
-    d_grad_g = _rd(k_grad, int(m_grad["grad_idx"]))
-    d_qfrc_g = _rd(k_grad, int(m_grad["qfrc_idx"]))
+        m_ls = m_ls_outer.get("persistent")
+        m_hinc = m_hinc_outer.get("persistent")
+        if not isinstance(m_ls, dict) or not isinstance(m_hinc, dict):
+            return 0
+        if m_ls.get("fuse_jv") or not m_ls.get("incremental") or m_ls.get("is_elliptic"):
+            return 0
+        if int(m_mjv.get("aref_idx", -1)) >= 0:
+            return 0
+        if not m_zgd.get("stable_fast") or not m_grad.get("stable_fast"):
+            return 0
 
-    d_H4 = _rd(k_chol, int(m_chol["a_idx"]))
-    d_Hfactor = _rd(k_chol, int(m_chol["u_idx"]))
-    d_grad_c = _rd(k_chol, int(m_chol["b_idx"]))
-    d_search_c = _rd(k_chol, int(m_chol["r_idx"]))
+        n_mjv, n_mulm, n_ls, n_zcc = k_mjv.node, k_mulm.node, k_ls.node, k_zcc.node
+        n_uefc, n_hinc, n_zero, n_fscat = k_uefc.node, k_hinc.node, k_zero.node, k_fscat.node
+        n_zgd, n_grad, n_chol, n_done = k_zgd.node, k_grad.node, k_chol.node, k_done.node
 
-    d_niter = _rd(k_done, int(m_done["niter_idx"]))
-    d_nsolving = _rd(k_done, int(m_done["nsolving_idx"]))
+        # Allow mjv/mulm in parallel or sequential before ls; h_incremental parallel or sequential with zero->fscat->zgd->grad.
+        prefix_par = (
+            not krev[n_mjv]
+            and not krev[n_mulm]
+            and krev[n_ls] == {n_mjv, n_mulm}
+            and kfwd[n_mulm] == {n_ls}
+            and kfwd[n_mjv].issubset({n_ls, n_hinc})
+            and n_ls in kfwd[n_mjv]
+        )
+        prefix_seq = (
+            (not krev[n_mjv] and kfwd[n_mjv] == {n_mulm} and krev[n_mulm] == {n_mjv} and kfwd[n_mulm] == {n_ls} and krev[n_ls] == {n_mulm})
+            or (not krev[n_mulm] and kfwd[n_mulm] == {n_mjv} and krev[n_mjv] == {n_mulm} and kfwd[n_mjv] == {n_ls} and krev[n_ls] == {n_mjv})
+        )
+        if not (prefix_par or prefix_seq):
+            return 0
+        if not is_sparse_tiles:
+            mid_par = (
+                kfwd[n_uefc] == {n_hinc, n_zero}
+                and krev[n_hinc].issubset({n_uefc, n_mjv})
+                and n_uefc in krev[n_hinc]
+                and kfwd[n_hinc] == {n_chol}
+                and krev[n_zero] == {n_uefc}
+                and kfwd[n_zero] == {n_fscat}
+                and krev[n_fscat] == {n_zero}
+                and kfwd[n_fscat] == {n_zgd}
+                and krev[n_zgd] == {n_fscat}
+                and kfwd[n_zgd] == {n_grad}
+                and krev[n_grad] == {n_zgd}
+                and kfwd[n_grad] == {n_chol}
+                and krev[n_chol] == {n_hinc, n_grad}
+            )
+            mid_seq_hfirst = (
+                kfwd[n_uefc] == {n_hinc}
+                and krev[n_hinc].issubset({n_uefc, n_mjv})
+                and n_uefc in krev[n_hinc]
+                and kfwd[n_hinc] == {n_zero}
+                and krev[n_zero] == {n_hinc}
+                and kfwd[n_zero] == {n_fscat}
+                and krev[n_fscat] == {n_zero}
+                and kfwd[n_fscat] == {n_zgd}
+                and krev[n_zgd] == {n_fscat}
+                and kfwd[n_zgd] == {n_grad}
+                and krev[n_grad] == {n_zgd}
+                and kfwd[n_grad] == {n_chol}
+                and krev[n_chol] == {n_grad}
+            )
+            mid_seq_gfirst = (
+                kfwd[n_uefc] == {n_zero}
+                and krev[n_zero] == {n_uefc}
+                and kfwd[n_zero] == {n_fscat}
+                and krev[n_fscat] == {n_zero}
+                and kfwd[n_fscat] == {n_zgd}
+                and krev[n_zgd] == {n_fscat}
+                and kfwd[n_zgd] == {n_grad}
+                and krev[n_grad] == {n_zgd}
+                and kfwd[n_grad] == {n_hinc}
+                and krev[n_hinc].issubset({n_grad, n_mjv})
+                and n_grad in krev[n_hinc]
+                and kfwd[n_hinc] == {n_chol}
+                and krev[n_chol] == {n_hinc}
+            )
+            if (
+                kfwd[n_ls] != {n_zcc}
+                or krev[n_zcc] != {n_ls}
+                or kfwd[n_zcc] != {n_uefc}
+                or krev[n_uefc] != {n_zcc}
+                or not (mid_par or mid_seq_hfirst or mid_seq_gfirst)
+                or kfwd[n_chol] != {n_done}
+                or krev[n_done] != {n_chol}
+                or kfwd[n_done]
+            ):
+                return 0
+        else:
+            helper_set = {kh.node for kh in helper_kernels}
+            if (
+                kfwd[n_ls] != {n_zcc}
+                or krev[n_zcc] != {n_ls}
+                or kfwd[n_zcc] != {n_uefc}
+                or krev[n_uefc] != {n_zcc}
+                or kfwd[n_chol] != {n_done}
+                or krev[n_done] != {n_chol}
+                or kfwd[n_done]
+            ):
+                return 0
+            # Verify all helper_kernels sit strictly after {n_uefc} and before {n_chol}
+            # and that {n_hinc, n_zero, n_fscat, n_zgd, n_grad} also sit between n_uefc and n_chol.
+            post_uefc = set()
+            q_pu = deque(kfwd[n_uefc])
+            while q_pu:
+                cn = q_pu.popleft()
+                if cn in post_uefc:
+                    continue
+                post_uefc.add(cn)
+                for nxt in kfwd[cn]:
+                    if nxt not in post_uefc:
+                        q_pu.append(nxt)
+            if not ({n_hinc, n_zero, n_fscat, n_zgd, n_grad, n_chol, n_done} | helper_set).issubset(post_uefc):
+                return 0
+            pre_chol = set()
+            q_pc = deque(krev[n_chol])
+            while q_pc:
+                cn = q_pc.popleft()
+                if cn in pre_chol:
+                    continue
+                pre_chol.add(cn)
+                for prv in krev[cn]:
+                    if prv not in pre_chol:
+                        q_pc.append(prv)
+            if not ({n_hinc, n_zero, n_fscat, n_zgd, n_grad} | helper_set).issubset(pre_chol):
+                return 0
 
-    req = (
-        d_nefc_mjv, d_rownnz, d_rowadr, d_colind, d_J, d_search_mjv, d_jv_mjv,
-        d_rowadr_m, d_entry_m, d_M, d_search0, d_mv0,
-        d_tol1, d_ls_tol, d_ne1, d_nf1, d_nefc1, d_qs1, d_D1, d_floss1, d_scale1,
-        d_ja_in1, d_ja_out1, d_search1, d_sdot1, d_mv1, d_jv_in1, d_done1,
-        d_qacc, d_Ma1, d_ov1, d_imp1, d_alpha1, d_lsexh1,
-        d_qcnt_zcc, d_scnt_zcc, d_force, d_state, d_qids, d_qcnt, d_scnt,
-        d_H3, d_qfrc_z, d_qfrc_f, d_gdot_z, d_ndec_z, d_gscale, d_su_z,
-        d_grad_g, d_qfrc_g, d_H4, d_Hfactor, d_grad_c, d_search_c, d_niter, d_nsolving,
-    )
-    if any(x is None for x in req):
-        return 0
+        lb_mulm = _read_launch_bounds(k_mulm.kernel_params, 2)
+        lb_ls = _read_launch_bounds(k_ls.kernel_params, 2)
+        lb_uefc = _read_launch_bounds(k_uefc.kernel_params, 2)
+        lb_hinc = _read_launch_bounds(k_hinc.kernel_params, 3)
+        lb_zgd = _read_launch_bounds(k_zgd.kernel_params, 1)
+        lb_grad = _read_launch_bounds(k_grad.kernel_params, 2)
+        lb_chol = _read_launch_bounds(k_chol.kernel_params, 1)
+        lb_done = _read_launch_bounds(k_done.kernel_params, 1)
+        if any(lb is None for lb in (lb_mulm, lb_ls, lb_uefc, lb_hinc, lb_zgd, lb_grad, lb_chol, lb_done)):
+            return 0
 
-    # Cross-check buffer identity across stages
-    if not (
-        _same(d_nefc_mjv, d_nefc1, 1)
-        and _same(d_search_mjv, d_search0, 2)
-        and _same(d_search0, d_search1, 2)
-        and _same(d_mv0, d_mv1, 2)
-        and _same(d_jv_mjv, d_jv_in1, 2)
-        and _same(d_ja_in1, d_ja_out1, 2)
-        and _same(d_qcnt, d_qcnt_zcc, 1)
-        and _same(d_scnt, d_scnt_zcc, 1)
-        and _same(d_qfrc_z, d_qfrc_f, 2)
-        and _same(d_qfrc_z, d_qfrc_g, 2)
-        and _same(_rd(k_uefc, int(m_uefc["jaref_idx"])), d_ja_in1, 2)
-        and _same(_rd(k_uefc, int(m_uefc["d_idx"])), d_D1, 2)
-        and _same(_rd(k_uefc, int(m_uefc["floss_idx"])), d_floss1, 2)
-        and _same(_rd(k_uefc, int(m_uefc["done_idx"])), d_done1, 1)
-        and _same(_rd(k_uefc, int(m_uefc["ls_exh_idx"])), d_lsexh1, 1)
-        and _same(_rd(k_hinc, int(m_hinc["rownnz_idx"])), d_rownnz, 2)
-        and _same(_rd(k_hinc, int(m_hinc["rowadr_idx"])), d_rowadr, 2)
-        and _same(_rd(k_hinc, int(m_hinc["colind_idx"])), d_colind, 3)
-        and _same(_rd(k_hinc, int(m_hinc["j_idx"])), d_J, 3)
-        and _same(_rd(k_hinc, int(m_hinc["d_idx"])), d_D1, 2)
-        and _same(_rd(k_hinc, int(m_hinc["state_idx"])), d_state, 2)
-        and _same(_rd(k_hinc, int(m_hinc["qids_idx"])), d_qids, 2)
-        and _same(_rd(k_hinc, int(m_hinc["qcnt_idx"])), d_qcnt, 1)
-        and _same(d_H3, d_H4, 3)
-        and int(d_grad_c.data) == int(d_grad_g.data)
-        and int(d_search_c.data) == int(d_search0.data)
-        and _same(_rd(k_grad, int(m_grad["smooth_idx"])), d_qs1, 2)
-        and _same(_rd(k_grad, int(m_grad["ma_idx"])), d_Ma1, 2)
-        and _same(_rd(k_grad, int(m_grad["done_idx"])), d_done1, 1)
-        and _same(_rd(k_grad, int(m_grad["grad_dot_idx"])), d_gdot_z, 1)
-        and _same(_rd(k_zgd, int(m_zgd["done_idx"])), d_done1, 1)
-        and _same(_rd(k_zgd, int(m_zgd["alpha_idx"])), d_alpha1, 1)
-        and _same(_rd(k_done, int(m_done["tol_idx"])), d_tol1, 1)
-        and _same(_rd(k_done, int(m_done["scale_idx"])), d_scale1, 1)
-        and _same(_rd(k_done, int(m_done["grad_dot_idx"])), d_gdot_z, 1)
-        and _same(_rd(k_done, int(m_done["ndec_idx"])), d_ndec_z, 1)
-        and _same(_rd(k_done, int(m_done["imp_idx"])), d_imp1, 1)
-        and _same(_rd(k_done, int(m_done["alpha_idx"])), d_alpha1, 1)
-        and _same(_rd(k_done, int(m_done["done_in_idx"])), d_done1, 1)
-        and _same(_rd(k_done, int(m_done["done_out_idx"])), d_done1, 1)
-        and _same(_rd(k_done, int(m_done["overflow_idx"])), d_ov1, 1)
-    ):
-        return 0
+        nworld = int(lb_mulm.shape[0])
+        nv = int(lb_mulm.shape[1])
+        if nworld < 64 or not (48 < nv <= 128):
+            return 0
+        if (
+            int(lb_ls.shape[0]) != nworld
+            or int(lb_uefc.shape[0]) != nworld
+            or int(lb_hinc.shape[0]) != nworld
+            or int(lb_zgd.shape[0]) != nworld
+            or int(lb_grad.shape[0]) != nworld
+            or int(lb_grad.shape[1]) != nv
+            or int(lb_chol.shape[0]) not in (nworld, nworld * 32)
+            or int(lb_done.shape[0]) != nworld
+        ):
+            return 0
+
+        nv_ls = _read_scalar_i32(k_ls.kernel_params, int(m_ls["nv_idx"]))
+        opt_iters = _read_scalar_i32(k_done.kernel_params, int(m_done["iters_idx"]))
+        njmax1 = _read_scalar_i32(k_ls.kernel_params, int(m_ls["njmax_idx"]))
+        njmax_u = _read_scalar_i32(k_uefc.kernel_params, int(m_uefc["njmax_idx"]))
+        njmax_mjv = _read_scalar_i32(k_mjv.kernel_params, int(m_mjv["njmax_idx"]))
+        if (
+            nv_ls != nv
+            or opt_iters is None or opt_iters <= 0
+            or njmax1 is None or njmax1 <= 0
+            or njmax1 != njmax_u or njmax1 != njmax_mjv
+        ):
+            return 0
+
+        # Read descriptors across the 12 body stages
+        d_nefc_mjv = _rd(k_mjv, int(m_mjv["nefc_idx"]))
+        d_rownnz = _rd(k_mjv, int(m_mjv["rownnz_idx"]))
+        d_rowadr = _rd(k_mjv, int(m_mjv["rowadr_idx"]))
+        d_colind = _rd(k_mjv, int(m_mjv["colind_idx"]))
+        d_J = _rd(k_mjv, int(m_mjv["j_idx"]))
+        d_search_mjv = _rd(k_mjv, int(m_mjv["vec_idx"]))
+        d_jv_mjv = _rd(k_mjv, int(m_mjv["out_idx"]))
+
+        d_rowadr_m = _rd(k_mulm, int(m_mulm["rowadr_idx"]))
+        d_entry_m = _rd(k_mulm, int(m_mulm["entry_idx"]))
+        d_M = _rd(k_mulm, int(m_mulm["m_idx"]))
+        d_search0 = _rd(k_mulm, int(m_mulm["vec_idx"]))
+        d_mv0 = _rd(k_mulm, int(m_mulm["res_idx"]))
+
+        d_tol1 = _rd(k_ls, int(m_ls["tol_idx"]))
+        d_ls_tol = _rd(k_ls, int(m_ls["ls_tol_idx"]))
+        d_ne1 = _rd(k_ls, int(m_ls["ne_idx"]))
+        d_nf1 = _rd(k_ls, int(m_ls["nf_idx"]))
+        d_nefc1 = _rd(k_ls, int(m_ls["nefc_idx"]))
+        d_qs1 = _rd(k_ls, int(m_ls["qfrc_smooth_idx"]))
+        d_D1 = _rd(k_ls, int(m_ls["d_idx"]))
+        d_floss1 = _rd(k_ls, int(m_ls["floss_idx"]))
+        d_scale1 = _rd(k_ls, int(m_ls["scale_idx"]))
+        d_ja_in1 = _rd(k_ls, int(m_ls["jaref_in_idx"]))
+        d_ja_out1 = _rd(k_ls, int(m_ls["jaref_out_idx"]))
+        d_search1 = _rd(k_ls, int(m_ls["search_idx"]))
+        d_sdot1 = _rd(k_ls, int(m_ls["sdot_idx"]))
+        d_mv1 = _rd(k_ls, int(m_ls["mv_idx"]))
+        d_jv_in1 = _rd(k_ls, int(m_ls["jv_in_idx"]))
+        d_done1 = _rd(k_ls, int(m_ls["done_idx"]))
+        d_qacc = _rd(k_ls, int(m_ls["qacc_idx"]))
+        d_Ma1 = _rd(k_ls, int(m_ls["ma_idx"]))
+        d_ov1 = _rd(k_ls, int(m_ls["overflow_idx"]))
+        d_imp1 = _rd(k_ls, int(m_ls["imp_idx"]))
+        d_alpha1 = _rd(k_ls, int(m_ls["alpha_idx"]))
+        d_lsexh1 = _rd(k_ls, int(m_ls["ls_exh_idx"]))
+
+        d_qcnt_zcc = _rd(k_zcc, int(m_zcc["arr0_idx"]))
+        d_scnt_zcc = _rd(k_zcc, int(m_zcc["arr1_idx"]))
+
+        d_force = _rd(k_uefc, int(m_uefc["force_idx"]))
+        d_state = _rd(k_uefc, int(m_uefc["state_idx"]))
+        d_qids = _rd(k_uefc, int(m_uefc["qids_idx"]))
+        d_qcnt = _rd(k_uefc, int(m_uefc["qcnt_idx"]))
+        d_scnt = _rd(k_uefc, int(m_uefc["scnt_idx"]))
+
+        d_H3 = _rd(k_hinc, int(m_hinc["h_idx"]))
+        d_qfrc_z = _rd(k_zero, int(m_zero["out_idx"]))
+        d_qfrc_f = _rd(k_fscat, int(m_fscat["out_idx"]))
+
+        d_gdot_z = _rd(k_zgd, int(m_zgd["grad_dot_idx"]))
+        d_ndec_z = _rd(k_zgd, int(m_zgd["ndec_idx"]))
+        d_gscale = _rd(k_zgd, int(m_zgd["scale_idx"]))
+        d_su_z = _rd(k_zgd, int(m_zgd["unchanged_idx"]))
+
+        d_grad_g = _rd(k_grad, int(m_grad["grad_idx"]))
+        d_qfrc_g = _rd(k_grad, int(m_grad["qfrc_idx"]))
+
+        if is_sparse_tiles:
+            d_H4 = _rd(k_chol, int(m_chol["h_idx"]))
+            d_Hfactor = _rd(k_chol, int(m_chol["hfactor_idx"]))
+            d_grad_c = _rd(k_chol, int(m_chol["grad_idx"]))
+            d_search_c = _rd(k_chol, int(m_chol["search_idx"]))
+            d_rm_c = _rd(k_chol, int(m_chol["row_mask_idx"]))
+            d_cm_c = _rd(k_chol, int(m_chol["col_mask_idx"]))
+            d_td_c = _rd(k_chol, int(m_chol["tile_diag_idx"]))
+            d_rw_c = _rd(k_chol, int(m_chol["rhs_work_idx"]))
+            if any(x is None for x in (d_H4, d_Hfactor, d_grad_c, d_search_c, d_rm_c, d_cm_c, d_td_c, d_rw_c)):
+                return 0
+            assert d_Hfactor and d_rm_c and d_cm_c and d_td_c and d_rw_c
+            priv_ptrs = {int(d_rm_c.data), int(d_cm_c.data), int(d_td_c.data), int(d_rw_c.data), int(d_Hfactor.data)}
+            for kh in helper_kernels:
+                sth = _role_meta(kh, "sparse_tile_helper")
+                if sth is not None:
+                    w_list = sth["writes"]
+                else:
+                    rw_h = _RW_REGISTRY.get(kh.func)
+                    w_list = rw_h[1] if (rw_h is not None and rw_h[1]) else ()
+                if not w_list:
+                    return 0
+                for widx in w_list:
+                    dw = _rd(kh, int(widx))
+                    if dw is None or int(dw.data) not in priv_ptrs:
+                        return 0
+        else:
+            d_H4 = _rd(k_chol, int(m_chol["a_idx"]))
+            d_Hfactor = _rd(k_chol, int(m_chol["u_idx"]))
+            d_grad_c = _rd(k_chol, int(m_chol["b_idx"]))
+            d_search_c = _rd(k_chol, int(m_chol["r_idx"]))
+
+        d_niter = _rd(k_done, int(m_done["niter_idx"]))
+        d_nsolving = _rd(k_done, int(m_done["nsolving_idx"]))
+
+        req = (
+            d_nefc_mjv, d_rownnz, d_rowadr, d_colind, d_J, d_search_mjv, d_jv_mjv,
+            d_rowadr_m, d_entry_m, d_M, d_search0, d_mv0,
+            d_tol1, d_ls_tol, d_ne1, d_nf1, d_nefc1, d_qs1, d_D1, d_floss1, d_scale1,
+            d_ja_in1, d_ja_out1, d_search1, d_sdot1, d_mv1, d_jv_in1, d_done1,
+            d_qacc, d_Ma1, d_ov1, d_imp1, d_alpha1, d_lsexh1,
+            d_qcnt_zcc, d_scnt_zcc, d_force, d_state, d_qids, d_qcnt, d_scnt,
+            d_H3, d_qfrc_z, d_qfrc_f, d_gdot_z, d_ndec_z, d_gscale, d_su_z,
+            d_grad_g, d_qfrc_g, d_H4, d_Hfactor, d_grad_c, d_search_c, d_niter, d_nsolving,
+        )
+        if any(x is None for x in req):
+            return 0
+
+        # Cross-check buffer identity across stages
+        if not (
+            _same(d_nefc_mjv, d_nefc1, 1)
+            and _same(d_search_mjv, d_search0, 2)
+            and _same(d_search0, d_search1, 2)
+            and _same(d_mv0, d_mv1, 2)
+            and _same(d_jv_mjv, d_jv_in1, 2)
+            and _same(d_ja_in1, d_ja_out1, 2)
+            and _same(d_qcnt, d_qcnt_zcc, 1)
+            and _same(d_scnt, d_scnt_zcc, 1)
+            and _same(d_qfrc_z, d_qfrc_f, 2)
+            and _same(d_qfrc_z, d_qfrc_g, 2)
+            and _same(_rd(k_uefc, int(m_uefc["jaref_idx"])), d_ja_in1, 2)
+            and _same(_rd(k_uefc, int(m_uefc["d_idx"])), d_D1, 2)
+            and _same(_rd(k_uefc, int(m_uefc["floss_idx"])), d_floss1, 2)
+            and _same(_rd(k_uefc, int(m_uefc["done_idx"])), d_done1, 1)
+            and _same(_rd(k_uefc, int(m_uefc["ls_exh_idx"])), d_lsexh1, 1)
+            and _same(_rd(k_hinc, int(m_hinc["rownnz_idx"])), d_rownnz, 2)
+            and _same(_rd(k_hinc, int(m_hinc["rowadr_idx"])), d_rowadr, 2)
+            and _same(_rd(k_hinc, int(m_hinc["colind_idx"])), d_colind, 3)
+            and _same(_rd(k_hinc, int(m_hinc["j_idx"])), d_J, 3)
+            and _same(_rd(k_hinc, int(m_hinc["d_idx"])), d_D1, 2)
+            and _same(_rd(k_hinc, int(m_hinc["state_idx"])), d_state, 2)
+            and _same(_rd(k_hinc, int(m_hinc["qids_idx"])), d_qids, 2)
+            and _same(_rd(k_hinc, int(m_hinc["qcnt_idx"])), d_qcnt, 1)
+            and _same(d_H3, d_H4, 3)
+            and int(d_grad_c.data) == int(d_grad_g.data)
+            and int(d_search_c.data) == int(d_search0.data)
+            and _same(_rd(k_grad, int(m_grad["smooth_idx"])), d_qs1, 2)
+            and _same(_rd(k_grad, int(m_grad["ma_idx"])), d_Ma1, 2)
+            and _same(_rd(k_grad, int(m_grad["done_idx"])), d_done1, 1)
+            and _same(_rd(k_grad, int(m_grad["grad_dot_idx"])), d_gdot_z, 1)
+            and _same(_rd(k_zgd, int(m_zgd["done_idx"])), d_done1, 1)
+            and _same(_rd(k_zgd, int(m_zgd["alpha_idx"])), d_alpha1, 1)
+            and _same(_rd(k_done, int(m_done["tol_idx"])), d_tol1, 1)
+            and _same(_rd(k_done, int(m_done["scale_idx"])), d_scale1, 1)
+            and _same(_rd(k_done, int(m_done["grad_dot_idx"])), d_gdot_z, 1)
+            and _same(_rd(k_done, int(m_done["ndec_idx"])), d_ndec_z, 1)
+            and _same(_rd(k_done, int(m_done["imp_idx"])), d_imp1, 1)
+            and _same(_rd(k_done, int(m_done["alpha_idx"])), d_alpha1, 1)
+            and _same(_rd(k_done, int(m_done["done_in_idx"])), d_done1, 1)
+            and _same(_rd(k_done, int(m_done["done_out_idx"])), d_done1, 1)
+            and _same(_rd(k_done, int(m_done["overflow_idx"])), d_ov1, 1)
+        ):
+            return 0
+
+        st_sat = int(m_uefc["STATE_SATISFIED"])
+        st_quad = int(m_uefc["STATE_QUADRATIC"])
+        st_lneg = int(m_uefc["STATE_LINEARNEG"])
+        st_lpos = int(m_uefc["STATE_LINEARPOS"])
 
     # Contiguous innermost-stride checks
     if int(d_rowadr_m.strides[0]) != 4 or int(d_entry_m.strides[0]) != 8:
@@ -8788,7 +10646,7 @@ def _plan_pass14_sparse_pyramidal_multiwave(
         return 0
     if int(d_Hfactor.strides[2]) != 4 or (int(d_Hfactor.strides[1]) & 3) != 0 or (int(d_Hfactor.strides[0]) & 3) != 0:
         return 0
-    if int(d_H4.shape[1]) <= 0 or int(d_H4.shape[1]) > 96 or (int(d_H4.shape[1]) & 15) != 0 or int(d_H4.shape[1]) != int(d_H4.shape[2]):
+    if int(d_H4.shape[1]) <= 0 or int(d_H4.shape[1]) > 128 or (int(d_H4.shape[1]) & 15) != 0 or int(d_H4.shape[1]) != int(d_H4.shape[2]):
         return 0
     if int(d_tol1.shape[0]) <= 0 or int(d_ls_tol.shape[0]) <= 0:
         return 0
@@ -8830,27 +10688,77 @@ def _plan_pass14_sparse_pyramidal_multiwave(
                 if prv in p_kernels:
                     ki_p = p_kernels[prv]
                     if not rev_k and ki_p.meta is None and ki_p.grid == (1, 1, 1) and fill_nsolving_node == 0:
-                        p0 = _read_param_ptr(ki_p.kernel_params, 0)
-                        p1 = _read_param_ptr(ki_p.kernel_params, 1)
-                        p2 = _read_param_ptr(ki_p.kernel_params, 2)
-                        if (
-                            p0 and p1 and p2
-                            and int(ctypes.c_uint64.from_address(p0).value) == nsolving_ptr
-                            and int(ctypes.c_int32.from_address(p1).value) == nworld
-                            and int(ctypes.c_uint64.from_address(p2).value) == 1
-                        ):
+                        if _get_memops_fill32_span(ki_p) == (nsolving_ptr, 4, nworld):
                             fill_nsolving_node = prv
                             cur_p = prv
                             continue
                         break
                     rev_k.append(ki_p)
                     cur_p = prv
-                    if len(rev_k) == 10:
+                    if len(rev_k) == 15:
                         break
                     continue
                 break
-            if len(rev_k) == 10:
-                ik = list(reversed(rev_k))
+            # Check for 10-kernel init chain (blocked) or 11..15-kernel init chain (sparse tiles).
+            init_cand: list[_KernelNodeInfo] | None = None
+            im9 = None
+            im9_h_key, im9_r_key = "a_idx", "r_idx"
+            if len(rev_k) >= 10:
+                ik10 = list(reversed(rev_k[:10]))
+                t_im9 = _role_meta(ik10[9], "chol_initial")
+                if t_im9 is not None:
+                    init_cand = ik10
+                    im9 = t_im9
+                    im9_h_key, im9_r_key = "a_idx", "r_idx"
+                else:
+                    t_cb = _role_meta(ik10[9], "cholesky_blocked_compact")
+                    if t_cb is not None and int(t_cb.get("ncdof_idx", -1)) < 0:
+                        init_cand = ik10
+                        im9 = t_cb
+                        im9_h_key, im9_r_key = "h_idx", "search_idx"
+            if init_cand is None and len(rev_k) >= 11:
+                t_st = _role_meta(rev_k[0], "cholesky_sparse_tiles")
+                if t_st is not None and int(t_st.get("is_skip", 1)) == 0:
+                    d_rm_i = _rd(rev_k[0], int(t_st["row_mask_idx"]))
+                    d_cm_i = _rd(rev_k[0], int(t_st["col_mask_idx"]))
+                    d_td_i = _rd(rev_k[0], int(t_st["tile_diag_idx"]))
+                    d_rw_i = _rd(rev_k[0], int(t_st["rhs_work_idx"]))
+                    d_hf_i = _rd(rev_k[0], int(t_st["hfactor_idx"]))
+                    if all(x is not None for x in (d_rm_i, d_cm_i, d_td_i, d_rw_i, d_hf_i)):
+                        assert d_rm_i and d_cm_i and d_td_i and d_rw_i and d_hf_i
+                        init_priv = {int(d_rm_i.data), int(d_cm_i.data), int(d_td_i.data), int(d_rw_i.data), int(d_hf_i.data)}
+                        for n_help in range(1, min(6, len(rev_k) - 9)):
+                            k_len = 10 + n_help
+                            if len(rev_k) < k_len:
+                                break
+                            ik_try = list(reversed(rev_k[:k_len]))
+                            if _role_meta(ik_try[8], "h_gram") is None:
+                                continue
+                            ok_helpers = True
+                            for kh in ik_try[9:-1]:
+                                sth = _role_meta(kh, "sparse_tile_helper")
+                                if sth is not None:
+                                    w_list = sth["writes"]
+                                else:
+                                    rw_h = _RW_REGISTRY.get(kh.func)
+                                    w_list = rw_h[1] if (rw_h is not None and rw_h[1]) else ()
+                                if not w_list:
+                                    ok_helpers = False
+                                    break
+                                for widx in w_list:
+                                    dw = _rd(kh, int(widx))
+                                    if dw is None or int(dw.data) not in init_priv:
+                                        ok_helpers = False
+                                        break
+                                if not ok_helpers:
+                                    break
+                            if ok_helpers:
+                                init_cand = ik_try
+                                im9 = t_st
+                                im9_h_key, im9_r_key = "h_idx", "search_idx"
+                                break
+            if init_cand is not None and im9 is not None:
+                ik = init_cand
                 im0 = _role_meta(ik[0], "mul_jac_vec_sparse_noncompact")
                 im1 = _role_meta(ik[1], "mul_m_sparse")
                 im2 = _role_meta(ik[2], "update_efc_pyramidal_init")
@@ -8860,36 +10768,36 @@ def _plan_pass14_sparse_pyramidal_multiwave(
                 im6 = _role_meta(ik[6], "grad_2d")
                 im7 = _role_meta(ik[7], "h_seed")
                 im8 = _role_meta(ik[8], "h_gram")
-                im9 = _role_meta(ik[9], "chol_initial")
                 if all(x is not None for x in (im0, im1, im2, im3, im4, im5, im6, im7, im8, im9)):
                     assert im0 and im1 and im2 and im3 and im4 and im5 and im6 and im7 and im8 and im9
                     if int(im0.get("aref_idx", -1)) >= 0:
                         # Verify skip of ik[0] is provably zeroed by preceding hipMemset(0)
-                        ms_node = 0
+                        ms_spans = None
                         cp2 = ik[0].node
                         for _ in range(4):
                             ps2 = p_rev.get(cp2, ())
                             if len(ps2) != 1:
                                 break
                             pn2 = ps2[0]
-                            nt2 = int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(pn2)))
-                            if nt2 == _NODE_TYPE_MEMSET:
-                                ms_node = pn2
+                            z_sp = _get_zero_node_spans(core, pn2)
+                            if z_sp is not None:
+                                ms_spans = z_sp
                                 break
+                            nt2 = int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(pn2)))
                             if nt2 in (_NODE_TYPE_EVENT_RECORD, _NODE_TYPE_EMPTY):
                                 cp2 = pn2
                                 continue
                             break
-                        ms_info = _get_hip_memset_node_info(ms_node) if ms_node else None
                         d_skip0 = _rd(ik[0], int(im0["skip_idx"]))
                         d_ar0 = _rd(ik[0], int(im0["aref_idx"]))
                         if (
-                            ms_info is not None
+                            ms_spans is not None
                             and d_skip0 is not None
                             and d_ar0 is not None
-                            and ms_info[2] == 0
-                            and ms_info[0] <= int(d_skip0.data)
-                            and ms_info[0] + ms_info[1] >= int(d_skip0.data) + int(d_skip0.shape[0])
+                            and any(
+                                zp <= int(d_skip0.data) and zp + zn >= int(d_skip0.data) + int(d_skip0.shape[0])
+                                for zp, zn in ms_spans
+                            )
                             and int(d_ar0.strides[1]) == 4
                             and (int(d_ar0.strides[0]) & 3) == 0
                             and _same(_rd(ik[0], int(im0["vec_idx"])), d_qacc, 2)
@@ -8906,9 +10814,9 @@ def _plan_pass14_sparse_pyramidal_multiwave(
                             and _same(_rd(ik[6], int(im6["grad_idx"])), d_grad_g, 2)
                             and _same(_rd(ik[7], int(im7["h_idx"])), d_H4, 3)
                             and _same(_rd(ik[8], int(im8["h_idx"])), d_H4, 3)
-                            and _same(_rd(ik[9], int(im9["a_idx"])), d_H4, 3)
-                            and _rd(ik[9], int(im9["r_idx"])) is not None
-                            and int(_rd(ik[9], int(im9["r_idx"])).data) == int(d_search0.data)  # type: ignore[union-attr]
+                            and _same(_rd(ik[-1], int(im9[im9_h_key])), d_H4, 3)
+                            and _rd(ik[-1], int(im9[im9_r_key])) is not None
+                            and int(_rd(ik[-1], int(im9[im9_r_key])).data) == int(d_search0.data)  # type: ignore[union-attr]
                         ):
                             do_fuse_init = True
                             init_chain_nodes = [x.node for x in ik]
@@ -9001,10 +10909,10 @@ def _plan_pass14_sparse_pyramidal_multiwave(
                 nv_const=nv,
                 blk_sizes=blk_sizes,
                 ls_iterations=int(m_ls["ls_iterations"]),
-                st_sat=int(m_uefc["STATE_SATISFIED"]),
-                st_quad=int(m_uefc["STATE_QUADRATIC"]),
-                st_lneg=int(m_uefc["STATE_LINEARNEG"]),
-                st_lpos=int(m_uefc["STATE_LINEARPOS"]),
+                st_sat=st_sat,
+                st_quad=st_quad,
+                st_lneg=st_lneg,
+                st_lpos=st_lpos,
                 rc_cap=rc_cap,
                 always_rc=always_rc,
             )
@@ -9012,19 +10920,30 @@ def _plan_pass14_sparse_pyramidal_multiwave(
                 fn_blkdiag = fn_bd
                 fb_buf = int(fb_buf_ptr)
 
+    use_lds_hl = bool(
+        do_fuse_init
+        and nv <= 64
+        and not fn_blkdiag
+        and (
+            (48 < nv <= 56 and os.environ.get("WARP_HIP_LDS64_SOLVER", "1") != "0")
+            or os.environ.get("WARP_HIP_LDS64_SOLVER", "0") == "1"
+        )
+    )
+
     fn_ptr = get_or_compile_persistent_sparse_pyramidal_mw(
         device,
         runtime,
         nv_const=nv,
         ls_iterations=int(m_ls["ls_iterations"]),
-        st_sat=int(m_uefc["STATE_SATISFIED"]),
-        st_quad=int(m_uefc["STATE_QUADRATIC"]),
-        st_lneg=int(m_uefc["STATE_LINEARNEG"]),
-        st_lpos=int(m_uefc["STATE_LINEARPOS"]),
+        st_sat=st_sat,
+        st_quad=st_quad,
+        st_lneg=st_lneg,
+        st_lpos=st_lpos,
         rc_cap=rc_cap,
         always_rc=always_rc,
         fuse_init=do_fuse_init,
         fallback_queue=bool(fn_blkdiag),
+        lds_hl=use_lds_hl,
     )
     if not fn_ptr:
         return 0
@@ -9123,7 +11042,11 @@ def _plan_pass14_sparse_pyramidal_multiwave(
 
     grid_arr = (ctypes.c_uint32 * 3)(nworld, 1, 1)
     block_arr = (ctypes.c_uint32 * 3)(32, 1, 1)
-    dyn_smem = 3456
+    dyn_smem = (
+        ((nv * 4 + rc_cap * (6 if (48 < nv <= 56) else 10) + 15) & ~15)
+        if use_lds_hl
+        else (3584 if nv > 96 else 3456)
+    )
     if fn_blkdiag and do_fuse_init:
         ret0 = int(
             core.wp_hip_graph_kernel_node_set_info(
@@ -9135,6 +11058,8 @@ def _plan_pass14_sparse_pyramidal_multiwave(
                 ctypes.c_void_p(host_buf),
             )
         )
+        if ret0 != ok_ret:
+            return 0
         ret1 = int(
             core.wp_hip_graph_kernel_node_set_info(
                 ctypes.c_void_p(init_chain_nodes[1]),
@@ -9145,12 +11070,9 @@ def _plan_pass14_sparse_pyramidal_multiwave(
                 ctypes.c_void_p(host_buf),
             )
         )
-        if ret0 != ok_ret or ret1 != ok_ret:
-            return 0
-        for node_ptr in init_chain_nodes[2:]:
-            core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(node_ptr))
-        if fill_nsolving_node:
-            core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(fill_nsolving_node))
+        if ret1 != ok_ret:
+            raise RuntimeError("Unable to install fused HIP solver after block initialization")
+        _remove_solver_init(core, parent_graph, init_chain_nodes[1:], fill_nsolving_node)
         return 2
 
     target_node = init_chain_nodes[0] if do_fuse_init else k_ls.node
@@ -9168,11 +11090,8 @@ def _plan_pass14_sparse_pyramidal_multiwave(
         return 0
 
     if do_fuse_init:
-        for node_ptr in init_chain_nodes[1:]:
-            core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(node_ptr))
-        if fill_nsolving_node:
-            core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(fill_nsolving_node))
-        return 2
+        _remove_solver_init(core, parent_graph, init_chain_nodes, fill_nsolving_node)
+        return _fused_solver_result(target_node, fn_ptr, args)
 
     for node_ptr in body_kernels:
         if node_ptr != k_ls.node:
@@ -9193,13 +11112,18 @@ def _plan_pass14_persistent_wave32_solver(
     init_fuse: dict[str, Any] | None = None,
     parent_graph: int = 0,
     cond_node: int = 0,
-) -> int:
+) -> int | _ClearedWhile:
     """Pass 14: fuse the 6-node sparse, 10-node dense pyramidal, or 9/11/12-node elliptic
     or 12-node high-DOF sparse pyramidal per-world Newton solver loop body into a single
     persistent HIP kernel.
     """
     if os.environ.get("WARP_HIP_PERSISTENT_SOLVER", "1") == "0":
         return 0
+    if 13 <= len(body_kernels) <= 17:
+        return _plan_pass14_sparse_pyramidal_multiwave(
+            core, device, runtime, owner_graph, body_ptr, body_nodes, body_edges, body_kernels, ok_ret,
+            parent_graph=parent_graph, cond_node=cond_node,
+        )
     if len(body_kernels) == 12:
         res_ec = _plan_pass14_elliptic_compact(
             core, device, runtime, owner_graph, body_ptr, body_nodes, body_edges, body_kernels, ok_ret,
@@ -9225,6 +11149,12 @@ def _plan_pass14_persistent_wave32_solver(
         )
     if len(body_kernels) != 6:
         return 0
+    res_mw6 = _plan_pass14_sparse_pyramidal_multiwave(
+        core, device, runtime, owner_graph, body_ptr, body_nodes, body_edges, body_kernels, ok_ret,
+        parent_graph=parent_graph, cond_node=cond_node,
+    )
+    if res_mw6:
+        return res_mw6
     # Every non-kernel node in body_graph must be an event-record node (e.g. --event_trace=true).
     for n in body_nodes:
         if n not in body_kernels:
@@ -9589,15 +11519,7 @@ def _plan_pass14_persistent_wave32_solver(
                 if prv in p_kernels:
                     ki_p = p_kernels[prv]
                     if not rev_k and ki_p.meta is None and ki_p.grid == (1, 1, 1) and fill_nsolving_node == 0:
-                        p0 = _read_param_ptr(ki_p.kernel_params, 0)
-                        p1 = _read_param_ptr(ki_p.kernel_params, 1)
-                        p2 = _read_param_ptr(ki_p.kernel_params, 2)
-                        if (
-                            p0 and p1 and p2
-                            and int(ctypes.c_uint64.from_address(p0).value) == nsolving_ptr_sp
-                            and int(ctypes.c_int32.from_address(p1).value) == nworld
-                            and int(ctypes.c_uint64.from_address(p2).value) == 1
-                        ):
+                        if _get_memops_fill32_span(ki_p) == (nsolving_ptr_sp, 4, nworld):
                             fill_nsolving_node = prv
                             cur_p = prv
                             continue
@@ -9623,31 +11545,32 @@ def _plan_pass14_persistent_wave32_solver(
                 if all(x is not None for x in (im0, im1, im2, im3, im4, im5, im6, im7, im8, im9)):
                     assert im0 and im1 and im2 and im3 and im4 and im5 and im6 and im7 and im8 and im9
                     if int(im0.get("aref_idx", -1)) >= 0 and int(im9["tile_size"]) == tile_size:
-                        ms_node = 0
+                        ms_spans = None
                         cp2 = ik[0].node
                         for _ in range(4):
                             ps2 = p_rev.get(cp2, ())
                             if len(ps2) != 1:
                                 break
                             pn2 = ps2[0]
-                            nt2 = int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(pn2)))
-                            if nt2 == _NODE_TYPE_MEMSET:
-                                ms_node = pn2
+                            z_sp = _get_zero_node_spans(core, pn2)
+                            if z_sp is not None:
+                                ms_spans = z_sp
                                 break
+                            nt2 = int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(pn2)))
                             if nt2 in (_NODE_TYPE_EVENT_RECORD, _NODE_TYPE_EMPTY):
                                 cp2 = pn2
                                 continue
                             break
-                        ms_info = _get_hip_memset_node_info(ms_node) if ms_node else None
                         d_skip0 = _rd(ik[0], int(im0["skip_idx"]))
                         d_ar0 = _rd(ik[0], int(im0["aref_idx"]))
                         if (
-                            ms_info is not None
+                            ms_spans is not None
                             and d_skip0 is not None
                             and d_ar0 is not None
-                            and ms_info[2] == 0
-                            and ms_info[0] <= int(d_skip0.data)
-                            and ms_info[0] + ms_info[1] >= int(d_skip0.data) + int(d_skip0.shape[0])
+                            and any(
+                                zp <= int(d_skip0.data) and zp + zn >= int(d_skip0.data) + int(d_skip0.shape[0])
+                                for zp, zn in ms_spans
+                            )
                             and int(d_ar0.strides[1]) == 4
                             and (int(d_ar0.strides[0]) & 3) == 0
                             and _same(_rd(ik[0], int(im0["vec_idx"])), d_qacc, 2)
@@ -9806,11 +11729,8 @@ def _plan_pass14_persistent_wave32_solver(
         return 0
 
     if do_fuse_init:
-        for node_ptr in init_chain_nodes[1:]:
-            core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(node_ptr))
-        if fill_nsolving_node:
-            core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(fill_nsolving_node))
-        return 2
+        _remove_solver_init(core, parent_graph, init_chain_nodes, fill_nsolving_node)
+        return _fused_solver_result(target_node, fn_ptr, args)
 
     for node_ptr in chain[1:]:
         core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(body_ptr), ctypes.c_void_p(node_ptr))
@@ -9939,30 +11859,30 @@ def _plan_pass14b_dense_solve_init(
         ):
             continue
 
-        # Verify skip_in of k_mj is provably zeroed by a preceding hipMemset(0) (skipping any event_record).
-        ms_node = 0
+        # Verify skip_in of k_mj is provably zeroed by a preceding zero-fill (skipping any event_record).
+        ms_spans = None
         cur_p = k0.node
         for _ in range(4):
             ps = rev.get(cur_p, ())
             if len(ps) != 1:
                 break
             pn = ps[0]
-            nt = int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(pn)))
-            if nt == _NODE_TYPE_MEMSET:
-                ms_node = pn
+            z_sp = _get_zero_node_spans(core, pn)
+            if z_sp is not None:
+                ms_spans = z_sp
                 break
+            nt = int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(pn)))
             if nt == _NODE_TYPE_EVENT_RECORD:
                 cur_p = pn
                 continue
             break
-        if not ms_node:
-            continue
-        ms_info = _get_hip_memset_node_info(ms_node)
         d_skip_mj = _rd(k0, int(m_mj["skip_idx"]))
-        if ms_info is None or d_skip_mj is None:
+        if ms_spans is None or d_skip_mj is None:
             continue
-        ms_dst, ms_bytes, ms_val = ms_info
-        if ms_val != 0 or ms_dst > int(d_skip_mj.data) or ms_dst + ms_bytes < int(d_skip_mj.data) + int(d_skip_mj.shape[0]):
+        if not any(
+            zp <= int(d_skip_mj.data) and zp + zn >= int(d_skip_mj.data) + int(d_skip_mj.shape[0])
+            for zp, zn in ms_spans
+        ):
             continue
 
         lb_mj = _read_launch_bounds(k0.kernel_params, 3)
@@ -10119,6 +12039,7 @@ def _plan_pass14b_dense_solve_init(
             cur_f = chain_nodes[7]
             reached_cond = False
             fill_ns_node = 0
+            fill_ns_dst = 0
             for _ in range(10):
                 succs_f = fwd.get(cur_f, ())
                 if len(succs_f) != 1:
@@ -10134,15 +12055,9 @@ def _plan_pass14b_dense_solve_init(
                     cur_f = nxt_f
                     continue
                 if nxt_f in kernels and kernels[nxt_f].meta is None and kernels[nxt_f].grid == (1, 1, 1) and fill_ns_node == 0:
-                    fn_ki = kernels[nxt_f]
-                    p0 = _read_param_ptr(fn_ki.kernel_params, 0)
-                    p1 = _read_param_ptr(fn_ki.kernel_params, 1)
-                    p2 = _read_param_ptr(fn_ki.kernel_params, 2)
-                    if (
-                        p0 and p1 and p2
-                        and int(ctypes.c_int32.from_address(p1).value) == nworld
-                        and int(ctypes.c_uint64.from_address(p2).value) == 1
-                    ):
+                    fill = _get_memops_fill32_span(kernels[nxt_f])
+                    if fill and fill[1:] == (4, nworld):
+                        fill_ns_dst = fill[0]
                         fill_ns_node = nxt_f
                         cur_f = nxt_f
                         continue
@@ -10152,7 +12067,7 @@ def _plan_pass14b_dense_solve_init(
             return {
                 "chain_nodes": chain_nodes,
                 "fill_nsolving_node": fill_ns_node,
-                "fill_nsolving_dst": int(ctypes.c_uint64.from_address(_read_param_ptr(kernels[fill_ns_node].kernel_params, 0)).value) if fill_ns_node else 0,
+                "fill_nsolving_dst": fill_ns_dst,
                 "is_ell": is_ell,
                 "nworld": nworld,
                 "nv": nv,
@@ -10423,6 +12338,7 @@ def _append_row_lds_atomic_tag(adj, writes_out: list[int]) -> None:
                             "decl_part": meta["decl_part"],
                             "lds_exec": meta["lds_exec"],
                             "has_non_target_writes": bool(meta["has_non_target_writes"]),
+                            "pair": meta.get("pair"),
                         },
                         f,
                     )
@@ -10530,6 +12446,71 @@ def _split_cu_header_and_helpers(cu_text: str) -> tuple[str, str] | None:
     return cu_text[:hdr_end], "\n".join(lines)
 
 
+def _compact_pair_successor(start, mode, kernels, fwd, rev):
+    """Only the exact compiled row siblings on a direct, unbranched edge qualify by default."""
+    if mode not in ("auto", "1") or not _ROW_LDS_ATOMIC_REGISTRY.get(kernels[start].func, {}).get("compact_pair_source"):
+        return None
+    succ = fwd.get(start, ())
+    if len(succ) != 1 or len(rev.get(succ[0], ())) != 1:
+        return None
+    node = kernels.get(succ[0])
+    if node is not None and _ROW_LDS_ATOMIC_REGISTRY.get(node.func, {}).get("compact_pair_source"):
+        return node
+    return None
+
+
+def _compact_pair_slice_words(device_ordinal, metas, producers):
+    ro_views = []
+    input_spans = []
+    output_spans = []
+    for producer_idx, (m, (ki, bounds)) in enumerate(zip(metas, producers, strict=True)):
+        pair = m.get("pair")
+        rw = _RW_REGISTRY.get(ki.func)
+        if not pair or rw is None or tuple(e[0] for e in pair["layouts"]) != tuple(rw[0]):
+            return 0
+        if not 0 < bounds.shape[1] <= 256 or bounds.shape[0] <= 0:
+            return 0
+        for idx, ndim, itemsize, row_guard in pair["layouts"]:
+            d = _read_array_desc(ki.kernel_params, idx)
+            if d is None or not d.data or d.ndim != ndim or not (1 <= ndim <= 4):
+                return 0
+            size = itemsize
+            for ax in reversed(range(ndim)):
+                if d.shape[ax] <= 0 or d.strides[ax] != size:
+                    return 0
+                size *= int(d.shape[ax])
+            if _has_local_provenance(device_ordinal, d, size) is None:
+                return 0
+            if row_guard and d.shape[0] != bounds.shape[0]:
+                return 0
+            if idx == pair["ro"]:
+                if ndim != 2 or itemsize % 4 or d.shape[0] != bounds.shape[0]:
+                    return 0
+                ro_views.append((int(d.data), int(d.strides[0]), itemsize, m["arg_decls"][idx].rsplit(" ", 1)[0]))
+            span = (int(d.data), size)
+            if idx in m["target_indices"]:
+                if ndim != 2 or itemsize != 4:
+                    return 0
+                if producer_idx == 0:
+                    output_spans.append(span)
+            elif idx in pair["outputs"]:
+                if ndim != 2 or d.shape[0] < bounds.shape[0] or d.shape[1] < bounds.shape[1]:
+                    return 0
+                output_spans.append(span)
+            else:
+                input_spans.append(span)
+    if len(ro_views) != 2 or ro_views[0] != ro_views[1]:
+        return 0
+    for i, span in enumerate(output_spans):
+        if any(_ranges_overlap(*span, *other) for other in input_spans + output_spans[:i]):
+            return 0
+    nout = sum(_read_array_desc(producers[0][0].kernel_params, idx).shape[1] for idx in metas[0]["target_indices"])
+    # Two separate FP32 reductions followed by one staged row. Size in 128-float
+    # increments to keep cache variants bounded and every sub-group aligned.
+    words = 2 * ((nout + 3) & ~3) + ro_views[0][1] // 4
+    return ((words + 127) & ~127) if words <= 4096 else 0
+
+
 def _get_or_compile_fused_2lds(
     device,
     runtime,
@@ -10537,15 +12518,13 @@ def _get_or_compile_fused_2lds(
     tag2: str,
     p2_to_p1_map: tuple[int, ...],
     store_only: bool,
-) -> int | None:
+    producers: tuple,
+) -> tuple[int, int] | None:
     """Synthesize, compile, and cache a general fused 2-producer row-LDS-atomic HIP kernel."""
     key = (device.ordinal, tag1, tag2, p2_to_p1_map, store_only)
-    cached = _FUSED_2LDS_CACHE.get(key)
-    if cached is not None:
-        return cached[1]
-
     import json  # noqa: PLC0415
     import re  # noqa: PLC0415
+    import threading  # noqa: PLC0415
     import warp  # noqa: PLC0415
 
     cache_dir = getattr(warp.config, "kernel_cache_dir", None)
@@ -10564,17 +12543,74 @@ def _get_or_compile_fused_2lds(
     except OSError:
         return None
 
+    compact = any("_lds_ro3_ptr" in m["lds_exec"] for m in (m1, m2))
+    slice_words = 2048
+    compile_options = dict(optimization_level=3, verify_fp=False, fast_math=True, fuse_fp=True)
+    if compact:
+        import hashlib  # noqa: PLC0415
+        from types import SimpleNamespace  # noqa: PLC0415
+        from warp._src.context import _apic_prepare_cuda_source  # noqa: PLC0415
+
+        sources = []
+        fingerprints = []
+        recipes = []
+        for ki, _ in producers:
+            meta = _ROW_LDS_ATOMIC_REGISTRY.get(ki.func, {})
+            source = meta.get("compact_pair_source")
+            if source is None:
+                return None
+            arch, mod_hash, artifact = source
+            if not mod_hash or arch != device.arch_str or ki.block != (256, 1, 1):
+                return None
+            if not meta.get("pair_verified"):
+                try:
+                    _, data, digest, _ = _apic_prepare_cuda_source({
+                        "module_exec": SimpleNamespace(compile_arch=arch), "cuda_compile_artifact": artifact,
+                    })
+                except (OSError, ValueError):
+                    return None
+                meta["pair_verified"] = (digest, data.decode("utf-8"))
+            digest, cu = meta["pair_verified"]
+            sources.append(cu)
+            recipes.append(artifact["recipe"])
+            fingerprints.append((mod_hash.hex(), digest))
+        if recipes[0] != recipes[1] or recipes[0]["debug"] or recipes[0]["verify_fp"]:
+            return None
+        compile_options = {k: v for k, v in recipes[0].items() if k != "debug"}
+        slice_words = _compact_pair_slice_words(device.ordinal, (m1, m2), producers)
+        if not slice_words:
+            return None
+        identity_data = ("compact_pair_v4", fingerprints, sorted(compile_options.items()), device.arch_str,
+                         runtime._hip_jit_cache_key, slice_words)
+        identity = hashlib.sha256(repr(identity_data).encode()).hexdigest()
+        key += (identity,)
+
+    # Two independent accumulation phases consume a full LDS slice per
+    # row. Give each row its own workgroup so its barriers and retirement
+    # do not wait for an unrelated row. Keep 128 lanes per compact row.
+    block_dim = 128 if compact else 256
+    cached = _FUSED_2LDS_CACHE.get(key)
+    if cached is not None:
+        return cached[1], block_dim
+
     map_sig = "".join(str(x) for x in p2_to_p1_map)
     so_sig = "so" if store_only else "rmw"
     kernel_name = f"hip_fused_2lds_{tag1}_{tag2}_{map_sig}_{so_sig}"
+    if compact:
+        kernel_name += f"_separate_ro3_{identity[:24]}"
     out_dir = os.path.join(cache_dir, f"hip_fused_2lds_{tag1}_{tag2}")
     os.makedirs(out_dir, exist_ok=True)
     cu_path = os.path.join(out_dir, f"{kernel_name}.cu")
     hsaco_path = os.path.join(out_dir, f"{kernel_name}.hsaco")
 
     if not os.path.exists(hsaco_path):
-        cu1 = _find_cu_text_by_marker(cache_dir, f"// hip_row_lds_tag:{tag1}")
-        cu2 = _find_cu_text_by_marker(cache_dir, f"// hip_row_lds_tag:{tag2}")
+        if compact:
+            cu1, cu2 = sources
+            if f"// hip_row_lds_tag:{tag1}" not in cu1 or f"// hip_row_lds_tag:{tag2}" not in cu2:
+                return None
+        else:
+            cu1 = _find_cu_text_by_marker(cache_dir, f"// hip_row_lds_tag:{tag1}")
+            cu2 = _find_cu_text_by_marker(cache_dir, f"// hip_row_lds_tag:{tag2}")
         if cu1 is None or cu2 is None:
             return None
         sp1 = _split_cu_header_and_helpers(cu1)
@@ -10582,7 +12618,9 @@ def _get_or_compile_fused_2lds(
         if sp1 is None or sp2 is None:
             return None
         common_hdr, helpers1 = sp1
-        _, helpers2 = sp2
+        hdr2, helpers2 = sp2
+        if compact and hdr2 != common_hdr:
+            return None
 
         def _parse_arg_decl(decl: str) -> tuple[str, str]:
             parts = decl.rsplit(" ", 1)
@@ -10620,7 +12658,20 @@ def _get_or_compile_fused_2lds(
             nvar_decls.append(f"    const unsigned int {nvar} = static_cast<unsigned int>(_p1_a{t1_idx}.shape[1]);")
             ptr_decls.append(f"    float* __restrict__ _lds_t{k} = _lds_base + ({offset_expr});")
             p1_tbinds.append(f"                float* __restrict__ _lds_{t1_name} = _lds_t{k};")
-            if store_only:
+            if compact:
+                first = f"const float _v1 = _lds_t{k}[_fi];" if store_only else f"if (_lds_t{k}[_fi] != 0.0f) _dst[_fi] += _lds_t{k}[_fi];"
+                finish = "_dst[_fi] = (_v2 != 0.0f) ? _v1 + _v2 : _v1;" if store_only else "if (_v2 != 0.0f) _dst[_fi] += _v2;"
+                flush_lines.append(
+                    f"            {{\n"
+                    f"                float* _dst = _p1_a{t1_idx}.data + static_cast<size_t>(_lds_row) * {nvar};\n"
+                    f"                for (unsigned _fi = _lds_tid; _fi < {nvar}; _fi += _lds_sub_dim) {{\n"
+                    f"                    {first}\n"
+                    f"                    const float _v2 = _lds_t{k}[_phase_words + _fi];\n"
+                    f"                    {finish}\n"
+                    f"                }}\n"
+                    f"            }}"
+                )
+            elif store_only:
                 flush_lines.append(
                     f"            {{\n"
                     f"                float* __restrict__ _dst = _p1_a{t1_idx}.data + static_cast<size_t>(_lds_row) * (static_cast<size_t>(_p1_a{t1_idx}.strides[0]) >> 2);\n"
@@ -10644,7 +12695,8 @@ def _get_or_compile_fused_2lds(
         for m_idx in range(n_targets):
             t2_name = m2["target_names"][m_idx]
             mapped_k = int(p2_to_p1_map[m_idx])
-            p2_tbinds.append(f"                float* __restrict__ _lds_{t2_name} = _lds_t{mapped_k};")
+            phase = " + _phase_words" if compact else ""
+            p2_tbinds.append(f"                float* __restrict__ _lds_{t2_name} = _lds_t{mapped_k}{phase};")
 
         def _scope_labels(body: str, pfx: str) -> str:
             body = body.replace("_lds_col_done", f"_lds_col_done_{pfx}")
@@ -10653,6 +12705,18 @@ def _get_or_compile_fused_2lds(
 
         exec1 = _scope_labels(m1["lds_exec"], "p1")
         exec2 = _scope_labels(m2["lds_exec"], "p2")
+
+        preload = ""
+        if compact:
+            ro = f"_p1_a{m1['pair']['ro']}"
+            preload = (
+                "        float* _ro_dst = _lds_base + 2u * _phase_words;\n"
+                f"        if (_lds_row_valid) {{\n"
+                f"            const float* _src = reinterpret_cast<const float*>({ro}.data + static_cast<size_t>(_lds_row) * {ro}.shape[1]);\n"
+                f"            for (unsigned i = _lds_tid; i < static_cast<unsigned>({ro}.strides[0]) / 4u; i += _lds_sub_dim) _ro_dst[i] = _src[i];\n"
+                "        }\n"
+                f"        const auto _lds_ro3_ptr = reinterpret_cast<decltype({ro}.data)>(_ro_dst);\n"
+            )
 
         all_sig_args = [
             "    wp::launch_bounds_t<2> _p1_dim",
@@ -10667,7 +12731,7 @@ def _get_or_compile_fused_2lds(
             + "\n}\nnamespace _p2 {\n"
             + helpers2
             + "\n}\n\n"
-            + f'extern "C" __launch_bounds__(256) __global__ void {kernel_name}(\n'
+            + f'extern "C" __launch_bounds__({block_dim}) __global__ void {kernel_name}(\n'
             + ",\n".join(all_sig_args)
             + "\n)\n{\n"
             + "    const unsigned int _lds_s0 = static_cast<unsigned int>(_p1_dim.shape[0]);\n"
@@ -10675,20 +12739,27 @@ def _get_or_compile_fused_2lds(
             + "    const unsigned int _lds_s1_2 = static_cast<unsigned int>(_p2_dim.shape[1]);\n"
             + "\n".join(nvar_decls)
             + f"\n    const unsigned int _lds_tot = {offset_expr};\n"
-            + "    __shared__ alignas(16) float _lds_mem[4096];\n"
-            + "    const unsigned int _lds_rows_per_blk = (blockDim.x == 256u && _lds_s1_1 <= 128u && _lds_s1_2 <= 128u && _lds_tot <= 2048u) ? 2u : 1u;\n"
-            + "    const unsigned int _lds_sub_dim = (_lds_rows_per_blk == 2u) ? 128u : blockDim.x;\n"
+            + ("    const unsigned _phase_words = (_lds_tot + 3u) & ~3u;\n" if compact else "")
+            + f"    __shared__ alignas(16) float _lds_mem[{slice_words if compact else 2 * slice_words}];\n"
+            + (
+                "    constexpr unsigned int _lds_rows_per_blk = 1u;\n"
+                "    constexpr unsigned int _lds_sub_dim = 128u;\n"
+                if compact else
+                "    const unsigned int _lds_rows_per_blk = (blockDim.x == 256u && _lds_s1_1 <= 128u && _lds_s1_2 <= 128u && _lds_tot <= 2048u) ? 2u : 1u;\n"
+                "    const unsigned int _lds_sub_dim = (_lds_rows_per_blk == 2u) ? 128u : blockDim.x;\n"
+            )
             + "    const unsigned int _lds_sub = (_lds_rows_per_blk == 2u) ? (threadIdx.x >> 7) : 0u;\n"
             + "    const unsigned int _lds_tid = (_lds_rows_per_blk == 2u) ? (threadIdx.x & 127u) : threadIdx.x;\n"
-            + "    const unsigned int _lds_slice_stride = (_lds_rows_per_blk == 2u) ? 2048u : 0u;\n"
+            + f"    const unsigned int _lds_slice_stride = (_lds_rows_per_blk == 2u) ? {slice_words}u : 0u;\n"
             + "    float* __restrict__ _lds_base = _lds_mem + _lds_sub * _lds_slice_stride;\n"
             + "\n".join(ptr_decls)
-            + "\n    const unsigned int _lds_tot4 = (_lds_tot + 3u) >> 2;\n"
+            + f"\n    const unsigned int _lds_tot4 = {2 if compact else 1}u * ((_lds_tot + 3u) >> 2);\n"
             + "    for (unsigned int _lds_base_row = blockIdx.x * _lds_rows_per_blk; _lds_base_row < _lds_s0; _lds_base_row += gridDim.x * _lds_rows_per_blk) {\n"
             + "        const unsigned int _lds_row = _lds_base_row + _lds_sub;\n"
             + "        const bool _lds_row_valid = (_lds_row < _lds_s0);\n"
             + "        float4* __restrict__ _lds_z4 = reinterpret_cast<float4*>(_lds_base);\n"
             + "        for (unsigned int _zi = _lds_tid; _zi < _lds_tot4; _zi += _lds_sub_dim) _lds_z4[_zi] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);\n"
+            + preload
             + "        __syncthreads();\n"
             + "        if (_lds_row_valid) {\n"
             + "            {\n"
@@ -10724,11 +12795,12 @@ def _get_or_compile_fused_2lds(
             + "    }\n"
             + "}\n"
         )
-        tmp_cu = f"{cu_path}.tmp.{os.getpid()}"
+        tmp_suffix = f".tmp.{os.getpid()}.{threading.get_ident()}"
+        tmp_cu = cu_path + tmp_suffix
         with open(tmp_cu, "w", encoding="utf-8") as f:
             f.write(src)
         os.replace(tmp_cu, cu_path)
-        tmp_hsaco = f"{hsaco_path}.tmp.{os.getpid()}"
+        tmp_hsaco = hsaco_path + tmp_suffix
         from warp._src import build as _wp_build  # noqa: PLC0415
 
         try:
@@ -10738,10 +12810,7 @@ def _get_or_compile_fused_2lds(
                 tmp_hsaco,
                 pch_dir=None,
                 config="release",
-                optimization_level=3,
-                verify_fp=False,
-                fast_math=True,
-                fuse_fp=True,
+                **compile_options,
                 use_precompiled_headers=False,
             )
             os.replace(tmp_hsaco, hsaco_path)
@@ -10762,7 +12831,7 @@ def _get_or_compile_fused_2lds(
     fn_int = int(fn.value) if hasattr(fn, "value") else int(fn)
     mod_int = int(mod.value) if hasattr(mod, "value") else int(mod)
     _FUSED_2LDS_CACHE[key] = (mod_int, fn_int)
-    return fn_int
+    return fn_int, block_dim
 
 
 def _get_or_compile_fused_lds_norm(
@@ -11028,8 +13097,11 @@ def _lookup_warp_kernel_cu_info(device, func_ptr: int) -> dict[str, Any] | None:
         return None
 
     found_sym: str | None = None
+    dev_ctx = getattr(device, "context", None)
     for mod in list(_wp_ctx.user_modules.values()):
-        for mexec in list(mod.execs.values()):
+        for (exec_ctx, _bdim), mexec in list(mod.execs.items()):
+            if dev_ctx is not None and exec_ctx != dev_ctx:
+                continue
             for kname, hooks in list(mexec.kernel_hooks.items()):
                 candidates = (
                     (hooks.forward, f"{kname}_cuda_kernel_forward"),
@@ -11040,8 +13112,10 @@ def _lookup_warp_kernel_cu_info(device, func_ptr: int) -> dict[str, Any] | None:
                 for ptr_obj, sym in candidates:
                     if not ptr_obj:
                         continue
-                    p_int = int(ptr_obj.value) if hasattr(ptr_obj, "value") else int(ptr_obj)
-                    if p_int == func_ptr:
+                    raw = ptr_obj.value if hasattr(ptr_obj, "value") else ptr_obj
+                    if not isinstance(raw, int):
+                        continue
+                    if raw == func_ptr:
                         found_sym = sym
                         break
                 if found_sym:
@@ -11638,11 +13712,13 @@ def _plan_pass16_row_lds_atomic_fusion(
         return int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(n)))
 
     def _collect_preceding_zero_memsets(start_node: int, max_memsets: int = 2) -> list[tuple[int, int, int]]:
-        """Walk backward along single-predecessor chain, collecting up to max_memsets MEMSET(0) nodes."""
+        """Walk backward along single-predecessor chain, collecting preceding MEMSET(0) / wp_hip_zero_* spans."""
         found: list[tuple[int, int, int]] = []
         cur = start_node
         visited: set[int] = {cur}
-        while len(found) < max_memsets:
+        steps = 0
+        while steps < max_memsets + 8:
+            steps += 1
             preds = p_rev.get(cur, ())
             if len(preds) != 1:
                 break
@@ -11654,12 +13730,13 @@ def _plan_pass16_row_lds_atomic_fusion(
             if nt in _TRANSPARENT:
                 cur = prev
                 continue
-            if nt == _NODE_TYPE_MEMSET:
-                mi = _get_hip_memset_node_info(prev)
-                if mi is None or mi[2] != 0:
-                    break
-                found.append((prev, mi[0], mi[1]))
+            z_spans = _get_zero_node_spans(core, prev, p_kernels.get(prev))
+            if z_spans:
+                for zp, zn in z_spans:
+                    found.append((prev, zp, zn))
                 cur = prev
+                if len(found) >= max_memsets:
+                    break
                 continue
             break
         return found
@@ -11725,14 +13802,27 @@ def _plan_pass16_row_lds_atomic_fusion(
         b1, descs1, tot1 = v1
         nrows = int(b1.shape[0])
 
-        # Check preceding MEMSET(0) nodes matching target buffers 1-to-1
+        # Check preceding MEMSET(0) / wp_hip_zero_* nodes matching target buffers
         m_cands = _collect_preceding_zero_memsets(p1_node, max_memsets=len(descs1))
-        matched_memsets: list[int] = []
-        if len(m_cands) == len(descs1):
-            target_spans = {(d[0], d[3]) for d in descs1}
-            memset_spans = {(m[1], m[2]) for m in m_cands}
-            if target_spans == memset_spans and not any(m[0] in used_nodes for m in m_cands):
-                matched_memsets = [m[0] for m in m_cands]
+        matched_zero_ops: dict[int, set[tuple[int, int]]] = {}
+        target_spans = {(d[0], d[3]) for d in descs1}
+        if m_cands:
+            found_spans: set[tuple[int, int]] = set()
+            tmp_ops: dict[int, set[tuple[int, int]]] = {}
+            overlap_conflict = False
+            for m_nid, mp, mb in m_cands:
+                if m_nid in used_nodes:
+                    overlap_conflict = True
+                    break
+                if (mp, mb) in target_spans:
+                    found_spans.add((mp, mb))
+                    tmp_ops.setdefault(m_nid, set()).add((mp, mb))
+                elif any(_ranges_overlap(mp, mb, tp, tb) for tp, tb in target_spans):
+                    overlap_conflict = True
+                    break
+            if not overlap_conflict and found_spans == target_spans:
+                matched_zero_ops = tmp_ops
+        matched_memsets = list(matched_zero_ops.keys())
 
         # Step 2c: 1-producer vec3f row-LDS-atomic + immediately following 2D vec3f in-place normalize
         if len(descs1) == 1 and descs1[0][4] == 3 and _VEC3_INPLACE_NORM_REGISTRY:
@@ -11818,6 +13908,14 @@ def _plan_pass16_row_lds_atomic_fusion(
                                                 continue
                                             orw = _RW_REGISTRY.get(oki.func)
                                             if orw is None:
+                                                if _get_memops_zero_spans(oki) is not None:
+                                                    continue
+                                                ocsp = _get_memops_copy_span(oki)
+                                                if ocsp is not None:
+                                                    if _ranges_overlap(t_ptr_n, t_bytes_n, ocsp[0], ocsp[2]):
+                                                        can_skip_flush = False
+                                                        break
+                                                    continue
                                                 can_skip_flush = False
                                                 break
                                             for oidx in orw[0]:
@@ -11876,11 +13974,12 @@ def _plan_pass16_row_lds_atomic_fusion(
                                                 core.wp_hip_graph_bypass_and_destroy_node(
                                                     ctypes.c_void_p(parent_graph), ctypes.c_void_p(p3_cons.node)
                                                 )
-                                                for mn in matched_memsets:
-                                                    core.wp_hip_graph_bypass_and_destroy_node(
-                                                        ctypes.c_void_p(parent_graph), ctypes.c_void_p(mn)
+                                                for mn, sp_set in matched_zero_ops.items():
+                                                    _, dest_m = _absorb_zero_spans_from_node(
+                                                        core, parent_graph, parent_graph, mn, sp_set, ok_ret
                                                     )
-                                                    used_nodes.add(mn)
+                                                    if dest_m:
+                                                        used_nodes.add(mn)
                                                 used_nodes.add(p1_node)
                                                 used_nodes.add(p2_norm.node)
                                                 used_nodes.add(p3_cons.node)
@@ -11899,23 +13998,23 @@ def _plan_pass16_row_lds_atomic_fusion(
                             core.wp_hip_graph_bypass_and_destroy_node(
                                 ctypes.c_void_p(parent_graph), ctypes.c_void_p(p2_norm.node)
                             )
-                            for mn in matched_memsets:
-                                core.wp_hip_graph_bypass_and_destroy_node(
-                                    ctypes.c_void_p(parent_graph), ctypes.c_void_p(mn)
+                            for mn, sp_set in matched_zero_ops.items():
+                                _, dest_m = _absorb_zero_spans_from_node(
+                                    core, parent_graph, parent_graph, mn, sp_set, ok_ret
                                 )
-                                used_nodes.add(mn)
+                                if dest_m:
+                                    used_nodes.add(mn)
                             used_nodes.add(p1_node)
                             used_nodes.add(p2_norm.node)
                             fused += 1
                             continue
 
-        # Attempt Step 2b: 2-producer fusion (P1 -> P2) only when explicitly enabled
-        # (fusing two heavy kernels increases VGPR pressure / reduces occupancy).
-        p2_info = (
-            _next_kernel_node(p1_node)
-            if (os.environ.get("WARP_HIP_ROW_LDS_FUSE_2P", "0") == "1" and all(d[4] == 1 for d in descs1))
-            else None
-        )
+        p2_info = None
+        if all(d[4] == 1 for d in descs1):
+            mode = os.environ.get("WARP_HIP_ROW_LDS_FUSE_2P", "auto")
+            p2_info = _compact_pair_successor(p1_node, mode, p_kernels, p_fwd, p_rev)
+            if p2_info is None and mode == "1" and not rm1.get("compact_pair_source"):
+                p2_info = _next_kernel_node(p1_node)
         if (
             p2_info is not None
             and p2_info.node not in used_nodes
@@ -11938,17 +14037,29 @@ def _plan_pass16_row_lds_atomic_fusion(
                         p2_to_p1.append(mk)
                     if len(p2_to_p1) == len(descs1) and len(set(p2_to_p1)) == len(descs1):
                         store_only = bool(matched_memsets)
-                        fn_ptr = _get_or_compile_fused_2lds(
-                            device, runtime, rm1["tag"], rm2["tag"], tuple(p2_to_p1), store_only
+                        if store_only and rm1.get("compact_pair_source"):
+                            cur = p1_node
+                            remaining = set(matched_memsets)
+                            while remaining:
+                                pred = p_rev.get(cur, ())
+                                if len(pred) != 1 or pred[0] not in remaining:
+                                    store_only = False
+                                    break
+                                cur = pred[0]
+                                remaining.remove(cur)
+                        compiled = _get_or_compile_fused_2lds(
+                            device, runtime, rm1["tag"], rm2["tag"], tuple(p2_to_p1), store_only, ((p1_info, b1), (p2_info, b2))
                         )
-                        if fn_ptr:
+                        if compiled:
+                            fn_ptr, pair_block_dim = compiled
                             # Pack [dim1, dim2, p1_args..., p2_args...]
                             a1_sizes = rm1["arg_sizes"]
                             a2_sizes = rm2["arg_sizes"]
                             n_total = 2 + len(a1_sizes) + len(a2_sizes)
                             bounds_cls = _launch_bounds_classes[2]
                             bsz = ctypes.sizeof(bounds_cls)
-                            off = (n_total * ctypes.sizeof(ctypes.c_void_p) + 15) & ~15
+                            ptr_size = ctypes.sizeof(ctypes.c_void_p)
+                            off = ((n_total + 1 + len(a1_sizes)) * ptr_size + 15) & ~15
                             offsets = []
                             for sz in (bsz, bsz, *a1_sizes, *a2_sizes):
                                 offsets.append(off)
@@ -11982,19 +14093,31 @@ def _plan_pass16_row_lds_atomic_fusion(
                                     new_ptrs[idx_out] = ctypes.c_void_p(dst_a)
                                     idx_out += 1
 
-                                rows_per_blk = 2 if (int(b1.shape[1]) <= 128 and int(b2.shape[1]) <= 128 and tot1 <= 2048) else 1
+                                rows_per_blk = 2 if (pair_block_dim == 256 and max(int(b1.shape[1]), int(b2.shape[1])) <= 128 and tot1 <= 2048) else 1
                                 new_grid = ((nrows + rows_per_blk - 1) // rows_per_blk, 1, 1)
                                 if _set_kernel_node_info(
-                                    core, p1_node, fn_ptr, new_grid, (256, 1, 1), 0, host_addr, ok_ret
+                                    core, p1_node, fn_ptr, new_grid, (pair_block_dim, 1, 1), 0, host_addr, ok_ret
                                 ):
-                                    core.wp_hip_graph_bypass_and_destroy_node(
+                                    if not core.wp_hip_graph_bypass_and_destroy_node(
                                         ctypes.c_void_p(parent_graph), ctypes.c_void_p(p2_info.node)
-                                    )
-                                    for mn in matched_memsets:
-                                        core.wp_hip_graph_bypass_and_destroy_node(
-                                            ctypes.c_void_p(parent_graph), ctypes.c_void_p(mn)
+                                    ):
+                                        # The original parameter storage may have been invalidated by set_info.
+                                        # Restore from the graph-owned copy of dim1 and P1 arguments.
+                                        original = (ctypes.c_void_p * (len(a1_sizes) + 1)).from_address(host_addr + n_total * ptr_size)
+                                        original[:] = [new_ptrs[0], *new_ptrs[2 : 2 + len(a1_sizes)]]
+                                        restored = _set_kernel_node_info(
+                                            core, p1_node, p1_info.func, p1_info.grid, p1_info.block,
+                                            p1_info.shared_bytes, ctypes.addressof(original), ok_ret,
                                         )
-                                        used_nodes.add(mn)
+                                        if not restored:
+                                            raise RuntimeError("HIP failed to restore the first row-LDS graph node")
+                                        continue
+                                    for mn, sp_set in (matched_zero_ops.items() if store_only else ()):
+                                        _, dest_m = _absorb_zero_spans_from_node(
+                                            core, parent_graph, parent_graph, mn, sp_set, ok_ret
+                                        )
+                                        if dest_m:
+                                            used_nodes.add(mn)
                                     used_nodes.add(p1_node)
                                     used_nodes.add(p2_info.node)
                                     fused += 1
@@ -12038,11 +14161,12 @@ def _plan_pass16_row_lds_atomic_fusion(
                         host_addr,
                         ok_ret,
                     ):
-                        for mn in matched_memsets:
-                            core.wp_hip_graph_bypass_and_destroy_node(
-                                ctypes.c_void_p(parent_graph), ctypes.c_void_p(mn)
+                        for mn, sp_set in matched_zero_ops.items():
+                            _, dest_m = _absorb_zero_spans_from_node(
+                                core, parent_graph, parent_graph, mn, sp_set, ok_ret
                             )
-                            used_nodes.add(mn)
+                            if dest_m:
+                                used_nodes.add(mn)
                         used_nodes.add(p1_node)
                         fused += 1
 
@@ -12495,12 +14619,22 @@ def _plan_pass17_csr_copy_spmv_fusion(
             nt = int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(mid)))
             if nt in _TRANSPARENT:
                 continue
-            if nt == _NODE_TYPE_MEMSET:
-                mi = _get_hip_memset_node_info(mid)
-                if mi is None:
+            ms_spans = _get_any_memset_node_spans(core, mid, p_kernels.get(mid))
+            if ms_spans is not None:
+                if any(
+                    sp[1] > 0 and _ranges_overlap(mp, mn, sp[0], sp[1])
+                    for mp, mn, _ in ms_spans
+                    for sp in no_write_spans
+                ):
                     safe = False
                     break
-                if any(sp[1] > 0 and _ranges_overlap(mi[0], mi[1], sp[0], sp[1]) for sp in no_write_spans):
+                continue
+            mc_sp = _get_any_memcpy_node_spans(core, mid, p_kernels.get(mid))
+            if mc_sp is not None:
+                if any(sp[1] > 0 and _ranges_overlap(mc_sp[1], mc_sp[2], sp[0], sp[1]) for sp in no_write_spans):
+                    safe = False
+                    break
+                if sp_out[1] > 0 and _ranges_overlap(mc_sp[0], mc_sp[2], sp_out[0], sp_out[1]):
                     safe = False
                     break
                 continue
@@ -13748,9 +15882,23 @@ def _compile_fused_dense_noncontact_efc(
     ct_lim: int,
     refsafe_bit: int,
     one_thread_per_world: bool = False,
+    append_mode: bool = False,
+    static_nv: int = 0,
 ) -> int | None:
     """Compile and cache fused wave32/world (or 1-thread/world for small nv) dense non-contact constraint kernel."""
-    key = (device.ordinal, has_eq, has_fric, has_lim, ct_eq, ct_fric, ct_lim, refsafe_bit, one_thread_per_world)
+    key = (
+        device.ordinal,
+        has_eq,
+        has_fric,
+        has_lim,
+        ct_eq,
+        ct_fric,
+        ct_lim,
+        refsafe_bit,
+        one_thread_per_world,
+        append_mode,
+        static_nv,
+    )
     cached = _FUSED_NONCONTACT_EFC_CACHE.get(key)
     if cached is not None:
         return cached[1]
@@ -13762,7 +15910,41 @@ def _compile_fused_dense_noncontact_efc(
     if not cache_dir:
         return None
 
-    kernel_name = f"hip_fused_nc_efc_{int(has_eq)}_{int(has_fric)}_{int(has_lim)}_{'1t' if one_thread_per_world else 'w32'}"
+    kernel_name = (
+        f"hip_fused_nc_efc_{int(has_eq)}_{int(has_fric)}_{int(has_lim)}"
+        f"_{'1t' if one_thread_per_world else 'w32'}"
+        f"{'_app' if append_mode else ''}"
+    )
+    init_ne = "reinterpret_cast<const int*>(a.ne_out)[w]" if (append_mode and has_eq) else "0"
+    init_nf = "reinterpret_cast<const int*>(a.nf_out)[w]" if (append_mode and has_fric) else "0"
+    init_nl = "reinterpret_cast<const int*>(a.nl_out)[w]" if (append_mode and has_lim) else "0"
+    init_nefc = "reinterpret_cast<const int*>(a.nefc_out)[w]" if append_mode else "0"
+    if append_mode:
+        store_counts_w32 = f"""    if (lane == 0) {{
+        if constexpr ({1 if has_eq else 0}) reinterpret_cast<int*>(a.ne_out)[w] = ne;
+        if constexpr ({1 if has_fric else 0}) reinterpret_cast<int*>(a.nf_out)[w] = nf;
+        if constexpr ({1 if has_lim else 0}) reinterpret_cast<int*>(a.nl_out)[w] = nl;
+        reinterpret_cast<int*>(a.nefc_out)[w] = nefc;
+    }}"""
+        store_counts_1t = f"""    if constexpr ({1 if has_eq else 0}) reinterpret_cast<int*>(a.ne_out)[w] = ne;
+    if constexpr ({1 if has_fric else 0}) reinterpret_cast<int*>(a.nf_out)[w] = nf;
+    if constexpr ({1 if has_lim else 0}) reinterpret_cast<int*>(a.nl_out)[w] = nl;
+    reinterpret_cast<int*>(a.nefc_out)[w] = nefc;"""
+    else:
+        store_counts_w32 = """    if (lane == 0) {
+        reinterpret_cast<int*>(a.ne_out)[w] = ne;
+        reinterpret_cast<int*>(a.nf_out)[w] = nf;
+        reinterpret_cast<int*>(a.nl_out)[w] = nl;
+        reinterpret_cast<int*>(a.nefc_out)[w] = nefc;
+        reinterpret_cast<int*>(a.jtdaj_nblock_out)[w] = 0;
+        reinterpret_cast<int*>(a.efc_nnz_out)[w] = 0;
+    }"""
+        store_counts_1t = """    reinterpret_cast<int*>(a.ne_out)[w] = ne;
+    reinterpret_cast<int*>(a.nf_out)[w] = nf;
+    reinterpret_cast<int*>(a.nl_out)[w] = nl;
+    reinterpret_cast<int*>(a.nefc_out)[w] = nefc;
+    reinterpret_cast<int*>(a.jtdaj_nblock_out)[w] = 0;
+    reinterpret_cast<int*>(a.efc_nnz_out)[w] = 0;"""
     src = f"""#include <hip/hip_runtime.h>
 #include <stdint.h>
 
@@ -13849,7 +16031,7 @@ extern "C" __launch_bounds__(128) __global__ void {kernel_name}(DenseNonContactE
     float* __restrict__ efc_aref_w = reinterpret_cast<float*>(a.efc_aref_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_earef);
     float* __restrict__ efc_floss_w = reinterpret_cast<float*>(a.efc_floss_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_efloss);
 
-    int ne = 0, nf = 0, nl = 0, nefc = 0;
+    int ne = {init_ne}, nf = {init_nf}, nl = {init_nl}, nefc = {init_nefc};
 
     // 1. Dense _equality_joint
     if constexpr ({1 if has_eq else 0}) {{
@@ -14072,14 +16254,7 @@ extern "C" __launch_bounds__(128) __global__ void {kernel_name}(DenseNonContactE
         }}
     }}
 
-    if (lane == 0) {{
-        reinterpret_cast<int*>(a.ne_out)[w] = ne;
-        reinterpret_cast<int*>(a.nf_out)[w] = nf;
-        reinterpret_cast<int*>(a.nl_out)[w] = nl;
-        reinterpret_cast<int*>(a.nefc_out)[w] = nefc;
-        reinterpret_cast<int*>(a.jtdaj_nblock_out)[w] = 0;
-        reinterpret_cast<int*>(a.efc_nnz_out)[w] = 0;
-    }}
+{store_counts_w32}
 }}
 """
     if one_thread_per_world:
@@ -14088,7 +16263,7 @@ extern "C" __launch_bounds__(256) __global__ void {kernel_name}(DenseNonContactE
 {{
     const int w = static_cast<int>(blockIdx.x * 256u + threadIdx.x);
     if (w >= a.nworld) return;
-    const int nv = a.nv;
+    const int nv = {static_nv or "a.nv"};
     const int njmax = a.njmax;
 
     const float timestep = reinterpret_cast<const float*>(a.opt_timestep)[(a.ts_len > 1) ? (w % a.ts_len) : 0];
@@ -14106,7 +16281,7 @@ extern "C" __launch_bounds__(256) __global__ void {kernel_name}(DenseNonContactE
     float* __restrict__ efc_aref_w = reinterpret_cast<float*>(a.efc_aref_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_earef);
     float* __restrict__ efc_floss_w = reinterpret_cast<float*>(a.efc_floss_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_efloss);
 
-    int ne = 0, nf = 0, nl = 0, nefc = 0;
+    int ne = {init_ne}, nf = {init_nf}, nl = {init_nl}, nefc = {init_nefc};
 
     // 1. Dense _equality_joint
     if constexpr ({1 if has_eq else 0}) {{
@@ -14193,6 +16368,7 @@ extern "C" __launch_bounds__(256) __global__ void {kernel_name}(DenseNonContactE
         const float* __restrict__ dof_fl_w = reinterpret_cast<const float*>(a.dof_frictionloss) + static_cast<size_t>(dof_fl_row) * static_cast<size_t>(a.s0_dof_fl);
         int* __restrict__ dof_fadr_w = reinterpret_cast<int*>(a.dof_frictionadr_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_dof_fadr);
 
+        #pragma unroll 1
         for (int dofid = 0; dofid < nv; ++dofid) {{
             const float floss = dof_fl_w[dofid];
             if (floss <= 0.0f) {{
@@ -14298,12 +16474,7 @@ extern "C" __launch_bounds__(256) __global__ void {kernel_name}(DenseNonContactE
         }}
     }}
 
-    reinterpret_cast<int*>(a.ne_out)[w] = ne;
-    reinterpret_cast<int*>(a.nf_out)[w] = nf;
-    reinterpret_cast<int*>(a.nl_out)[w] = nl;
-    reinterpret_cast<int*>(a.nefc_out)[w] = nefc;
-    reinterpret_cast<int*>(a.jtdaj_nblock_out)[w] = 0;
-    reinterpret_cast<int*>(a.efc_nnz_out)[w] = 0;
+{store_counts_1t}
 }}
 """
         src = src[:src.index('extern "C"')] + body_src
@@ -14362,10 +16533,8 @@ def _plan_pass19_dense_noncontact_efc_fusion(
     parent_graph: int,
     ok_ret: int,
 ) -> int:
-    """Pass 19: Fuse _zero_constraint_counts + dense {_equality_joint, _friction_dof, _limit_slide_hinge}."""
+    """Pass 19: Fuse [_zero_constraint_counts +] dense {_equality_joint, _friction_dof, _limit_slide_hinge}."""
     if not parent_graph or os.environ.get("WARP_HIP_DENSE_NC_EFC_FUSION", "1") == "0":
-        return 0
-    if not _ZERO_EFC_COUNTS_REGISTRY:
         return 0
     if not (_EQ_JOINT_DENSE_REGISTRY or _FRIC_DOF_DENSE_REGISTRY or _LIM_SH_DENSE_REGISTRY):
         return 0
@@ -14406,67 +16575,37 @@ def _plan_pass19_dense_noncontact_efc_fusion(
     fused = 0
     used_nodes: set[int] = set()
 
-    for z_node, z_info in p_kernels.items():
-        if z_node in used_nodes or z_info.func not in _ZERO_EFC_COUNTS_REGISTRY:
-            continue
-        z_bounds = _read_launch_bounds(z_info.kernel_params, 1)
-        if z_bounds is None:
-            continue
-        nworld = int(z_bounds.shape[0])
-        if nworld <= 0:
-            continue
+    def _rd(ki, idx):
+        return _read_array_desc(ki.kernel_params, idx)
 
-        # Walk forward collecting consecutive dense {eq_joint, fric_dof, lim_sh} in order
-        eq_info: _KernelNodeInfo | None = None
-        fric_info: _KernelNodeInfo | None = None
-        lim_info: _KernelNodeInfo | None = None
-        chain_nodes: list[int] = []
-        cur_node = z_node
-        stage = 0  # 0: expect eq/fric/lim, 1: after eq, 2: after fric, 3: after lim
-        while stage < 3:
-            nxt = _next_kernel(cur_node)
-            if nxt is None or nxt.node in used_nodes:
-                break
-            if stage < 1 and nxt.func in _EQ_JOINT_DENSE_REGISTRY:
-                eq_info = nxt
-                chain_nodes.append(nxt.node)
-                cur_node = nxt.node
-                stage = 1
-            elif stage < 2 and nxt.func in _FRIC_DOF_DENSE_REGISTRY:
-                fric_info = nxt
-                chain_nodes.append(nxt.node)
-                cur_node = nxt.node
-                stage = 2
-            elif stage < 3 and nxt.func in _LIM_SH_DENSE_REGISTRY:
-                lim_info = nxt
-                chain_nodes.append(nxt.node)
-                cur_node = nxt.node
-                stage = 3
-            else:
-                break
-
-        if not chain_nodes:
-            continue
-
-        def _rd(ki, idx):
-            return _read_array_desc(ki.kernel_params, idx)
-
-        # Read zero_constraint_counts descriptors
-        z_ne = _rd(z_info, 0)
-        z_nf = _rd(z_info, 1)
-        z_nl = _rd(z_info, 2)
-        z_nefc = _rd(z_info, 3)
-        z_nb = _rd(z_info, 4)
-        z_nnz = _rd(z_info, 5)
-        if any(d is None or not d.data for d in (z_ne, z_nf, z_nl, z_nefc, z_nb, z_nnz)):
-            continue
+    def _try_fuse_dense_chain(
+        anchor_node: int,
+        z_info: _KernelNodeInfo | None,
+        eq_info: _KernelNodeInfo | None,
+        fric_info: _KernelNodeInfo | None,
+        lim_info: _KernelNodeInfo | None,
+        rm_nodes: list[int],
+        nworld: int,
+    ) -> bool:
+        append_mode = z_info is None
+        if z_info is not None:
+            z_ne = _rd(z_info, 0)
+            z_nf = _rd(z_info, 1)
+            z_nl = _rd(z_info, 2)
+            z_nefc = _rd(z_info, 3)
+            z_nb = _rd(z_info, 4)
+            z_nnz = _rd(z_info, 5)
+            if any(d is None or not d.data for d in (z_ne, z_nf, z_nl, z_nefc, z_nb, z_nnz)):
+                return False
+        else:
+            z_ne = z_nf = z_nl = z_nefc = z_nb = z_nnz = None
 
         # Validate common scalars/arrays across matched stages
         nv = None
         njmax = None
         dflags = None
         refsafe_bit = None
-        ts_d = invw_d = qpos_d = qvel_d = jqpos_d = jdof_d = None
+        ts_d = invw_d = qpos_d = qvel_d = jqpos_d = jdof_d = nefc_d = None
         etype_d = eid_d = eJ_d = epos_d = emrg_d = eD_d = evel_d = earef_d = efl_d = None
 
         ok = True
@@ -14475,22 +16614,22 @@ def _plan_pass19_dense_noncontact_efc_fusion(
         ct_eq = ct_fric = ct_lim = 0
 
         def _check_common(c_nv, c_njmax, c_dflags, c_rs, c_ts, c_invw, c_qvel, c_nefc, c_et, c_ei, c_eJ, c_ep, c_em, c_eD, c_ev, c_ea, c_ef):
-            nonlocal nv, njmax, dflags, refsafe_bit, ts_d, invw_d, qvel_d, etype_d, eid_d, eJ_d, epos_d, emrg_d, eD_d, evel_d, earef_d, efl_d
+            nonlocal nv, njmax, dflags, refsafe_bit, ts_d, invw_d, qvel_d, nefc_d, etype_d, eid_d, eJ_d, epos_d, emrg_d, eD_d, evel_d, earef_d, efl_d
             if any(x is None for x in (c_nv, c_njmax, c_dflags)) or any(x is None or not x.data for x in (c_ts, c_invw, c_qvel, c_nefc, c_et, c_ei, c_eJ, c_ep, c_em, c_eD, c_ev, c_ea, c_ef)):
                 return False
             if c_nv <= 0 or c_nv > 64 or c_njmax <= 0:
                 return False
-            if c_nefc.data != z_nefc.data:
+            if z_nefc is not None and c_nefc.data != z_nefc.data:
                 return False
             if nv is None:
                 nv, njmax, dflags, refsafe_bit = c_nv, c_njmax, c_dflags, c_rs
-                ts_d, invw_d, qvel_d = c_ts, c_invw, c_qvel
+                ts_d, invw_d, qvel_d, nefc_d = c_ts, c_invw, c_qvel, c_nefc
                 etype_d, eid_d, eJ_d, epos_d, emrg_d, eD_d, evel_d, earef_d, efl_d = c_et, c_ei, c_eJ, c_ep, c_em, c_eD, c_ev, c_ea, c_ef
             else:
                 if (c_nv, c_njmax, c_dflags, c_rs) != (nv, njmax, dflags, refsafe_bit):
                     return False
-                if (c_ts.data, c_invw.data, c_qvel.data, c_et.data, c_ei.data, c_eJ.data, c_ep.data, c_em.data, c_eD.data, c_ev.data, c_ea.data, c_ef.data) != (
-                    ts_d.data, invw_d.data, qvel_d.data, etype_d.data, eid_d.data, eJ_d.data, epos_d.data, emrg_d.data, eD_d.data, evel_d.data, earef_d.data, efl_d.data
+                if (c_nefc.data, c_ts.data, c_invw.data, c_qvel.data, c_et.data, c_ei.data, c_eJ.data, c_ep.data, c_em.data, c_eD.data, c_ev.data, c_ea.data, c_ef.data) != (
+                    nefc_d.data, ts_d.data, invw_d.data, qvel_d.data, etype_d.data, eid_d.data, eJ_d.data, epos_d.data, emrg_d.data, eD_d.data, evel_d.data, earef_d.data, efl_d.data
                 ):
                     return False
             return True
@@ -14499,6 +16638,7 @@ def _plan_pass19_dense_noncontact_efc_fusion(
         qpos0_d = eq_o1 = eq_o2 = eq_sr = eq_si = eq_da = eq_adr = eq_act = None
         dof_sr = dof_si = dof_fl = dof_fadr = None
         jnt_sr = jnt_si = jnt_rng = jnt_mrg = lim_adr = None
+        c_ne = c_nf = c_nl = None
 
         if eq_info is not None:
             em = _EQ_JOINT_DENSE_REGISTRY[eq_info.func]
@@ -14514,7 +16654,8 @@ def _plan_pass19_dense_noncontact_efc_fusion(
                 qpos_d, eq_act = _rd(eq_info, 13), _rd(eq_info, 15)
                 if (
                     c_ne is None
-                    or c_ne.data != z_ne.data
+                    or not c_ne.data
+                    or (z_ne is not None and c_ne.data != z_ne.data)
                     or any(d is None or not d.data for d in (qpos0_d, jqpos_d, jdof_d, eq_o1, eq_o2, eq_sr, eq_si, eq_da, eq_adr, qpos_d, eq_act))
                     or not _check_common(
                         _read_scalar_i32(eq_info.kernel_params, 0),
@@ -14540,7 +16681,8 @@ def _plan_pass19_dense_noncontact_efc_fusion(
                 dof_sr, dof_si, dof_fl, dof_fadr = _rd(fric_info, 3), _rd(fric_info, 4), _rd(fric_info, 5), _rd(fric_info, 24)
                 if (
                     c_nf is None
-                    or c_nf.data != z_nf.data
+                    or not c_nf.data
+                    or (z_nf is not None and c_nf.data != z_nf.data)
                     or any(d is None or not d.data for d in (dof_sr, dof_si, dof_fl, dof_fadr))
                     or not _check_common(
                         c_nv_f,
@@ -14568,7 +16710,8 @@ def _plan_pass19_dense_noncontact_efc_fusion(
                 l_qpos = _rd(lim_info, 11)
                 if (
                     c_nl is None
-                    or c_nl.data != z_nl.data
+                    or not c_nl.data
+                    or (z_nl is not None and c_nl.data != z_nl.data)
                     or any(d is None or not d.data for d in (l_jqpos, l_jdof, jnt_sr, jnt_si, jnt_rng, jnt_mrg, lim_adr, l_qpos))
                     or (qpos_d is not None and l_qpos.data != qpos_d.data)
                     or (jqpos_d is not None and l_jqpos.data != jqpos_d.data)
@@ -14589,12 +16732,12 @@ def _plan_pass19_dense_noncontact_efc_fusion(
                     jqpos_d = l_jqpos
                     jdof_d = l_jdof
 
-        if not ok or nv is None or eJ_d is None:
-            continue
+        if not ok or nv is None or eJ_d is None or nefc_d is None:
+            return False
 
         # Check contiguous innermost dimension for all arrays
         if eJ_d.strides[2] != 4:
-            continue
+            return False
 
         one_thread = int(nv) <= 16 and int(nlim_sh) <= 16 and int(neq_jnt) <= 16 and nworld >= 4096
         fn_ptr = _compile_fused_dense_noncontact_efc(
@@ -14602,9 +16745,11 @@ def _plan_pass19_dense_noncontact_efc_fusion(
             eq_info is not None, fric_info is not None, lim_info is not None,
             ct_eq, ct_fric, ct_lim, int(refsafe_bit),
             one_thread_per_world=one_thread,
+            static_nv=int(nv) if one_thread else 0,
+            append_mode=append_mode,
         )
         if not fn_ptr:
-            continue
+            return False
 
         args_obj = _DenseNonContactEfcArgs(
             nworld=nworld,
@@ -14621,12 +16766,12 @@ def _plan_pass19_dense_noncontact_efc_fusion(
             qvel_in=int(qvel_d.data),
             jnt_qposadr=int(jqpos_d.data) if jqpos_d is not None else 0,
             jnt_dofadr=int(jdof_d.data) if jdof_d is not None else 0,
-            ne_out=int(z_ne.data),
-            nf_out=int(z_nf.data),
-            nl_out=int(z_nl.data),
-            nefc_out=int(z_nefc.data),
-            jtdaj_nblock_out=int(z_nb.data),
-            efc_nnz_out=int(z_nnz.data),
+            ne_out=int(z_ne.data) if z_ne is not None else (int(c_ne.data) if c_ne is not None else 0),
+            nf_out=int(z_nf.data) if z_nf is not None else (int(c_nf.data) if c_nf is not None else 0),
+            nl_out=int(z_nl.data) if z_nl is not None else (int(c_nl.data) if c_nl is not None else 0),
+            nefc_out=int(z_nefc.data) if z_nefc is not None else int(nefc_d.data),
+            jtdaj_nblock_out=int(z_nb.data) if z_nb is not None else 0,
+            efc_nnz_out=int(z_nnz.data) if z_nnz is not None else 0,
             efc_type_out=int(etype_d.data),
             efc_id_out=int(eid_d.data),
             efc_J_out=int(eJ_d.data),
@@ -14696,7 +16841,7 @@ def _plan_pass19_dense_noncontact_efc_fusion(
         args_size = ctypes.sizeof(_DenseNonContactEfcArgs)
         host_buf = core.wp_hip_graph_alloc_host_params(ctypes.c_void_p(parent_graph), ctypes.c_size_t(16 + args_size))
         if not host_buf:
-            continue
+            return False
         arg_addr = int(host_buf) + 16
         ctypes.memmove(arg_addr, ctypes.byref(args_obj), args_size)
         ctypes.c_uint64.from_address(int(host_buf)).value = arg_addr
@@ -14707,14 +16852,99 @@ def _plan_pass19_dense_noncontact_efc_fusion(
         else:
             new_grid = ((nworld + 3) // 4, 1, 1)
             new_blk = (128, 1, 1)
-        if _set_kernel_node_info(core, z_node, fn_ptr, new_grid, new_blk, 0, int(host_buf), ok_ret):
-            for cn in chain_nodes:
+        if _set_kernel_node_info(core, anchor_node, fn_ptr, new_grid, new_blk, 0, int(host_buf), ok_ret):
+            for cn in rm_nodes:
                 core.wp_hip_graph_bypass_and_destroy_node(
                     ctypes.c_void_p(parent_graph), ctypes.c_void_p(cn)
                 )
                 used_nodes.add(cn)
-            used_nodes.add(z_node)
+            used_nodes.add(anchor_node)
+            return True
+        return False
+
+    # 1. Zero-anchored chains: _zero_constraint_counts -> [eq_joint] -> [fric_dof] -> [lim_sh]
+    for z_node, z_info in p_kernels.items():
+        if z_node in used_nodes or z_info.func not in _ZERO_EFC_COUNTS_REGISTRY:
+            continue
+        z_bounds = _read_launch_bounds(z_info.kernel_params, 1)
+        if z_bounds is None:
+            continue
+        nworld = int(z_bounds.shape[0])
+        if nworld <= 0:
+            continue
+
+        eq_info: _KernelNodeInfo | None = None
+        fric_info: _KernelNodeInfo | None = None
+        lim_info: _KernelNodeInfo | None = None
+        chain_nodes: list[int] = []
+        cur_node = z_node
+        stage = 0
+        while stage < 3:
+            nxt = _next_kernel(cur_node)
+            if nxt is None or nxt.node in used_nodes:
+                break
+            if stage < 1 and nxt.func in _EQ_JOINT_DENSE_REGISTRY:
+                eq_info = nxt
+                chain_nodes.append(nxt.node)
+                cur_node = nxt.node
+                stage = 1
+            elif stage < 2 and nxt.func in _FRIC_DOF_DENSE_REGISTRY:
+                fric_info = nxt
+                chain_nodes.append(nxt.node)
+                cur_node = nxt.node
+                stage = 2
+            elif stage < 3 and nxt.func in _LIM_SH_DENSE_REGISTRY:
+                lim_info = nxt
+                chain_nodes.append(nxt.node)
+                cur_node = nxt.node
+                stage = 3
+            else:
+                break
+
+        if chain_nodes and _try_fuse_dense_chain(z_node, z_info, eq_info, fric_info, lim_info, chain_nodes, nworld):
             fused += 1
+
+    # 2. Append-mode chains (e.g. after _equality_weld): [eq_joint] -> [fric_dof] -> [lim_sh]
+    for start_stage in (1, 2, 3):
+        for s_node, s_info in p_kernels.items():
+            if s_node in used_nodes:
+                continue
+            eq_info = fric_info = lim_info = None
+            if start_stage == 1 and s_info.func in _EQ_JOINT_DENSE_REGISTRY:
+                eq_info = s_info
+            elif start_stage == 2 and s_info.func in _FRIC_DOF_DENSE_REGISTRY:
+                fric_info = s_info
+            elif start_stage == 3 and s_info.func in _LIM_SH_DENSE_REGISTRY:
+                lim_info = s_info
+            else:
+                continue
+            s_bounds = _read_launch_bounds(s_info.kernel_params, 2)
+            if s_bounds is None:
+                continue
+            nworld = int(s_bounds.shape[0])
+            if nworld <= 0:
+                continue
+            rm_nodes: list[int] = []
+            cur_node = s_node
+            stage = start_stage
+            while stage < 3:
+                nxt = _next_kernel(cur_node)
+                if nxt is None or nxt.node in used_nodes:
+                    break
+                if stage < 2 and nxt.func in _FRIC_DOF_DENSE_REGISTRY:
+                    fric_info = nxt
+                    rm_nodes.append(nxt.node)
+                    cur_node = nxt.node
+                    stage = 2
+                elif stage < 3 and nxt.func in _LIM_SH_DENSE_REGISTRY:
+                    lim_info = nxt
+                    rm_nodes.append(nxt.node)
+                    cur_node = nxt.node
+                    stage = 3
+                else:
+                    break
+            if _try_fuse_dense_chain(s_node, None, eq_info, fric_info, lim_info, rm_nodes, nworld):
+                fused += 1
 
     return fused
 
@@ -15908,9 +18138,18 @@ def _plan_pass21_all_tendon_transmission(
                     nt = int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(mid)))
                     if nt in _TR_SPMV:
                         continue
-                    if nt == _NODE_TYPE_MEMSET:
-                        msp = _get_hip_memset_node_span(mid)
-                        if msp is None or any(_ranges_overlap(msp[0], msp[1], s[0], s[1]) for s in no_write_spans):
+                    ms_spans = _get_any_memset_node_spans(core, mid, p_kernels.get(mid))
+                    if ms_spans is not None:
+                        if any(
+                            _ranges_overlap(mp, mn, s[0], s[1]) for mp, mn, _ in ms_spans for s in no_write_spans
+                        ):
+                            return False
+                        continue
+                    mc_sp = _get_any_memcpy_node_spans(core, mid, p_kernels.get(mid))
+                    if mc_sp is not None:
+                        if _ranges_overlap(mc_sp[0], mc_sp[2], out_span[0], out_span[1]) or any(
+                            _ranges_overlap(mc_sp[1], mc_sp[2], s[0], s[1]) for s in no_write_spans
+                        ):
                             return False
                         continue
                     mki = p_kernels.get(mid)
@@ -16071,12 +18310,13 @@ def _plan_pass21_all_tendon_transmission(
                 core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(c_info.node))
             if ten_info is not None:
                 core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(ten_info.node))
-            # Also bypass preceding memset of moment_nnz if directly connected
+            # Also bypass preceding memset / wp_hip_zero_* of moment_nnz if directly connected
             for prev in p_rev.get(t_node, ()):
-                if int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(prev))) == _NODE_TYPE_MEMSET:
-                    span = _get_hip_memset_node_span(prev)
-                    if span is not None and span[0] == int(mom_nnz.data) and len(p_fwd.get(prev, ())) == 1:
-                        core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(prev))
+                z_spans = _get_zero_node_spans(core, prev, p_kernels.get(prev))
+                if z_spans and len(p_fwd.get(prev, ())) == 1:
+                    hit = next(((zp, zn) for zp, zn in z_spans if zp == int(mom_nnz.data)), None)
+                    if hit is not None:
+                        _absorb_zero_spans_from_node(core, parent_graph, parent_graph, prev, {hit}, ok_ret)
                         break
             rewritten += 1
 
@@ -17325,7 +19565,7 @@ def _plan_pass22_shared_tree_collapse(
                 continue
             nbody = int(cvel.shape[1])
             nv = int(qvel.shape[1])
-            if nbody > 40 or nv > 40 or nv <= 0 or has_sleep:
+            if nbody > 64 or nv > 64 or nv <= 0 or has_sleep:
                 continue
             topo = _extract_shared_topo(bbst, bbr, nbranch, nbody)
             if topo is None:
@@ -17355,7 +19595,7 @@ def _plan_pass22_shared_tree_collapse(
             # Try level-parallel wave32 for wide trees when 1-thread/world wpw=16 overflows 32KB LDS
             cv_lvl_done = False
             if (
-                24 <= nbody <= 32
+                24 <= nbody <= 64
                 and (2 * 16 * (nv * 6 + nbody * 6 + nv) * 4 > 32768)
                 and os.environ.get("WARP_HIP_COMVEL_LEVEL_WAVE32", "1") != "0"
             ):
@@ -17366,7 +19606,7 @@ def _plan_pass22_shared_tree_collapse(
                     d_map[b_i] = d_b
                     l_dict.setdefault(d_b, []).append((b_i, p_i))
                 nlv = max(l_dict.keys())
-                if 2 * (nbody - 1) >= 5 * nlv and max(len(v) for v in l_dict.values()) <= 32:
+                if (nbody > 32 or 2 * (nbody - 1) >= 5 * nlv) and max(len(v) for v in l_dict.values()) <= 32:
                     lvl_smem = 4 * (nv * 6 + nbody * 6 + nv) * 4
                     if lvl_smem <= 32768:
                         fn_lvl = _compile_comvel_level_wave32(device, runtime, has_root, has_sleep)
@@ -17927,9 +20167,9 @@ __device__ __forceinline__ float _compute_dof_damp_deriv(const DerivSmoothVelArg
 """
 
 
-def _compile_fused_deriv_smooth_vel(device, runtime, small_coal: bool) -> int | None:
-    """Compile fused deriv_smooth_vel kernel (Mode A: 16-worlds/wave32 coalesced for nC<=64; Mode B: 1-block/world LDS)."""
-    key = (device.ordinal, small_coal)
+def _compile_fused_deriv_smooth_vel(device, runtime, mode: int) -> int | None:
+    """Compile fused deriv_smooth_vel kernel (mode 1: coal16; mode 2: 4-worlds/WG wave32; mode 0: blk128)."""
+    key = (device.ordinal, mode)
     cached = _FUSED_DERIV_SMOOTH_CACHE.get(key)
     if cached is not None:
         return cached[1]
@@ -17941,9 +20181,10 @@ def _compile_fused_deriv_smooth_vel(device, runtime, small_coal: bool) -> int | 
     if not cache_dir:
         return None
 
-    kernel_name = f"hip_fused_deriv_smooth_vel_{'coal16' if small_coal else 'blk128'}"
+    mode_tag = "coal16" if mode == 1 else ("w32x4" if mode == 2 else "blk128")
+    kernel_name = f"hip_fused_deriv_smooth_vel_{mode_tag}"
     header = _DERIV_SMOOTH_VEL_HEADER
-    if small_coal:
+    if mode == 1:
         body = f"""
 // Mode A: 16 worlds per wave32, 4 waves = 64 worlds per 128-thread block, 100% coalesced M read & qDeriv write, 0 atomics
 extern "C" __launch_bounds__(128) __global__ void {kernel_name}(DerivSmoothVelArgs a)
@@ -18019,6 +20260,73 @@ extern "C" __launch_bounds__(128) __global__ void {kernel_name}(DerivSmoothVelAr
                 g_out[idx] = g_M[idx] - ts[wi % a.ts_len] * s_qd[idx];
             }}
         }}
+    }}
+}}
+"""
+    elif mode == 2:
+        body = f"""
+// Mode W: 4 worlds per 128-thread block (1 wave32 per world), wave-barrier only (0 __syncthreads)
+extern "C" __launch_bounds__(128) __global__ void {kernel_name}(DerivSmoothVelArgs a)
+{{
+    const int wave = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int w = static_cast<int>(blockIdx.x) * 4 + wave;
+    if (w >= a.nworld) return;
+    const int nC = a.nC;
+
+    extern __shared__ float smem[];
+    float* __restrict__ s_qd = smem + wave * nC;
+    for (int m = lane; m < nC; m += 32) {{
+        s_qd[m] = 0.0f;
+    }}
+    asm volatile("" ::: "memory");
+    __builtin_amdgcn_wave_barrier();
+
+    const int* __restrict__ M_elemid = reinterpret_cast<const int*>(a.M_elemid);
+    const int* __restrict__ mrnnz_w = reinterpret_cast<const int*>(a.moment_rownnz) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_mrnnz);
+    const int* __restrict__ mradr_w = reinterpret_cast<const int*>(a.moment_rowadr) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_mradr);
+    const int* __restrict__ mcol_w = reinterpret_cast<const int*>(a.moment_colind) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_mcol);
+    const float* __restrict__ amom_w = reinterpret_cast<const float*>(a.actuator_moment) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_amom);
+
+    for (int act = lane; act < a.nu; act += 32) {{
+        const float vel = _compute_act_vel(a, w, act);
+        if (vel == 0.0f) continue;
+        const int rownnz = mrnnz_w[act];
+        const int rowadr = mradr_w[act];
+        for (int i = 0; i < rownnz; ++i) {{
+            const float mi = amom_w[rowadr + i];
+            if (mi == 0.0f) continue;
+            const int dofi = mcol_w[rowadr + i];
+            for (int j = 0; j <= i; ++j) {{
+                const float mj = amom_w[rowadr + j];
+                if (mj == 0.0f) continue;
+                const int dofj = mcol_w[rowadr + j];
+                const int elemid = M_elemid[static_cast<size_t>(dofi) * static_cast<size_t>(a.s0_melem) + dofj];
+                if (elemid >= 0) {{
+                    atomicAdd(&s_qd[elemid], mi * mj * vel);
+                }}
+            }}
+        }}
+    }}
+    asm volatile("" ::: "memory");
+    __builtin_amdgcn_wave_barrier();
+
+    const float dt = reinterpret_cast<const float*>(a.opt_timestep)[(a.ts_len > 1) ? (w % a.ts_len) : 0];
+    const int* __restrict__ M_colind = reinterpret_cast<const int*>(a.M_colind);
+    const int* __restrict__ M_hinit_i = reinterpret_cast<const int*>(a.M_hinit_i);
+    const float* __restrict__ M_w = reinterpret_cast<const float*>(a.M_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_M);
+    float* __restrict__ out_w = reinterpret_cast<float*>(a.qDeriv_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qDeriv);
+    const bool do_damp = !(a.opt_disableflags & a.damper_bit);
+
+    for (int madr = lane; madr < nC; madr += 32) {{
+        float qd = s_qd[madr];
+        if (do_damp) {{
+            const int dofiid = M_hinit_i[madr];
+            if (dofiid == M_colind[madr]) {{
+                qd -= _compute_dof_damp_deriv(a, w, dofiid);
+            }}
+        }}
+        out_w[madr] = M_w[madr] - dt * qd;
     }}
 }}
 """
@@ -18194,7 +20502,7 @@ def _plan_pass23_deriv_smooth_vel_fusion(
                 return None
             visited.add(prv)
             nt = int(core.wp_hip_graph_node_get_type(ctypes.c_void_p(prv)))
-            if nt == _NODE_TYPE_MEMSET:
+            if nt == _NODE_TYPE_MEMSET or _get_memops_zero_spans(p_kernels.get(prv)) is not None:
                 return prv
             if nt in _TR:
                 cur = prv
@@ -18250,9 +20558,13 @@ def _plan_pass23_deriv_smooth_vel_fusion(
         # Require a preceding zero-memset or built-in zero-fill kernel on qDeriv_out
         # (fused kernel initializes s_qd = 0.0f and overwrites qDeriv_out).
         ms_node = _prev_memset(v_node)
+        ms_absorb_span: tuple[int, int] | None = None
         if ms_node is not None and ms_node not in used_nodes:
-            ms_info = _get_hip_memset_node_info(ms_node)
-            if ms_info is None or ms_info[0] != int(p_qd_out.data) or ms_info[2] != 0:
+            z_spans = _get_zero_node_spans(core, ms_node, p_kernels.get(ms_node))
+            hit = next(((zp, zn) for zp, zn in (z_spans or ()) if zp == int(p_qd_out.data)), None)
+            if hit is not None:
+                ms_absorb_span = hit
+            else:
                 ms_node = None
         else:
             ms_node = None
@@ -18392,7 +20704,8 @@ def _plan_pass23_deriv_smooth_vel_fusion(
             and int(M_in.strides[0]) == nC * 4
             and int(p_qd_out.strides[0]) == nC * 4
         )
-        fn_ptr = _compile_fused_deriv_smooth_vel(device, runtime, small_coal)
+        mode = 1 if small_coal else (2 if (nC <= 1024 and nworld >= 256) else 0)
+        fn_ptr = _compile_fused_deriv_smooth_vel(device, runtime, mode)
         if not fn_ptr:
             continue
 
@@ -18447,10 +20760,14 @@ def _plan_pass23_deriv_smooth_vel_fusion(
         ctypes.memmove(arg_addr, ctypes.byref(args_obj), args_size)
         ctypes.c_uint64.from_address(int(host_buf)).value = arg_addr
 
-        if small_coal:
+        if mode == 1:
             grid = ((nworld + 63) // 64, 1, 1)
             blk = (128, 1, 1)
             smem_bytes = 4 * 16 * nC * 4
+        elif mode == 2:
+            grid = ((nworld + 3) // 4, 1, 1)
+            blk = (128, 1, 1)
+            smem_bytes = 4 * nC * 4
         else:
             grid = (nworld, 1, 1)
             blk = (128, 1, 1)
@@ -18458,8 +20775,15 @@ def _plan_pass23_deriv_smooth_vel_fusion(
 
         if _set_kernel_node_info(core, p_info.node, fn_ptr, grid, blk, smem_bytes, int(host_buf), ok_ret):
             if ms_node is not None:
-                core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(ms_node))
-                used_nodes.add(ms_node)
+                if ms_absorb_span is not None:
+                    _, dest_m23 = _absorb_zero_spans_from_node(
+                        core, parent_graph, parent_graph, ms_node, {ms_absorb_span}, ok_ret
+                    )
+                    if dest_m23:
+                        used_nodes.add(ms_node)
+                else:
+                    core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(ms_node))
+                    used_nodes.add(ms_node)
             core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(v_node))
             core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(s_info.node))
             used_nodes.update((v_node, s_info.node, p_info.node))
@@ -19643,8 +21967,8 @@ class _FullKinArgs(ctypes.Structure):
     ]
 
 
-def _compile_fused_full_kinematics(device, runtime, has_site: bool, has_cam: bool, has_light: bool, lanes: int = 32) -> int | None:
-    key = (device.ordinal, has_site, has_cam, has_light, lanes)
+def _compile_fused_full_kinematics(device, runtime, has_site: bool, has_cam: bool, has_light: bool, lanes: int, cache_trig: bool) -> int | None:
+    key = (device.ordinal, has_site, has_cam, has_light, lanes, cache_trig)
     cached = _FUSED_FULL_KIN_CACHE.get(key)
     if cached is not None:
         return cached[1]
@@ -19658,8 +21982,9 @@ def _compile_fused_full_kinematics(device, runtime, has_site: bool, has_cam: boo
 
     blk_sz = 128
     wpb = blk_sz // lanes
-    shift = 4 if lanes == 16 else 5
+    shift = {4: 2, 8: 3, 16: 4, 32: 5, 64: 6}[lanes]
     mask = lanes - 1
+    fk_sync = "__syncthreads();" if lanes > 32 else "__builtin_amdgcn_wave_barrier();"
     kernel_name = f"hip_fused_full_kin_s{int(has_site)}_c{int(has_cam)}_l{int(has_light)}_w{lanes}_b{blk_sz}"
     src = f"""#include <hip/hip_runtime.h>
 #include <stdint.h>
@@ -19748,7 +22073,8 @@ extern "C" __launch_bounds__({blk_sz}) __global__ void {kernel_name}(FullKinArgs
     extern __shared__ float smem[];
     const int pos_f = (nbody * 3 + 3) & ~3;
     const int jnt_f = (njnt * 3 + 3) & ~3;
-    const int trig_f = ({32 if lanes == 16 else 0});
+    const int trig_n = (njnt + 3) & ~3;
+    const int trig_f = ({2 if cache_trig else 0}) * trig_n;
     const int per_w = (pos_f + nbody * 4 + nbody * 6 + jnt_f * 2 + trig_f + ((nbody + 3) >> 2) + 3) & ~3;
     float* __restrict__ s_xpos = smem + sub * per_w;
     float4* __restrict__ s_xquat = reinterpret_cast<float4*>(s_xpos + pos_f);
@@ -19757,7 +22083,7 @@ extern "C" __launch_bounds__({blk_sz}) __global__ void {kernel_name}(FullKinArgs
     float* __restrict__ s_xanc = s_scom + nbody * 3;
     float* __restrict__ s_xax = s_xanc + jnt_f;
     float* __restrict__ s_sin = s_xax + jnt_f;
-    float* __restrict__ s_cos = s_sin + ({16 if lanes == 16 else 0});
+    float* __restrict__ s_cos = s_sin + ({1 if cache_trig else 0}) * trig_n;
     uint8_t* __restrict__ s_static = reinterpret_cast<uint8_t*>(s_xax + jnt_f + trig_f);
 
     float* __restrict__ xpos_w = reinterpret_cast<float*>(a.xpos_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_xpos);
@@ -19770,7 +22096,7 @@ extern "C" __launch_bounds__({blk_sz}) __global__ void {kernel_name}(FullKinArgs
         s_xpos[0] = xpos_w[0]; s_xpos[1] = xpos_w[1]; s_xpos[2] = xpos_w[2];
         s_xquat[0] = xquat_w[0];
     }}
-    __builtin_amdgcn_wave_barrier();
+    {fk_sync}
 
     const int* __restrict__ level_starts = reinterpret_cast<const int*>(a.level_starts);
     const int* __restrict__ level_bodies = reinterpret_cast<const int*>(a.level_bodies);
@@ -19790,13 +22116,15 @@ extern "C" __launch_bounds__({blk_sz}) __global__ void {kernel_name}(FullKinArgs
     const float* __restrict__ mpos_w = reinterpret_cast<const float*>(a.mocap_pos_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_mpos);
     const float4* __restrict__ mquat_w = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(a.mocap_quat_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_mquat));
 
-    if constexpr ({1 if lanes == 16 else 0}) {{
-        if (tid < njnt && jnt_type[tid] == a.jt_hinge) {{
-            const int qadr = jnt_qposadr[tid];
-            const float half = (qpos_w[qadr] - qpos0_w[qadr]) * 0.5f;
-            sincosf(half, &s_sin[tid], &s_cos[tid]);
+    if constexpr ({1 if cache_trig else 0}) {{
+        for (int j = tid; j < njnt; j += {lanes}) {{
+            if (jnt_type[j] == a.jt_hinge) {{
+                const int qadr = jnt_qposadr[j];
+                const float half = (qpos_w[qadr] - qpos0_w[qadr]) * 0.5f;
+                sincosf(half, &s_sin[j], &s_cos[j]);
+            }}
         }}
-        __builtin_amdgcn_wave_barrier();
+        {fk_sync}
     }}
 
     for (int d = 0; d < a.nlevels; ++d) {{
@@ -19862,7 +22190,7 @@ extern "C" __launch_bounds__({blk_sz}) __global__ void {kernel_name}(FullKinArgs
                         px += xax_x * dd; py += xax_y * dd; pz += xax_z * dd;
                     }} else if (jt == a.jt_hinge) {{
                         float s, c;
-                        if constexpr ({1 if lanes == 16 else 0}) {{
+                        if constexpr ({1 if cache_trig else 0}) {{
                             s = s_sin[jntadr]; c = s_cos[jntadr];
                         }} else {{
                             const float half = (qpos_w[qadr] - qpos0_w[qadr]) * 0.5f;
@@ -19883,37 +22211,42 @@ extern "C" __launch_bounds__({blk_sz}) __global__ void {kernel_name}(FullKinArgs
                 s_xquat[bodyid] = xq;
             }}
         }}
-        __builtin_amdgcn_wave_barrier();
+        {fk_sync}
     }}
 
     // Phase 1: Write xpos/xquat/xanc/xax to DRAM + _compute_body_inertial_frames from LDS
     const int* __restrict__ body_rootid = reinterpret_cast<const int*>(a.body_rootid);
-    float4 xiq_reg = make_float4(1.0f, 0.0f, 0.0f, 0.0f);
-    if (tid < nbody) {{
-        const float px = s_xpos[tid * 3 + 0], py = s_xpos[tid * 3 + 1], pz = s_xpos[tid * 3 + 2];
-        const float4 xq = s_xquat[tid];
-        if (tid > 0) {{
-            xpos_w[tid * 3 + 0] = px; xpos_w[tid * 3 + 1] = py; xpos_w[tid * 3 + 2] = pz;
-            xquat_w[tid] = xq;
-        }}
-        s_static[tid] = (reinterpret_cast<const int*>(a.body_weldid)[tid] == 0 && body_mocapid[body_rootid[tid]] == -1) ? 1u : 0u;
+    float4 xiq_reg0 = make_float4(1.0f, 0.0f, 0.0f, 0.0f);
+    float4 xiq_reg1 = make_float4(1.0f, 0.0f, 0.0f, 0.0f);
+    {{
         const float* __restrict__ bipos_w = reinterpret_cast<const float*>(a.body_ipos) + static_cast<size_t>((a.bipos_len > 1) ? (w % a.bipos_len) : 0) * static_cast<size_t>(a.s0_bipos);
         const float4* __restrict__ biquat_w = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(a.body_iquat) + static_cast<size_t>((a.biquat_len > 1) ? (w % a.biquat_len) : 0) * static_cast<size_t>(a.s0_biquat));
-        float rx, ry, rz;
-        _rot_vec_q(bipos_w[tid * 3 + 0], bipos_w[tid * 3 + 1], bipos_w[tid * 3 + 2], xq, rx, ry, rz);
-        const float ox = px + rx, oy = py + ry, oz = pz + rz;
-        xiq_reg = _mul_q(xq, biquat_w[tid]);
-        s_xipos[tid * 3 + 0] = ox; s_xipos[tid * 3 + 1] = oy; s_xipos[tid * 3 + 2] = oz;
         float* __restrict__ xipos_w = reinterpret_cast<float*>(a.xipos_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_xipos);
         float4* __restrict__ xiquat_w = reinterpret_cast<float4*>(reinterpret_cast<float*>(a.xiquat_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_xiquat));
-        xipos_w[tid * 3 + 0] = ox; xipos_w[tid * 3 + 1] = oy; xipos_w[tid * 3 + 2] = oz;
-        xiquat_w[tid] = xiq_reg;
+        for (int b = tid, bi = 0; b < nbody; b += {lanes}, ++bi) {{
+            const float px = s_xpos[b * 3 + 0], py = s_xpos[b * 3 + 1], pz = s_xpos[b * 3 + 2];
+            const float4 xq = s_xquat[b];
+            if (b > 0) {{
+                xpos_w[b * 3 + 0] = px; xpos_w[b * 3 + 1] = py; xpos_w[b * 3 + 2] = pz;
+                xquat_w[b] = xq;
+            }}
+            s_static[b] = (reinterpret_cast<const int*>(a.body_weldid)[b] == 0 && body_mocapid[body_rootid[b]] == -1) ? 1u : 0u;
+            float rx, ry, rz;
+            _rot_vec_q(bipos_w[b * 3 + 0], bipos_w[b * 3 + 1], bipos_w[b * 3 + 2], xq, rx, ry, rz);
+            const float ox = px + rx, oy = py + ry, oz = pz + rz;
+            const float4 xiq = _mul_q(xq, biquat_w[b]);
+            if (bi == 0) xiq_reg0 = xiq;
+            else xiq_reg1 = xiq;
+            s_xipos[b * 3 + 0] = ox; s_xipos[b * 3 + 1] = oy; s_xipos[b * 3 + 2] = oz;
+            xipos_w[b * 3 + 0] = ox; xipos_w[b * 3 + 1] = oy; xipos_w[b * 3 + 2] = oz;
+            xiquat_w[b] = xiq;
+        }}
     }}
-    if (tid < njnt) {{
-        xanc_w[tid * 3 + 0] = s_xanc[tid * 3 + 0]; xanc_w[tid * 3 + 1] = s_xanc[tid * 3 + 1]; xanc_w[tid * 3 + 2] = s_xanc[tid * 3 + 2];
-        xax_w[tid * 3 + 0] = s_xax[tid * 3 + 0]; xax_w[tid * 3 + 1] = s_xax[tid * 3 + 1]; xax_w[tid * 3 + 2] = s_xax[tid * 3 + 2];
+    for (int j = tid; j < njnt; j += {lanes}) {{
+        xanc_w[j * 3 + 0] = s_xanc[j * 3 + 0]; xanc_w[j * 3 + 1] = s_xanc[j * 3 + 1]; xanc_w[j * 3 + 2] = s_xanc[j * 3 + 2];
+        xax_w[j * 3 + 0] = s_xax[j * 3 + 0]; xax_w[j * 3 + 1] = s_xax[j * 3 + 1]; xax_w[j * 3 + 2] = s_xax[j * 3 + 2];
     }}
-    __builtin_amdgcn_wave_barrier();
+    {fk_sync}
 
     // Phase 2: _subtree_com (bodyid > 0)
     const float* __restrict__ bmass_w = reinterpret_cast<const float*>(a.body_mass) + static_cast<size_t>((a.bmass_len > 1) ? (w % a.bmass_len) : 0) * static_cast<size_t>(a.s0_bmass);
@@ -19921,26 +22254,27 @@ extern "C" __launch_bounds__({blk_sz}) __global__ void {kernel_name}(FullKinArgs
     const int* __restrict__ bsubnum = reinterpret_cast<const int*>(a.body_subtreenum);
     float* __restrict__ scom_out_w = reinterpret_cast<float*>(a.subtree_com_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_scom);
 
-    if (tid > 0 && tid < nbody) {{
+    for (int b = tid; b < nbody; b += {lanes}) {{
+        if (b == 0) continue;
         float cx = 0.0f, cy = 0.0f, cz = 0.0f;
-        const int end = tid + bsubnum[tid];
-        for (int j = tid; j < end; ++j) {{
+        const int end = b + bsubnum[b];
+        for (int j = b; j < end; ++j) {{
             const float m = bmass_w[j];
             cx += s_xipos[j * 3 + 0] * m;
             cy += s_xipos[j * 3 + 1] * m;
             cz += s_xipos[j * 3 + 2] * m;
         }}
-        const float sm = bsmass_w[tid];
+        const float sm = bsmass_w[b];
         if (sm < 1.0e-15f) {{
-            cx = s_xipos[tid * 3 + 0]; cy = s_xipos[tid * 3 + 1]; cz = s_xipos[tid * 3 + 2];
+            cx = s_xipos[b * 3 + 0]; cy = s_xipos[b * 3 + 1]; cz = s_xipos[b * 3 + 2];
         }} else {{
             const float inv = 1.0f / sm;
             cx *= inv; cy *= inv; cz *= inv;
         }}
-        s_scom[tid * 3 + 0] = cx; s_scom[tid * 3 + 1] = cy; s_scom[tid * 3 + 2] = cz;
-        scom_out_w[tid * 3 + 0] = cx; scom_out_w[tid * 3 + 1] = cy; scom_out_w[tid * 3 + 2] = cz;
+        s_scom[b * 3 + 0] = cx; s_scom[b * 3 + 1] = cy; s_scom[b * 3 + 2] = cz;
+        scom_out_w[b * 3 + 0] = cx; scom_out_w[b * 3 + 1] = cy; scom_out_w[b * 3 + 2] = cz;
     }}
-    __builtin_amdgcn_wave_barrier();
+    {fk_sync}
 
     // Phase 3: _subtree_com_world (bodyid == 0)
     if (tid == 0) {{
@@ -19962,70 +22296,75 @@ extern "C" __launch_bounds__({blk_sz}) __global__ void {kernel_name}(FullKinArgs
         s_scom[0] = cx; s_scom[1] = cy; s_scom[2] = cz;
         scom_out_w[0] = cx; scom_out_w[1] = cy; scom_out_w[2] = cz;
     }}
-    __builtin_amdgcn_wave_barrier();
+    {fk_sync}
 
     // Phase 4: _cinert
-    if (tid < nbody) {{
-        float R[9];
-        _quat_to_mat33(xiq_reg, R);
+    {{
         const float* __restrict__ binert_w = reinterpret_cast<const float*>(a.body_inertia) + static_cast<size_t>((a.binert_len > 1) ? (w % a.binert_len) : 0) * static_cast<size_t>(a.s0_binert);
-        const float ix = binert_w[tid * 3 + 0], iy = binert_w[tid * 3 + 1], iz = binert_w[tid * 3 + 2];
-        const float mass = bmass_w[tid];
-        const int rid = body_rootid[tid];
-        const float dx = s_xipos[tid * 3 + 0] - s_scom[rid * 3 + 0];
-        const float dy = s_xipos[tid * 3 + 1] - s_scom[rid * 3 + 1];
-        const float dz = s_xipos[tid * 3 + 2] - s_scom[rid * 3 + 2];
-        const float r00 = R[0] * ix, r01 = R[1] * iy, r02 = R[2] * iz;
-        const float r10 = R[3] * ix, r11 = R[4] * iy, r12 = R[5] * iz;
-        const float r20 = R[6] * ix, r21 = R[7] * iy, r22 = R[8] * iz;
-        float* __restrict__ ci = reinterpret_cast<float*>(a.cinert_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cinert) + tid * 10;
-        ci[0] = (r00 * R[0] + r01 * R[1] + r02 * R[2]) + mass * (dy * dy + dz * dz);
-        ci[1] = (r10 * R[3] + r11 * R[4] + r12 * R[5]) + mass * (dx * dx + dz * dz);
-        ci[2] = (r20 * R[6] + r21 * R[7] + r22 * R[8]) + mass * (dx * dx + dy * dy);
-        ci[3] = (r00 * R[3] + r01 * R[4] + r02 * R[5]) - mass * dx * dy;
-        ci[4] = (r00 * R[6] + r01 * R[7] + r02 * R[8]) - mass * dx * dz;
-        ci[5] = (r10 * R[6] + r11 * R[7] + r12 * R[8]) - mass * dy * dz;
-        ci[6] = mass * dx; ci[7] = mass * dy; ci[8] = mass * dz; ci[9] = mass;
+        float* __restrict__ ci_base = reinterpret_cast<float*>(a.cinert_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cinert);
+        for (int b = tid, bi = 0; b < nbody; b += {lanes}, ++bi) {{
+            float R[9];
+            _quat_to_mat33((bi == 0) ? xiq_reg0 : xiq_reg1, R);
+            const float ix = binert_w[b * 3 + 0], iy = binert_w[b * 3 + 1], iz = binert_w[b * 3 + 2];
+            const float mass = bmass_w[b];
+            const int rid = body_rootid[b];
+            const float dx = s_xipos[b * 3 + 0] - s_scom[rid * 3 + 0];
+            const float dy = s_xipos[b * 3 + 1] - s_scom[rid * 3 + 1];
+            const float dz = s_xipos[b * 3 + 2] - s_scom[rid * 3 + 2];
+            const float r00 = R[0] * ix, r01 = R[1] * iy, r02 = R[2] * iz;
+            const float r10 = R[3] * ix, r11 = R[4] * iy, r12 = R[5] * iz;
+            const float r20 = R[6] * ix, r21 = R[7] * iy, r22 = R[8] * iz;
+            float* __restrict__ ci = ci_base + b * 10;
+            ci[0] = (r00 * R[0] + r01 * R[1] + r02 * R[2]) + mass * (dy * dy + dz * dz);
+            ci[1] = (r10 * R[3] + r11 * R[4] + r12 * R[5]) + mass * (dx * dx + dz * dz);
+            ci[2] = (r20 * R[6] + r21 * R[7] + r22 * R[8]) + mass * (dx * dx + dy * dy);
+            ci[3] = (r00 * R[3] + r01 * R[4] + r02 * R[5]) - mass * dx * dy;
+            ci[4] = (r00 * R[6] + r01 * R[7] + r02 * R[8]) - mass * dx * dz;
+            ci[5] = (r10 * R[6] + r11 * R[7] + r12 * R[8]) - mass * dy * dz;
+            ci[6] = mass * dx; ci[7] = mass * dy; ci[8] = mass * dz; ci[9] = mass;
+        }}
     }}
 
     // Phase 5: _cdof (directly from LDS s_xanc, s_xax, s_xquat, s_scom!)
-    if (tid < njnt) {{
-        const int bodyid = reinterpret_cast<const int*>(a.jnt_bodyid)[tid];
-        const int dofid = reinterpret_cast<const int*>(a.jnt_dofadr)[tid];
-        const int jt = jnt_type[tid];
-        const int rid = body_rootid[bodyid];
-        const float ox = s_scom[rid * 3 + 0] - s_xanc[tid * 3 + 0];
-        const float oy = s_scom[rid * 3 + 1] - s_xanc[tid * 3 + 1];
-        const float oz = s_scom[rid * 3 + 2] - s_xanc[tid * 3 + 2];
+    {{
         float* __restrict__ cdof_w = reinterpret_cast<float*>(a.cdof_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cdof);
-        if (jt == a.jt_hinge) {{
-            const float ax = s_xax[tid * 3 + 0], ay = s_xax[tid * 3 + 1], az = s_xax[tid * 3 + 2];
-            float* __restrict__ d = cdof_w + dofid * 6;
-            d[0] = ax; d[1] = ay; d[2] = az;
-            d[3] = ay * oz - az * oy; d[4] = az * ox - ax * oz; d[5] = ax * oy - ay * ox;
-        }} else if (jt == a.jt_slide) {{
-            const float ax = s_xax[tid * 3 + 0], ay = s_xax[tid * 3 + 1], az = s_xax[tid * 3 + 2];
-            float* __restrict__ d = cdof_w + dofid * 6;
-            d[0] = 0.0f; d[1] = 0.0f; d[2] = 0.0f; d[3] = ax; d[4] = ay; d[5] = az;
-        }} else if (jt == a.jt_free || jt == a.jt_ball) {{
-            float R[9];
-            _quat_to_mat33(s_xquat[bodyid], R);
-            int base = dofid;
-            if (jt == a.jt_free) {{
-                float* __restrict__ d0 = cdof_w + (base + 0) * 6;
-                d0[0] = 0.0f; d0[1] = 0.0f; d0[2] = 0.0f; d0[3] = 1.0f; d0[4] = 0.0f; d0[5] = 0.0f;
-                float* __restrict__ d1 = cdof_w + (base + 1) * 6;
-                d1[0] = 0.0f; d1[1] = 0.0f; d1[2] = 0.0f; d1[3] = 0.0f; d1[4] = 1.0f; d1[5] = 0.0f;
-                float* __restrict__ d2 = cdof_w + (base + 2) * 6;
-                d2[0] = 0.0f; d2[1] = 0.0f; d2[2] = 0.0f; d2[3] = 0.0f; d2[4] = 0.0f; d2[5] = 1.0f;
-                base += 3;
-            }}
-            #pragma unroll
-            for (int k = 0; k < 3; ++k) {{
-                const float ax = R[k], ay = R[3 + k], az = R[6 + k];
-                float* __restrict__ dk = cdof_w + (base + k) * 6;
-                dk[0] = ax; dk[1] = ay; dk[2] = az;
-                dk[3] = ay * oz - az * oy; dk[4] = az * ox - ax * oz; dk[5] = ax * oy - ay * ox;
+        for (int j = tid; j < njnt; j += {lanes}) {{
+            const int bodyid = reinterpret_cast<const int*>(a.jnt_bodyid)[j];
+            const int dofid = reinterpret_cast<const int*>(a.jnt_dofadr)[j];
+            const int jt = jnt_type[j];
+            const int rid = body_rootid[bodyid];
+            const float ox = s_scom[rid * 3 + 0] - s_xanc[j * 3 + 0];
+            const float oy = s_scom[rid * 3 + 1] - s_xanc[j * 3 + 1];
+            const float oz = s_scom[rid * 3 + 2] - s_xanc[j * 3 + 2];
+            if (jt == a.jt_hinge) {{
+                const float ax = s_xax[j * 3 + 0], ay = s_xax[j * 3 + 1], az = s_xax[j * 3 + 2];
+                float* __restrict__ d = cdof_w + dofid * 6;
+                d[0] = ax; d[1] = ay; d[2] = az;
+                d[3] = ay * oz - az * oy; d[4] = az * ox - ax * oz; d[5] = ax * oy - ay * ox;
+            }} else if (jt == a.jt_slide) {{
+                const float ax = s_xax[j * 3 + 0], ay = s_xax[j * 3 + 1], az = s_xax[j * 3 + 2];
+                float* __restrict__ d = cdof_w + dofid * 6;
+                d[0] = 0.0f; d[1] = 0.0f; d[2] = 0.0f; d[3] = ax; d[4] = ay; d[5] = az;
+            }} else if (jt == a.jt_free || jt == a.jt_ball) {{
+                float R[9];
+                _quat_to_mat33(s_xquat[bodyid], R);
+                int base = dofid;
+                if (jt == a.jt_free) {{
+                    float* __restrict__ d0 = cdof_w + (base + 0) * 6;
+                    d0[0] = 0.0f; d0[1] = 0.0f; d0[2] = 0.0f; d0[3] = 1.0f; d0[4] = 0.0f; d0[5] = 0.0f;
+                    float* __restrict__ d1 = cdof_w + (base + 1) * 6;
+                    d1[0] = 0.0f; d1[1] = 0.0f; d1[2] = 0.0f; d1[3] = 0.0f; d1[4] = 1.0f; d1[5] = 0.0f;
+                    float* __restrict__ d2 = cdof_w + (base + 2) * 6;
+                    d2[0] = 0.0f; d2[1] = 0.0f; d2[2] = 0.0f; d2[3] = 0.0f; d2[4] = 0.0f; d2[5] = 1.0f;
+                    base += 3;
+                }}
+                #pragma unroll
+                for (int k = 0; k < 3; ++k) {{
+                    const float ax = R[k], ay = R[3 + k], az = R[6 + k];
+                    float* __restrict__ dk = cdof_w + (base + k) * 6;
+                    dk[0] = ax; dk[1] = ay; dk[2] = az;
+                    dk[3] = ay * oz - az * oy; dk[4] = az * ox - ax * oz; dk[5] = ax * oy - ay * ox;
+                }}
             }}
         }}
     }}
@@ -20457,7 +22796,7 @@ def _plan_pass24_compos_camlight_fusion(
                     # Pass 24c: optionally fuse immediately preceding _kinematics_branch (kin1 + kin2 + com_pos + camlight)
                     fk_done = False
                     if (
-                        max_dim <= 32
+                        max_dim <= 64
                         and nworld >= 256
                         and _KIN_BRANCH_REGISTRY
                         and os.environ.get("WARP_HIP_FULL_KINEMATICS_FUSION", "1") != "0"
@@ -20543,23 +22882,47 @@ def _plan_pass24_compos_camlight_fusion(
                                                     max_lw = max(l_starts[i + 1] - l_starts[i] for i in range(nlevels))
                                                     fk_lanes = 0
                                                     if (
-                                                        nbody >= 24
-                                                        and (2 * 16 * (nbody * 7 + njnt * 6) * 4 > 32768)
-                                                        and 2 * (nbody - 1) >= 5 * nlevels
+                                                        max_dim > 32
+                                                        and max_dim <= 64
+                                                        and max_lw <= 32
+                                                        and ncam <= 32
+                                                        and nlight <= 32
+                                                    ):
+                                                        fk_lanes = 32
+                                                    elif (
+                                                        max_dim > 32
+                                                        and max_dim <= 64
+                                                        and (nworld & 1) == 0
+                                                        and max_lw <= 64
+                                                    ):
+                                                        fk_lanes = 64
+                                                    elif (
+                                                        nbody > 16
+                                                        and max_dim <= 32
+                                                        and (
+                                                            (2 * 16 * (nbody * 7 + njnt * 6) * 4 > 32768 and 2 * (nbody - 1) >= 5 * nlevels)
+                                                            or (nbody <= 32 and njnt <= 32)
+                                                        )
                                                         and max_lw <= 32
                                                     ):
                                                         fk_lanes = 32
                                                     elif (
-                                                        nbody <= 16
-                                                        and njnt <= 16
+                                                        max_dim <= 16
                                                         and max_lw <= 16
                                                         and int(gb.shape[1]) + nsite_k <= 64
                                                         and os.environ.get("WARP_HIP_FULL_KIN16_FUSION", "1") != "0"
                                                     ):
-                                                        fk_lanes = 16
+                                                        if max_dim <= 4 and max_lw <= 4 and int(gb.shape[1]) + nsite_k <= 16:
+                                                            fk_lanes = 4
+                                                        elif max_dim <= 8 and max_lw <= 8 and int(gb.shape[1]) + nsite_k <= 32:
+                                                            fk_lanes = 8
+                                                        else:
+                                                            fk_lanes = 16
                                                     if fk_lanes > 0:
+                                                        # Avoid a second wave iteration and extra LDS for more joints than lanes.
+                                                        cache_trig = njnt <= fk_lanes
                                                         fn_fk = _compile_fused_full_kinematics(
-                                                            device, runtime, s_info is not None, cam_info is not None, light_info is not None, lanes=fk_lanes
+                                                            device, runtime, s_info is not None, cam_info is not None, light_info is not None, lanes=fk_lanes, cache_trig=cache_trig
                                                         )
                                                         if fn_fk:
                                                             tbl = _np24.array(l_starts + l_bodies, dtype=_np24.int32).tobytes()
@@ -20638,7 +23001,7 @@ def _plan_pass24_compos_camlight_fusion(
                                                                     ctypes.c_uint64.from_address(int(fk_buf)).value = fk_addr
                                                                     pos_f = (nbody * 3 + 3) & ~3
                                                                     jnt_f = (njnt * 3 + 3) & ~3
-                                                                    trig_f = 32 if fk_lanes == 16 else 0
+                                                                    trig_f = (2 * ((njnt + 3) & ~3)) if cache_trig else 0
                                                                     fk_wpb = 128 // fk_lanes
                                                                     per_w = (pos_f + nbody * 4 + nbody * 6 + jnt_f * 2 + trig_f + ((nbody + 3) >> 2) + 3) & ~3
                                                                     fk_smem = fk_wpb * per_w * 4
@@ -20852,11 +23215,39 @@ def _plan_pass24_compos_camlight_fusion(
 
 
 def _append_chol_solve_block_tag(adj, forward_body: str, writes_out: list[int]) -> None:
-    """Structurally match _tile_cholesky_factorize_solve_block (store_factor=False, enable_sleep=False, N<=16) for Pass 25."""
+    """Structurally match _tile_cholesky_factorize_solve_block and _small_cholesky_factorize_solve_block for Pass 25."""
     import re  # noqa: PLC0415
     from warp._src.types import array, float32, int32, matches_array_class  # noqa: PLC0415
 
-    if adj.kernel_dim != 2 or len(adj.args) != 9:
+    if adj.kernel_dim != 2:
+        return
+
+    # 1. _small_cholesky_factorize_solve_block (8-arg or 10-arg with enable_sleep=False, 2 <= N <= 16)
+    nargs = len(adj.args)
+    if nargs in (8, 10) and "wp::sqrt(" in forward_body:
+        is_8 = (
+            nargs == 8
+            and all(matches_array_class(adj.args[k].type, array) and adj.args[k].type.ndim == 1 and adj.args[k].type.dtype == int32 for k in (0, 1, 3))
+            and all(matches_array_class(adj.args[k].type, array) and adj.args[k].type.ndim == 2 and adj.args[k].type.dtype == float32 for k in (2, 4, 5, 6, 7))
+        )
+        is_10 = (
+            nargs == 10
+            and all(matches_array_class(adj.args[k].type, array) and adj.args[k].type.ndim == 1 and adj.args[k].type.dtype == int32 for k in (0, 1, 2, 5))
+            and matches_array_class(adj.args[4].type, array) and adj.args[4].type.ndim == 2 and adj.args[4].type.dtype == int32
+            and all(matches_array_class(adj.args[k].type, array) and adj.args[k].type.ndim == 2 and adj.args[k].type.dtype == float32 for k in (3, 6, 7, 8, 9))
+            and f"var_{adj.args[4].label}" not in forward_body
+        )
+        if is_8 or is_10:
+            n_small = forward_body.count("wp::sqrt(")
+            if (
+                2 <= n_small <= 16
+                and re.search(rf"const wp::int32 var_\d+ = {n_small};", forward_body)
+                and re.search(r"const wp::int32 var_\d+ = -2;", forward_body)
+            ):
+                writes_out.extend([_RW_TAG_SMALL_CHOL_SOLVE_BLOCK, 2, n_small, nargs])
+                return
+
+    if nargs != 9:
         return
     if not all(matches_array_class(adj.args[k].type, array) and adj.args[k].type.ndim == 1 and adj.args[k].type.dtype == int32 for k in (0, 1, 4, 5)):
         return
@@ -20868,12 +23259,23 @@ def _append_chol_solve_block_tag(adj, forward_body: str, writes_out: list[int]) 
     if f"var_{adj.args[3].label}" in forward_body or f"var_{adj.args[8].label}" in forward_body:
         return
     m = re.search(r"hip_wave32_cholesky_solve_indexed<(\d+),\s*(true|false),", forward_body)
-    if m is None:
-        return
-    n = int(m.group(1))
-    upper = 1 if m.group(2) == "true" else 0
-    if not (2 <= n <= 32):
-        return
+    if m is not None:
+        n = int(m.group(1))
+        upper = 1 if m.group(2) == "true" else 0
+        if not (2 <= n <= 64):
+            return
+    else:
+        m_sh = re.search(r"wp::tile_shape_t<(\d+),(\d+)>", forward_body)
+        m_ch = re.search(r"wp::tile_cholesky_inplace<(true|false),\s*(true|false)>", forward_body)
+        m_sv = re.search(r"wp::tile_cholesky_solve<(true|false)>", forward_body)
+        if m_sh is None or m_ch is None or m_sv is None:
+            return
+        n = int(m_sh.group(1))
+        if int(m_sh.group(2)) != n or not (2 <= n <= 64):
+            return
+        if m_ch.group(1) != m_sv.group(1):
+            return
+        upper = 1 if m_ch.group(1) == "true" else 0
     writes_out.extend([_RW_TAG_CHOL_SOLVE_BLOCK, 3, n, upper, 9])
 
 
@@ -21051,6 +23453,886 @@ extern "C" __launch_bounds__(128) __global__ void {kernel_name}(Subwave16CholArg
     return fn_int
 
 
+_WAVE32_LDS_CHOL_CACHE: dict[tuple[int, int, bool], tuple[int, int]] = {}
+
+
+def _compile_wave32_lds_chol_solve(device, runtime, n: int, upper: bool) -> int | None:
+    """Compile 1-wave32/block 16x16 register-blocked in-LDS Cholesky+solve for 12 < N <= 64."""
+    key = (device.ordinal, n, upper)
+    cached = _WAVE32_LDS_CHOL_CACHE.get(key)
+    if cached is not None:
+        return cached[1]
+
+    import hashlib  # noqa: PLC0415
+    import warp as wp  # noqa: PLC0415
+
+    cache_dir = wp.config.kernel_cache_dir
+    if not cache_dir:
+        return None
+
+    ntiles = (n + 15) >> 4
+    n_tri_tiles = (ntiles * (ntiles + 1)) >> 1
+    kernel_name = f"hip_wave32_b16_lds_chol_solve_n{n}_u{int(upper)}"
+    src = f"""#include <hip/hip_runtime.h>
+#include <stdint.h>
+
+struct Subwave16CholArgs {{
+    int nworld, nblk, m_cols, s0_M, s0_y, s0_x;
+    uint64_t M_in, block_elemid, block_dof, y_in, x_out;
+}};
+
+__device__ __forceinline__ float b16_readlane(float v, int lane_id) {{
+    return __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v), lane_id));
+}}
+
+__device__ __forceinline__ void b16_sync() {{
+    asm volatile("" ::: "memory");
+    __builtin_amdgcn_wave_barrier();
+}}
+
+// Upper-triangular tile index for 0 <= tr <= tc < NTILES
+__device__ __forceinline__ int b16_tidx(int tr, int tc, int nt) {{
+    return tr * nt - ((tr * (tr - 1)) >> 1) + (tc - tr);
+}}
+
+// Off-diagonal bit index for 0 <= tr < tc < 4 (6 bits)
+__device__ __forceinline__ int b16_offbit(int tr, int tc) {{
+    return ((tr * (5 - tr)) >> 1) + (tc - 1);
+}}
+
+extern "C" __launch_bounds__(32, 8) __global__ void {kernel_name}(Subwave16CholArgs a)
+{{
+    constexpr int N = {n};
+    constexpr int NT = {ntiles};
+    constexpr int N_TRI_TILES = {n_tri_tiles};
+    constexpr bool UPPER = {"true" if upper else "false"};
+    const int idx = static_cast<int>(blockIdx.x);
+    const int total = a.nworld * a.nblk;
+    if (idx >= total) return;
+
+    const int lane = static_cast<int>(threadIdx.x);
+    const int w = (a.nblk == 1) ? idx : (idx / a.nblk);
+    const int blk = (a.nblk == 1) ? 0 : (idx - w * a.nblk);
+    const int start = reinterpret_cast<const int*>(a.block_dof)[blk];
+    const int* __restrict__ elemid_blk = reinterpret_cast<const int*>(a.block_elemid) + blk * (N * N);
+    const float* __restrict__ M_w = reinterpret_cast<const float*>(a.M_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_M);
+    const float* __restrict__ y_w = reinterpret_cast<const float*>(a.y_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_y);
+    float* __restrict__ x_w = reinterpret_cast<float*>(a.x_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_x);
+
+    __shared__ float U_tiles[N_TRI_TILES * 256];
+    __shared__ float smem_rhs[NT * 16];
+
+    // Load RHS
+    for (int i = lane; i < NT * 16; i += 32) {{
+        smem_rhs[i] = (i < N) ? y_w[start + i] : 0.0f;
+    }}
+
+    // Load upper-triangular 16x16 tiles of A into U_tiles (identity-padded for r >= N)
+    uint32_t nz_mask = 0u;
+    for (int tr = 0; tr < NT; ++tr) {{
+        const int br = tr << 4;
+        for (int tc = tr; tc < NT; ++tc) {{
+            const int bc = tc << 4;
+            float* tile = U_tiles + b16_tidx(tr, tc, NT) * 256;
+            uint32_t any_nz = 0u;
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {{
+                const int lin = (e << 5) + lane;
+                const int lr = lin >> 4;
+                const int lc = lin & 15;
+                const int r = br + lr;
+                const int c = bc + lc;
+                float v = 0.0f;
+                if (r < N && c < N) {{
+                    if (tr != tc || lr <= lc) {{
+                        const int pos = UPPER ? (r * N + c) : (c * N + r);
+                        const int eid = elemid_blk[pos];
+                        if (eid >= 0 && eid < a.m_cols) v = M_w[eid];
+                    }}
+                }} else if (r == c) {{
+                    v = 1.0f;
+                }}
+                tile[lin] = v;
+                if (tr < tc && v != 0.0f) any_nz = 1u;
+            }}
+            if (tr < tc && (__ballot(any_nz != 0u) != 0ULL)) {{
+                nz_mask |= (1u << b16_offbit(tr, tc));
+            }}
+        }}
+    }}
+    b16_sync();
+
+    const int bi = (lane >> 3) << 2;
+    const int bj = (lane & 7) << 1;
+    const int v_row = lane & 15;
+    const int v_half = lane >> 4;
+    const int v_kbase = v_half * 8;
+
+    // Blocked Cholesky A = U^T U + fused forward solve U^T y = b
+    for (int tk = 0; tk < NT; ++tk) {{
+        const int base_k = tk << 4;
+        float* diag_tile = U_tiles + b16_tidx(tk, tk, NT) * 256;
+
+        // Diagonal SYRK
+        bool has_syrk = false;
+        for (int tj = 0; tj < tk; ++tj)
+            has_syrk |= ((nz_mask & (1u << b16_offbit(tj, tk))) != 0u);
+        if (has_syrk) {{
+            float acc[4][2];
+            if (bi <= bj + 1) {{
+                #pragma unroll
+                for (int si = 0; si < 4; ++si)
+                    #pragma unroll
+                    for (int sj = 0; sj < 2; ++sj)
+                        acc[si][sj] = diag_tile[(bi + si) * 16 + (bj + sj)];
+            }}
+            for (int tj = 0; tj < tk; ++tj) {{
+                if (!(nz_mask & (1u << b16_offbit(tj, tk)))) continue;
+                const float* u_jk = U_tiles + b16_tidx(tj, tk, NT) * 256;
+                if (bi <= bj + 1) {{
+                    #pragma unroll 2
+                    for (int m = 0; m < 16; ++m) {{
+                        const float* row_m = u_jk + m * 16;
+                        const float4 av = *reinterpret_cast<const float4*>(row_m + bi);
+                        const float2 bv = *reinterpret_cast<const float2*>(row_m + bj);
+                        acc[0][0] = fmaf(-av.x, bv.x, acc[0][0]);
+                        acc[0][1] = fmaf(-av.x, bv.y, acc[0][1]);
+                        acc[1][0] = fmaf(-av.y, bv.x, acc[1][0]);
+                        acc[1][1] = fmaf(-av.y, bv.y, acc[1][1]);
+                        acc[2][0] = fmaf(-av.z, bv.x, acc[2][0]);
+                        acc[2][1] = fmaf(-av.z, bv.y, acc[2][1]);
+                        acc[3][0] = fmaf(-av.w, bv.x, acc[3][0]);
+                        acc[3][1] = fmaf(-av.w, bv.y, acc[3][1]);
+                    }}
+                }}
+            }}
+            if (bi <= bj + 1) {{
+                #pragma unroll
+                for (int si = 0; si < 4; ++si)
+                    #pragma unroll
+                    for (int sj = 0; sj < 2; ++sj) {{
+                        const int r = bi + si;
+                        const int c = bj + sj;
+                        if (r <= c) diag_tile[r * 16 + c] = acc[si][sj];
+                    }}
+            }}
+            b16_sync();
+        }}
+
+        // Diagonal POTRF (register-only wave32 readlane)
+        {{
+            float factors[16];
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {{
+                float val = (lane >= j && lane < 16) ? diag_tile[j * 16 + lane] : 0.0f;
+                #pragma unroll
+                for (int m = 0; m < j; ++m) {{
+                    const float pf = b16_readlane(factors[m], j);
+                    val = fmaf(-factors[m], pf, val);
+                }}
+                const float val_jj = b16_readlane(val, j);
+                const float diag = sqrtf(fmaxf(val_jj, 1.0e-30f));
+                const float inv_diag = 1.0f / diag;
+                factors[j] = (lane == j) ? diag : val * inv_diag;
+            }}
+            if (lane < 16) {{
+                #pragma unroll
+                for (int j = 0; j < 16; ++j)
+                    diag_tile[j * 16 + lane] = (j <= lane) ? factors[j] : 0.0f;
+            }}
+            b16_sync();
+        }}
+
+        // Forward TRSV on smem_rhs[base_k..base_k+15]
+        float inv_diag_k = 1.0f;
+        {{
+            const float diag = (lane < 16) ? diag_tile[lane * 16 + lane] : 0.0f;
+            inv_diag_k = (lane < 16 && diag != 0.0f) ? (1.0f / diag) : 1.0f;
+            float val = (lane < 16) ? smem_rhs[base_k + lane] : 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {{
+                if (lane == j && diag != 0.0f) val *= inv_diag_k;
+                const float pivot = b16_readlane(val, j);
+                if (lane > j && lane < 16) val = fmaf(-diag_tile[j * 16 + lane], pivot, val);
+            }}
+            if (lane < 16) smem_rhs[base_k + lane] = val;
+            b16_sync();
+        }}
+
+        // Off-diagonal panel tiles (tk, ti), ti > tk
+        for (int ti = tk + 1; ti < NT; ++ti) {{
+            const int base_i = ti << 4;
+            const uint32_t tbit = 1u << b16_offbit(tk, ti);
+            bool nz = ((nz_mask & tbit) != 0u);
+            float* work_tile = U_tiles + b16_tidx(tk, ti, NT) * 256;
+
+            bool has_gemm = false;
+            for (int tj = 0; tj < tk; ++tj) {{
+                if ((nz_mask & (1u << b16_offbit(tj, tk))) && (nz_mask & (1u << b16_offbit(tj, ti)))) {{
+                    has_gemm = true;
+                    break;
+                }}
+            }}
+            if (has_gemm) {{
+                float acc[4][2];
+                #pragma unroll
+                for (int si = 0; si < 4; ++si)
+                    #pragma unroll
+                    for (int sj = 0; sj < 2; ++sj)
+                        acc[si][sj] = nz ? work_tile[(bi + si) * 16 + (bj + sj)] : 0.0f;
+                for (int tj = 0; tj < tk; ++tj) {{
+                    if (!(nz_mask & (1u << b16_offbit(tj, tk))) || !(nz_mask & (1u << b16_offbit(tj, ti))))
+                        continue;
+                    const float* u_jk = U_tiles + b16_tidx(tj, tk, NT) * 256;
+                    const float* u_ji = U_tiles + b16_tidx(tj, ti, NT) * 256;
+                    #pragma unroll 2
+                    for (int m = 0; m < 16; ++m) {{
+                        const float* row_k = u_jk + m * 16;
+                        const float* row_i = u_ji + m * 16;
+                        const float4 av = *reinterpret_cast<const float4*>(row_k + bi);
+                        const float2 bv = *reinterpret_cast<const float2*>(row_i + bj);
+                        acc[0][0] = fmaf(-av.x, bv.x, acc[0][0]);
+                        acc[0][1] = fmaf(-av.x, bv.y, acc[0][1]);
+                        acc[1][0] = fmaf(-av.y, bv.x, acc[1][0]);
+                        acc[1][1] = fmaf(-av.y, bv.y, acc[1][1]);
+                        acc[2][0] = fmaf(-av.z, bv.x, acc[2][0]);
+                        acc[2][1] = fmaf(-av.z, bv.y, acc[2][1]);
+                        acc[3][0] = fmaf(-av.w, bv.x, acc[3][0]);
+                        acc[3][1] = fmaf(-av.w, bv.y, acc[3][1]);
+                    }}
+                }}
+                #pragma unroll
+                for (int si = 0; si < 4; ++si)
+                    #pragma unroll
+                    for (int sj = 0; sj < 2; ++sj)
+                        work_tile[(bi + si) * 16 + (bj + sj)] = acc[si][sj];
+                nz = true;
+                b16_sync();
+            }}
+            if (!nz) continue;
+
+            // TRSM: U_kk^T * U_ki = work_tile
+            {{
+                float solved[16];
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) {{
+                    const float inv_d = b16_readlane(inv_diag_k, i);
+                    if (lane < 16) {{
+                        float val = work_tile[i * 16 + lane];
+                        #pragma unroll
+                        for (int j = 0; j < i; ++j)
+                            val = fmaf(-diag_tile[j * 16 + i], solved[j], val);
+                        solved[i] = val * inv_d;
+                        work_tile[i * 16 + lane] = solved[i];
+                    }}
+                }}
+            }}
+            nz_mask |= tbit;
+            b16_sync();
+
+            // Forward RHS update
+            {{
+                float acc = 0.0f;
+                const float* y_k = smem_rhs + base_k;
+                #pragma unroll
+                for (int kk = 0; kk < 8; ++kk)
+                    acc = fmaf(work_tile[(v_kbase + kk) * 16 + v_row], y_k[v_kbase + kk], acc);
+                const float sum_ki = acc + __shfl_xor(acc, 16, 32);
+                if (lane < 16) smem_rhs[base_i + lane] -= sum_ki;
+                b16_sync();
+            }}
+        }}
+    }}
+
+    // Backward solve: U x = y
+    for (int ti = NT - 1; ti >= 0; --ti) {{
+        const int base_i = ti << 4;
+        float acc = 0.0f;
+        for (int tj = ti + 1; tj < NT; ++tj) {{
+            if (!(nz_mask & (1u << b16_offbit(ti, tj)))) continue;
+            const float* u_ij = U_tiles + b16_tidx(ti, tj, NT) * 256;
+            const float* u_row = u_ij + v_row * 16;
+            const float* x_j = smem_rhs + (tj << 4);
+            #pragma unroll
+            for (int kk = 0; kk < 8; ++kk)
+                acc = fmaf(u_row[v_kbase + kk], x_j[v_kbase + kk], acc);
+        }}
+        const float sum_ij = acc + __shfl_xor(acc, 16, 32);
+        const float* diag_tile = U_tiles + b16_tidx(ti, ti, NT) * 256;
+        const float diag = (lane < 16) ? diag_tile[lane * 16 + lane] : 0.0f;
+        const float inv_diag = (lane < 16 && diag != 0.0f) ? (1.0f / diag) : 1.0f;
+        float val = (lane < 16) ? (smem_rhs[base_i + lane] - sum_ij) : 0.0f;
+        #pragma unroll
+        for (int j = 15; j >= 0; --j) {{
+            if (lane == j && diag != 0.0f) val *= inv_diag;
+            const float pivot = b16_readlane(val, j);
+            if (lane < j) val = fmaf(-diag_tile[lane * 16 + j], pivot, val);
+        }}
+        if (lane < 16) smem_rhs[base_i + lane] = val;
+        b16_sync();
+    }}
+
+    for (int i = lane; i < N; i += 32) {{
+        x_w[start + i] = smem_rhs[i];
+    }}
+}}
+"""
+    h = hashlib.sha256((device.arch_str + "\n" + src).encode("utf-8")).hexdigest()[:16]
+    out_dir = os.path.join(cache_dir, f"hip_wave32_lds_chol_{h}")
+    os.makedirs(out_dir, exist_ok=True)
+    cu_path = os.path.join(out_dir, f"{kernel_name}.cu")
+    hsaco_path = os.path.join(out_dir, f"{kernel_name}.hsaco")
+
+    if not os.path.exists(hsaco_path):
+        tmp_cu = f"{cu_path}.tmp.{os.getpid()}"
+        with open(tmp_cu, "w", encoding="utf-8") as f:
+            f.write(src)
+        os.replace(tmp_cu, cu_path)
+        tmp_hsaco = f"{hsaco_path}.tmp.{os.getpid()}"
+        from warp._src import build as _wp_build  # noqa: PLC0415
+
+        try:
+            _wp_build.build_cuda(
+                cu_path,
+                device.arch_str,
+                tmp_hsaco,
+                pch_dir=None,
+                config="release",
+                optimization_level=3,
+                verify_fp=False,
+                fast_math=True,
+                fuse_fp=True,
+                use_precompiled_headers=False,
+            )
+            os.replace(tmp_hsaco, hsaco_path)
+        except Exception:
+            if os.path.exists(tmp_hsaco):
+                try:
+                    os.remove(tmp_hsaco)
+                except OSError:
+                    pass
+            return None
+
+    mod = runtime.core.wp_cuda_load_module(device.context, hsaco_path.encode("utf-8"))
+    if not mod:
+        return None
+    fn = runtime.core.wp_cuda_get_kernel(device.context, mod, kernel_name.encode("utf-8"))
+    if not fn:
+        return None
+    fn_int = int(fn.value) if hasattr(fn, "value") else int(fn)
+    mod_int = int(mod.value) if hasattr(mod, "value") else int(mod)
+    _WAVE32_LDS_CHOL_CACHE[key] = (mod_int, fn_int)
+    return fn_int
+
+
+def _compile_wave32_ltl_lds_chol_solve(device, runtime, n: int) -> int | None:
+    """Compile 1-wave32/block packed-LDS + register-only wave32 Cholesky+solve for 32 < N <= 56."""
+    key = (device.ordinal, n, "reg56")
+    cached = _WAVE32_LDS_CHOL_CACHE.get(key)
+    if cached is not None:
+        return cached[1]
+
+    import hashlib  # noqa: PLC0415
+    import warp as wp  # noqa: PLC0415
+
+    cache_dir = wp.config.kernel_cache_dir
+    if not cache_dir:
+        return None
+
+    tri_len = (n * (n + 1)) >> 1
+    rem_r = n - 32
+    kernel_name = f"hip_wave32_reg_lds_chol_solve_n{n}"
+    columns = "\n".join(f"    factor(std::integral_constant<int, {i}>{{}});" for i in range(32))
+    src = f"""#include <hip/hip_runtime.h>
+#include <type_traits>
+#include <stdint.h>
+
+struct Subwave16CholArgs {{
+    int nworld, nblk, m_cols, s0_M, s0_y, s0_x;
+    uint64_t M_in, block_elemid, block_dof, y_in, x_out;
+}};
+
+__device__ __forceinline__ float r56_readlane(float value, int source) {{
+    return __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, value), source));
+}}
+
+__device__ __forceinline__ float r56_dpp_sum32(float v) {{
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xb1, 0xf, 0xf, true));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x4e, 0xf, 0xf, true));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x164, 0xf, 0xf, true));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x168, 0xf, 0xf, true));
+    const float lo = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v), 0));
+    const float hi = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v), 16));
+    return lo + hi;
+}}
+
+__device__ __forceinline__ int r56_tri(int hi, int lo) {{
+    return ((hi * (hi + 1)) >> 1) + lo;
+}}
+
+extern "C" __launch_bounds__(32, 12) __global__ void {kernel_name}(Subwave16CholArgs a)
+{{
+    constexpr int N = {n};
+    constexpr int R = {rem_r};
+    constexpr int TRI = {tri_len};
+    const int w = static_cast<int>(blockIdx.x);
+    if (w >= a.nworld) return;
+
+    const int lane = static_cast<int>(threadIdx.x);
+    const int start = reinterpret_cast<const int*>(a.block_dof)[0];
+    const uint32_t* __restrict__ nz_pairs = reinterpret_cast<const uint32_t*>(a.block_elemid);
+    const int nnz = a.m_cols;
+    const float* __restrict__ M_w = reinterpret_cast<const float*>(a.M_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_M);
+    const float* __restrict__ y_w = reinterpret_cast<const float*>(a.y_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_y);
+    float* __restrict__ x_w = reinterpret_cast<float*>(a.x_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_x);
+
+    __shared__ float H[TRI];
+
+    for (int i = lane; i < TRI; i += 32) {{
+        H[i] = 0.0f;
+    }}
+    asm volatile("" ::: "memory");
+    __builtin_amdgcn_wave_barrier();
+
+    for (int p = lane; p < nnz; p += 32) {{
+        const uint32_t ent = nz_pairs[p];
+        H[ent >> 16] = M_w[ent & 0xffffu];
+    }}
+    float val0 = y_w[start + lane];
+    float val1 = (lane < R) ? y_w[start + 32 + lane] : 0.0f;
+    asm volatile("" ::: "memory");
+    __builtin_amdgcn_wave_barrier();
+
+    float factors[32];
+    float my_inv_diag0 = 0.0f;
+    float my_solve_inv_diag0 = 1.0f;
+    auto factor = [&](auto tag) {{
+        constexpr int j = decltype(tag)::value;
+        float value = (lane >= j) ? H[r56_tri(lane, j)] : 0.0f;
+        #pragma unroll
+        for (int k = 0; k < j; ++k) {{
+            // Starting at column 16 all live rows are in the same half-wave.
+            // Broadcast the pivot directly into the FMA, preserving the order.
+#if defined(__gfx1201__)
+            if constexpr (N >= 49 && N != 54 && j >= 16) {{
+                const float x = factors[k];
+                asm("v_fmac_f32_dpp %0, %1, -%1 row_share:%2" : "+v"(value) : "v"(x), "n"(j & 15));
+            }} else
+#endif
+            {{
+                value = fmaf(-factors[k], r56_readlane(factors[k], j), value);
+            }}
+        }}
+        const float diag_sq = r56_readlane(value, j);
+        const float inv_diag = (diag_sq > 0.0f) ? rsqrtf(diag_sq) : 0.0f;
+        const float diag = diag_sq * inv_diag;
+        const float solve_inv_diag = (diag_sq > 0.0f) ? inv_diag : 1.0f;
+        if (lane == j) {{
+            my_inv_diag0 = inv_diag;
+            my_solve_inv_diag0 = solve_inv_diag;
+        }}
+        factors[j] = (lane == j) ? diag : value * inv_diag;
+        if (lane == j) val0 *= solve_inv_diag;
+        const float pivot = r56_readlane(val0, j);
+        if (lane > j) val0 = fmaf(-factors[j], pivot, val0);
+        __builtin_amdgcn_sched_barrier(0);
+    }};
+    {columns}
+
+    float u01[R];
+    #pragma unroll
+    for (int c = 0; c < R; ++c) {{
+        u01[c] = H[r56_tri(32 + c, lane)];
+    }}
+    #pragma unroll
+    for (int j = 0; j < 32; ++j) {{
+        const float lj = factors[j];
+        const float inv_dj = r56_readlane(my_inv_diag0, j);
+        float piv[R];
+        #pragma unroll
+        for (int c = 0; c < R; ++c) {{
+            piv[c] = r56_readlane(u01[c], j) * inv_dj;
+        }}
+        if (lane == j) {{
+            #pragma unroll
+            for (int c = 0; c < R; ++c) u01[c] = piv[c];
+        }} else if (lane > j) {{
+            #pragma unroll
+            for (int c = 0; c < R; ++c) u01[c] = fmaf(-lj, piv[c], u01[c]);
+        }}
+    }}
+
+    float tail[R];
+    #pragma unroll
+    for (int j = 0; j < R; ++j) {{
+        tail[j] = (lane >= j && lane < R) ? H[r56_tri(32 + lane, 32 + j)] : 0.0f;
+    }}
+    #pragma unroll
+    for (int i = 0; i < R; ++i) {{
+        float dots[R];
+        #pragma unroll
+        for (int j = 0; j <= i; ++j) {{
+            dots[j] = r56_dpp_sum32(u01[i] * u01[j]);
+        }}
+        if (lane == i) {{
+            #pragma unroll
+            for (int j = 0; j <= i; ++j) tail[j] -= dots[j];
+        }}
+    }}
+
+    #pragma unroll
+    for (int c = 0; c < R; ++c) {{
+        const float dot = r56_dpp_sum32(u01[c] * val0);
+        if (lane == c) val1 -= dot;
+    }}
+
+    float my_solve_inv_diag1 = 1.0f;
+    #pragma unroll
+    for (int j = 0; j < R; ++j) {{
+        float value = (lane >= j && lane < R) ? tail[j] : 0.0f;
+        #pragma unroll
+        for (int k = 0; k < j; ++k) {{
+            value = fmaf(-tail[k], r56_readlane(tail[k], j), value);
+        }}
+        const float diag_sq = r56_readlane(value, j);
+        const float inv_diag = (diag_sq > 0.0f) ? rsqrtf(diag_sq) : 0.0f;
+        const float diag = diag_sq * inv_diag;
+        const float solve_inv_diag = (diag_sq > 0.0f) ? inv_diag : 1.0f;
+        if (lane == j) my_solve_inv_diag1 = solve_inv_diag;
+        tail[j] = (lane == j) ? diag : value * inv_diag;
+        if (lane == j) val1 *= solve_inv_diag;
+        const float pivot = r56_readlane(val1, j);
+        if (lane > j && lane < R) val1 = fmaf(-tail[j], pivot, val1);
+    }}
+
+    if (lane == R - 1) val1 *= my_solve_inv_diag1;
+    #pragma unroll
+    for (int i = R - 2; i >= 0; --i) {{
+        const float prod = (lane > i && lane < R) ? (tail[i] * val1) : 0.0f;
+        const float dot = r56_dpp_sum32(prod);
+        if (lane == i) val1 = (val1 - dot) * my_solve_inv_diag1;
+    }}
+
+    #pragma unroll
+    for (int c = 0; c < R; ++c) {{
+        const float xc = r56_readlane(val1, c);
+        val0 = fmaf(-u01[c], xc, val0);
+    }}
+
+    if (lane == 31) val0 *= my_solve_inv_diag0;
+    #pragma unroll
+    for (int i = 30; i >= 0; --i) {{
+        float dot;
+        if (i == 30) {{
+            dot = r56_readlane(factors[30] * val0, 31);
+        }} else if (i >= 15) {{
+            float v = (lane > i) ? (factors[i] * val0) : 0.0f;
+            v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xb1, 0xf, 0xf, true));
+            v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x4e, 0xf, 0xf, true));
+            v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x164, 0xf, 0xf, true));
+            v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x168, 0xf, 0xf, true));
+            dot = r56_readlane(v, 16);
+        }} else {{
+            const float prod = (lane > i) ? (factors[i] * val0) : 0.0f;
+            dot = r56_dpp_sum32(prod);
+        }}
+        if (lane == i) val0 = (val0 - dot) * my_solve_inv_diag0;
+    }}
+
+    x_w[start + lane] = val0;
+    if (lane < R) x_w[start + 32 + lane] = val1;
+}}
+"""
+    h = hashlib.sha256((device.arch_str + "\n" + src).encode("utf-8")).hexdigest()[:16]
+    out_dir = os.path.join(cache_dir, f"hip_wave32_reg_chol_{h}")
+    os.makedirs(out_dir, exist_ok=True)
+    cu_path = os.path.join(out_dir, f"{kernel_name}.cu")
+    hsaco_path = os.path.join(out_dir, f"{kernel_name}.hsaco")
+
+    if not os.path.exists(hsaco_path):
+        tmp_cu = f"{cu_path}.tmp.{os.getpid()}"
+        with open(tmp_cu, "w", encoding="utf-8") as f:
+            f.write(src)
+        os.replace(tmp_cu, cu_path)
+        tmp_hsaco = f"{hsaco_path}.tmp.{os.getpid()}"
+        from warp._src import build as _wp_build  # noqa: PLC0415
+
+        try:
+            _wp_build.build_cuda(
+                cu_path,
+                device.arch_str,
+                tmp_hsaco,
+                pch_dir=None,
+                config="release",
+                optimization_level=3,
+                verify_fp=False,
+                fast_math=True,
+                fuse_fp=True,
+                use_precompiled_headers=False,
+            )
+            os.replace(tmp_hsaco, hsaco_path)
+        except Exception:
+            if os.path.exists(tmp_hsaco):
+                try:
+                    os.remove(tmp_hsaco)
+                except OSError:
+                    pass
+            return None
+
+    mod = runtime.core.wp_cuda_load_module(device.context, hsaco_path.encode("utf-8"))
+    if not mod:
+        return None
+    fn = runtime.core.wp_cuda_get_kernel(device.context, mod, kernel_name.encode("utf-8"))
+    if not fn:
+        return None
+    fn_int = int(fn.value) if hasattr(fn, "value") else int(fn)
+    mod_int = int(mod.value) if hasattr(mod, "value") else int(mod)
+    _WAVE32_LDS_CHOL_CACHE[key] = (mod_int, fn_int)
+    return fn_int
+
+
+class _SmallCholArgs(ctypes.Structure):
+    _fields_ = [
+        ("nworld", ctypes.c_int32),
+        ("nblk", ctypes.c_int32),
+        ("s0_M", ctypes.c_int32),
+        ("s0_y", ctypes.c_int32),
+        ("s0_D", ctypes.c_int32),
+        ("s0_x", ctypes.c_int32),
+        ("s0_L", ctypes.c_int32),
+        ("pad0", ctypes.c_int32),
+        ("M_rowadr", ctypes.c_uint64),
+        ("qLD_block_adr", ctypes.c_uint64),
+        ("M_in", ctypes.c_uint64),
+        ("block_dof", ctypes.c_uint64),
+        ("y_in", ctypes.c_uint64),
+        ("D_out", ctypes.c_uint64),
+        ("x_out", ctypes.c_uint64),
+        ("L_out", ctypes.c_uint64),
+    ]
+
+
+def _compile_small_chol_subwave16(device, runtime, n: int) -> int | None:
+    """Compile register-only Cholesky+solve for _small_cholesky_factorize_solve_block (1-thread/task for N<=8, subwave16 for 8<N<=16)."""
+    one_t = n <= 8
+    key = ("small_1t" if one_t else "small_sub16", device.ordinal, n)
+    cached = _SUBWAVE16_CHOL_CACHE.get(key)
+    if cached is not None:
+        return cached[1]
+    import warp as wp  # noqa: PLC0415
+
+    cache_dir = wp.config.kernel_cache_dir
+    if not cache_dir:
+        return None
+    kname = f"hip_small_chol_{'1t' if one_t else 'sub16'}_n{n}"
+    if one_t:
+        src = f"""#include <hip/hip_runtime.h>
+#include <stdint.h>
+
+struct SmallCholArgs {{
+    int nworld, nblk, s0_M, s0_y, s0_D, s0_x, s0_L, pad0;
+    uint64_t M_rowadr, qLD_block_adr, M_in, block_dof, y_in, D_out, x_out, L_out;
+}};
+
+extern "C" __launch_bounds__(256) __global__ void {kname}(SmallCholArgs a)
+{{
+    constexpr int N = {n};
+    const int task = static_cast<int>(blockIdx.x * 256u + threadIdx.x);
+    const int total = a.nworld * a.nblk;
+    if (task >= total) return;
+
+    const int w = (a.nblk == 1) ? task : (task / a.nblk);
+    const int blk = (a.nblk == 1) ? 0 : (task - w * a.nblk);
+    const int start = reinterpret_cast<const int*>(a.block_dof)[blk];
+    const int matrix_adr = reinterpret_cast<const int*>(a.M_rowadr)[start];
+    const int factor_adr = reinterpret_cast<const int*>(a.qLD_block_adr)[start];
+
+    const float* __restrict__ M_w = reinterpret_cast<const float*>(a.M_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_M) + matrix_adr;
+    const float* __restrict__ y_w = reinterpret_cast<const float*>(a.y_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_y) + start;
+    float* __restrict__ D_w = reinterpret_cast<float*>(a.D_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_D) + start;
+    float* __restrict__ x_w = reinterpret_cast<float*>(a.x_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_x) + start;
+
+    if (factor_adr == -2) {{
+        #pragma unroll
+        for (int i = 0; i < N; ++i) {{
+            const float inv = 1.0f / M_w[i];
+            D_w[i] = inv;
+            x_w[i] = inv * y_w[i];
+        }}
+        return;
+    }}
+
+    float* __restrict__ L_w = reinterpret_cast<float*>(a.L_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_L) + factor_adr;
+    float U[N * N];
+    float xv[N];
+
+    #pragma unroll
+    for (int i = 0; i < N; ++i) {{
+        float diag_v = M_w[((i * (i + 1)) >> 1) + i];
+        float rhs_v = y_w[i];
+        #pragma unroll
+        for (int k = 0; k < i; ++k) {{
+            const float f = U[k * N + i];
+            diag_v -= f * f;
+            rhs_v -= f * xv[k];
+        }}
+        const float df = sqrtf(diag_v);
+        const float di = 1.0f / df;
+        U[i * N + i] = df;
+        L_w[i * N + i] = df;
+        xv[i] = rhs_v * di;
+        #pragma unroll
+        for (int j = i + 1; j < N; ++j) {{
+            float v = M_w[((j * (j + 1)) >> 1) + i];
+            #pragma unroll
+            for (int k = 0; k < i; ++k) {{
+                v -= U[k * N + i] * U[k * N + j];
+            }}
+            const float uij = v * di;
+            U[i * N + j] = uij;
+            L_w[i * N + j] = uij;
+        }}
+    }}
+
+    #pragma unroll
+    for (int i = N - 1; i >= 0; --i) {{
+        float v = xv[i];
+        #pragma unroll
+        for (int k = i + 1; k < N; ++k) {{
+            v -= U[i * N + k] * xv[k];
+        }}
+        xv[i] = v / U[i * N + i];
+    }}
+
+    #pragma unroll
+    for (int i = 0; i < N; ++i) {{
+        x_w[i] = xv[i];
+    }}
+}}
+"""
+    else:
+        src = f"""#include <hip/hip_runtime.h>
+#include <stdint.h>
+
+struct SmallCholArgs {{
+    int nworld, nblk, s0_M, s0_y, s0_D, s0_x, s0_L, pad0;
+    uint64_t M_rowadr, qLD_block_adr, M_in, block_dof, y_in, D_out, x_out, L_out;
+}};
+
+extern "C" __launch_bounds__(128) __global__ void {kname}(SmallCholArgs a)
+{{
+    constexpr int N = {n};
+    const int sub = static_cast<int>(threadIdx.x >> 4);
+    const int lane = static_cast<int>(threadIdx.x & 15u);
+    const int base = static_cast<int>(threadIdx.x & 16u);
+    const int task = static_cast<int>(blockIdx.x) * 8 + sub;
+    const int total = a.nworld * a.nblk;
+    if (task >= total) return;
+
+    const int w = (a.nblk == 1) ? task : (task / a.nblk);
+    const int blk = (a.nblk == 1) ? 0 : (task - w * a.nblk);
+    const int start = reinterpret_cast<const int*>(a.block_dof)[blk];
+    const int matrix_adr = reinterpret_cast<const int*>(a.M_rowadr)[start];
+    const int factor_adr = reinterpret_cast<const int*>(a.qLD_block_adr)[start];
+
+    const float* __restrict__ M_w = reinterpret_cast<const float*>(a.M_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_M);
+    const float* __restrict__ y_w = reinterpret_cast<const float*>(a.y_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_y);
+    float* __restrict__ D_w = reinterpret_cast<float*>(a.D_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_D);
+    float* __restrict__ x_w = reinterpret_cast<float*>(a.x_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_x);
+
+    if (factor_adr == -2) {{
+        if (lane < N) {{
+            const float inv = 1.0f / M_w[matrix_adr + lane];
+            D_w[start + lane] = inv;
+            x_w[start + lane] = inv * y_w[start + lane];
+        }}
+        return;
+    }}
+
+    float* __restrict__ L_w = reinterpret_cast<float*>(a.L_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_L);
+    float u_col[N];
+    float x_val = (lane < N) ? y_w[start + lane] : 0.0f;
+
+    #pragma unroll
+    for (int i = 0; i < N; ++i) {{
+        float val = (lane >= i && lane < N) ? M_w[matrix_adr + ((lane * (lane + 1)) >> 1) + i] : 0.0f;
+        #pragma unroll
+        for (int k = 0; k < i; ++k) {{
+            const float u_ki = __shfl(u_col[k], base + i, 32);
+            val -= u_ki * u_col[k];
+        }}
+        const float diag = (lane == i) ? sqrtf(val) : 0.0f;
+        const float inv_d = __shfl((lane == i) ? (1.0f / diag) : 0.0f, base + i, 32);
+        const float u_il = (lane == i) ? diag : (val * inv_d);
+        u_col[i] = u_il;
+        if (lane >= i && lane < N) {{
+            L_w[factor_adr + i * N + lane] = u_il;
+        }}
+        if (lane == i) {{
+            x_val *= inv_d;
+        }}
+        const float x_i = __shfl(x_val, base + i, 32);
+        if (lane > i && lane < N) {{
+            x_val -= u_il * x_i;
+        }}
+    }}
+
+    #pragma unroll
+    for (int i = N - 1; i >= 0; --i) {{
+        float prod = (lane > i && lane < N) ? (u_col[i] * x_val) : 0.0f;
+        prod += __shfl_xor(prod, 8, 32);
+        prod += __shfl_xor(prod, 4, 32);
+        prod += __shfl_xor(prod, 2, 32);
+        prod += __shfl_xor(prod, 1, 32);
+        if (lane == i) {{
+            x_val = (x_val - prod) / u_col[i];
+        }}
+    }}
+
+    if (lane < N) {{
+        x_w[start + lane] = x_val;
+    }}
+}}
+"""
+    h = hashlib.sha256((device.arch_str + "\n" + src).encode("utf-8")).hexdigest()[:16]
+    out_dir = os.path.join(cache_dir, f"hip_small_chol_{h}")
+    os.makedirs(out_dir, exist_ok=True)
+    cu_path = os.path.join(out_dir, f"{kname}.cu")
+    hsaco_path = os.path.join(out_dir, f"{kname}.hsaco")
+    if not os.path.exists(hsaco_path):
+        tmp_cu = f"{cu_path}.tmp.{os.getpid()}"
+        with open(tmp_cu, "w", encoding="utf-8") as f:
+            f.write(src)
+        os.replace(tmp_cu, cu_path)
+        tmp_hsaco = f"{hsaco_path}.tmp.{os.getpid()}"
+        from warp._src import build as _wp_build  # noqa: PLC0415
+
+        try:
+            _wp_build.build_cuda(
+                cu_path, device.arch_str, tmp_hsaco, pch_dir=None, config="release",
+                optimization_level=3, verify_fp=False, fast_math=True, fuse_fp=True,
+                use_precompiled_headers=False,
+            )
+            os.replace(tmp_hsaco, hsaco_path)
+        except Exception:
+            if os.path.exists(tmp_hsaco):
+                try:
+                    os.remove(tmp_hsaco)
+                except OSError:
+                    pass
+            return None
+    mod = runtime.core.wp_cuda_load_module(device.context, hsaco_path.encode("utf-8"))
+    if not mod:
+        return None
+    fn = runtime.core.wp_cuda_get_kernel(device.context, mod, kname.encode("utf-8"))
+    if not fn:
+        return None
+    fn_int = int(fn.value) if hasattr(fn, "value") else int(fn)
+    mod_int = int(mod.value) if hasattr(mod, "value") else int(mod)
+    _SUBWAVE16_CHOL_CACHE[key] = (mod_int, fn_int)
+    return fn_int
+
+
 def _plan_pass25_subwave16_cholesky(
     core,
     device,
@@ -21058,10 +24340,8 @@ def _plan_pass25_subwave16_cholesky(
     parent_graph: int,
     ok_ret: int,
 ) -> int:
-    """Pass 25: Rewrite small-N (<=16) _tile_cholesky_factorize_solve_block into 2-worlds/wave32 (8 worlds/block) register-only Cholesky."""
+    """Pass 25: Rewrite small-N (<=16) Cholesky+solve blocks into register-only subwave-16 Cholesky."""
     if not parent_graph or os.environ.get("WARP_HIP_SUBWAVE16_CHOL", "1") == "0":
-        return 0
-    if not _CHOL_SOLVE_BLOCK_REGISTRY:
         return 0
 
     p_nodes = _get_graph_nodes(core, parent_graph)
@@ -21071,7 +24351,93 @@ def _plan_pass25_subwave16_cholesky(
     rewritten = 0
     for pn in p_nodes:
         ki, _ = _inspect_kernel_node(core, pn)
-        if ki is None or ki.func not in _CHOL_SOLVE_BLOCK_REGISTRY:
+        if ki is None:
+            continue
+        if (
+            ki.func not in _SMALL_CHOL_SOLVE_BLOCK_REGISTRY
+            and ki.func not in _CHOL_SOLVE_BLOCK_REGISTRY
+            and ki.func not in _SMALL_CHOL_SOLVE_BLOCK_CHECKED
+        ):
+            rw_sc = _RW_REGISTRY.get(ki.func)
+            if rw_sc in (
+                ((0, 1, 2, 3, 4, 5, 6, 7), (5, 6, 7)),
+                ((0, 1, 2, 3, 4, 5, 6, 7, 8, 9), (7, 8, 9)),
+            ):
+                _SMALL_CHOL_SOLVE_BLOCK_CHECKED.add(ki.func)
+                ci_sc = _lookup_warp_kernel_cu_info(device, ki.func)
+                if ci_sc is not None and ci_sc["ndim"] == 2 and len(ci_sc["arg_decls"]) in (8, 10):
+                    body_sc = ci_sc["body"]
+                    n_sc = body_sc.count("wp::sqrt(")
+                    if (
+                        2 <= n_sc <= 16
+                        and re.search(rf"const wp::int32 var_\d+ = {n_sc};", body_sc)
+                        and re.search(r"const wp::int32 var_\d+ = -2;", body_sc)
+                    ):
+                        _SMALL_CHOL_SOLVE_BLOCK_REGISTRY[ki.func] = {
+                            "n": n_sc,
+                            "num_args": len(ci_sc["arg_decls"]),
+                        }
+            else:
+                _SMALL_CHOL_SOLVE_BLOCK_CHECKED.add(ki.func)
+        if ki.func in _SMALL_CHOL_SOLVE_BLOCK_REGISTRY:
+            sm = _SMALL_CHOL_SOLVE_BLOCK_REGISTRY[ki.func]
+            n = sm["n"]
+            nargs = sm["num_args"]
+            b = _read_launch_bounds(ki.kernel_params, 2)
+            if b is None or int(b.shape[0]) <= 0 or int(b.shape[1]) <= 0:
+                continue
+            nworld = int(b.shape[0])
+            nblk = int(b.shape[1])
+            if nargs == 8:
+                i_radr, i_badr, i_M, i_bdof, i_y, i_D, i_x, i_L = 0, 1, 2, 3, 4, 5, 6, 7
+            else:
+                i_radr, i_badr, i_M, i_bdof, i_y, i_D, i_x, i_L = 1, 2, 3, 5, 6, 7, 8, 9
+            radr = _read_array_desc(ki.kernel_params, i_radr)
+            badr = _read_array_desc(ki.kernel_params, i_badr)
+            M_in = _read_array_desc(ki.kernel_params, i_M)
+            bdof = _read_array_desc(ki.kernel_params, i_bdof)
+            y_in = _read_array_desc(ki.kernel_params, i_y)
+            D_out = _read_array_desc(ki.kernel_params, i_D)
+            x_out = _read_array_desc(ki.kernel_params, i_x)
+            L_out = _read_array_desc(ki.kernel_params, i_L)
+            if any(d is None or not d.data for d in (radr, badr, M_in, bdof, y_in, D_out, x_out, L_out)):
+                continue
+            if (
+                radr.strides[0] != 4 or badr.strides[0] != 4 or bdof.strides[0] != 4
+                or M_in.strides[1] != 4 or y_in.strides[1] != 4 or D_out.strides[1] != 4
+                or x_out.strides[1] != 4 or L_out.strides[1] != 4
+            ):
+                continue
+            fn_ptr = _compile_small_chol_subwave16(device, runtime, n)
+            if not fn_ptr:
+                continue
+            args_obj = _SmallCholArgs(
+                nworld=nworld, nblk=nblk,
+                s0_M=int(M_in.strides[0]) // 4, s0_y=int(y_in.strides[0]) // 4,
+                s0_D=int(D_out.strides[0]) // 4, s0_x=int(x_out.strides[0]) // 4,
+                s0_L=int(L_out.strides[0]) // 4, pad0=0,
+                M_rowadr=int(radr.data), qLD_block_adr=int(badr.data),
+                M_in=int(M_in.data), block_dof=int(bdof.data),
+                y_in=int(y_in.data), D_out=int(D_out.data),
+                x_out=int(x_out.data), L_out=int(L_out.data),
+            )
+            args_size = ctypes.sizeof(_SmallCholArgs)
+            host_buf = core.wp_hip_graph_alloc_host_params(ctypes.c_void_p(parent_graph), ctypes.c_size_t(16 + args_size))
+            if not host_buf:
+                continue
+            arg_addr = int(host_buf) + 16
+            ctypes.memmove(arg_addr, ctypes.byref(args_obj), args_size)
+            ctypes.c_uint64.from_address(int(host_buf)).value = arg_addr
+            if n <= 8:
+                grid = ((nworld * nblk + 255) // 256, 1, 1)
+                blk_sc = (256, 1, 1)
+            else:
+                grid = ((nworld * nblk + 7) // 8, 1, 1)
+                blk_sc = (128, 1, 1)
+            if _set_kernel_node_info(core, pn, fn_ptr, grid, blk_sc, 0, int(host_buf), ok_ret):
+                rewritten += 1
+            continue
+        if ki.func not in _CHOL_SOLVE_BLOCK_REGISTRY:
             continue
         cm = _CHOL_SOLVE_BLOCK_REGISTRY[ki.func]
         n = cm["n"]
@@ -21081,7 +24447,9 @@ def _plan_pass25_subwave16_cholesky(
             continue
         nworld = int(b.shape[0])
         nblk = int(b.shape[1])
-        if n > 12 or nblk != 1 or nworld < 16384:
+        use_sub16 = (n <= 12 and nblk == 1 and nworld >= 16384)
+        use_w32_lds = (48 < n <= 64 and nworld * nblk >= 256)
+        if not use_sub16 and not use_w32_lds:
             continue
         M_in = _read_array_desc(ki.kernel_params, 2)
         beid = _read_array_desc(ki.kernel_params, 4)
@@ -21095,13 +24463,50 @@ def _plan_pass25_subwave16_cholesky(
             or beid.strides[0] != 4 or bdof.strides[0] != 4
         ):
             continue
-        fn_ptr = _compile_subwave16_chol_solve(device, runtime, n, upper)
+        if use_sub16:
+            fn_ptr = _compile_subwave16_chol_solve(device, runtime, n, upper)
+            grid = ((nworld * nblk + 7) // 8, 1, 1)
+            blk_dim = (128, 1, 1)
+            eff_m_cols = int(M_in.shape[1])
+            eff_beid = int(beid.data)
+        else:
+            fn_ptr = None
+            eff_m_cols = int(M_in.shape[1])
+            eff_beid = int(beid.data)
+            # Packed-LDS register-only Cholesky+solve for nblk == 1, 48 < n <= 56
+            if nblk == 1 and 48 < n <= 56 and eff_m_cols <= 65535 and os.environ.get("WARP_HIP_LTL_LDS_CHOL", "1") != "0":
+                raw_eid = _hip_memcpy_d2h(int(beid.data), n * n * 4)
+                if raw_eid is not None and len(raw_eid) == n * n * 4:
+                    import struct as _st25  # noqa: PLC0415
+                    eids = _st25.unpack(f"<{n * n}i", raw_eid)
+                    pairs: list[int] = []
+                    for r_i in range(n):
+                        tri_off = (r_i * (r_i + 1)) >> 1
+                        for c_i in range(r_i + 1):
+                            pos = (c_i * n + r_i) if upper else (r_i * n + c_i)
+                            eid = eids[pos]
+                            if 0 <= eid < eff_m_cols:
+                                pairs.append(((tri_off + c_i) << 16) | eid)
+                    if 0 < len(pairs) <= ((n * (n + 1)) >> 1):
+                        dev_pairs = core.wp_hip_graph_alloc_sideband(
+                            ctypes.c_void_p(parent_graph), ctypes.c_size_t(len(pairs) * 4)
+                        )
+                        if dev_pairs and _hip_memcpy_h2d(int(dev_pairs), _st25.pack(f"<{len(pairs)}I", *pairs)):
+                            fn_ltl = _compile_wave32_ltl_lds_chol_solve(device, runtime, n)
+                            if fn_ltl:
+                                fn_ptr = fn_ltl
+                                eff_m_cols = len(pairs)
+                                eff_beid = int(dev_pairs)
+            if not fn_ptr:
+                fn_ptr = _compile_wave32_lds_chol_solve(device, runtime, n, upper)
+            grid = (nworld * nblk, 1, 1)
+            blk_dim = (32, 1, 1)
         if not fn_ptr:
             continue
         args_obj = _Subwave16CholArgs(
-            nworld=nworld, nblk=nblk, m_cols=int(M_in.shape[1]),
+            nworld=nworld, nblk=nblk, m_cols=eff_m_cols,
             s0_M=int(M_in.strides[0]) // 4, s0_y=int(y_in.strides[0]) // 4, s0_x=int(x_out.strides[0]) // 4,
-            M_in=int(M_in.data), block_elemid=int(beid.data), block_dof=int(bdof.data),
+            M_in=int(M_in.data), block_elemid=eff_beid, block_dof=int(bdof.data),
             y_in=int(y_in.data), x_out=int(x_out.data),
         )
         args_size = ctypes.sizeof(_Subwave16CholArgs)
@@ -21111,8 +24516,7 @@ def _plan_pass25_subwave16_cholesky(
         arg_addr = int(host_buf) + 16
         ctypes.memmove(arg_addr, ctypes.byref(args_obj), args_size)
         ctypes.c_uint64.from_address(int(host_buf)).value = arg_addr
-        grid = ((nworld * nblk + 7) // 8, 1, 1)
-        if _set_kernel_node_info(core, pn, fn_ptr, grid, (128, 1, 1), 0, int(host_buf), ok_ret):
+        if _set_kernel_node_info(core, pn, fn_ptr, grid, blk_dim, 0, int(host_buf), ok_ret):
             rewritten += 1
 
     return rewritten
@@ -21632,6 +25036,154 @@ extern "C" __launch_bounds__(256) __global__ void {kernel_name}(FusedAdvanceArgs
     return fn_int
 
 
+def _compile_fused_advance_flat1d_gen(
+    device, runtime, nv: int, same_qvel: bool, has_time: bool
+) -> int | None:
+    key = (device.ordinal, "flat1d_gen", nv, same_qvel, has_time)
+    cached = _FUSED_ADVANCE_CACHE.get(key)
+    if cached is not None:
+        return cached[1]
+
+    import hashlib  # noqa: PLC0415
+    import warp as wp  # noqa: PLC0415
+
+    cache_dir = wp.config.kernel_cache_dir
+    if not cache_dir:
+        return None
+
+    kernel_name = f"hip_fused_advance_flat1d_gen_n{nv}_s{int(same_qvel)}_t{int(has_time)}"
+    src = f"""#include <hip/hip_runtime.h>
+#include <stdint.h>
+{_HIP_QUAT_INTEGRATE_HELPERS}
+struct FusedAdvanceArgs {{
+    int nworld, nv, njnt, ts_len;
+    int s0_qvel_in, s0_qacc, s0_qvel_out;
+    int s0_qpos_in, s0_qvel_pos, s0_qpos_out;
+    float qacc_scale, qvel_scale;
+    int naconmax, njmax, bit_nefc, bit_bp, bit_np, _pad;
+    uint64_t opt_timestep, qvel_in, qacc_in, qvel_out;
+    uint64_t jnt_type, jnt_qposadr, jnt_dofadr;
+    uint64_t qpos_in, qvel_pos_in, qpos_out;
+    uint64_t nefc_in, time_in, nacon_in, ncollision_in, time_out, overflow_out;
+}};
+
+extern "C" __launch_bounds__(256) __global__ void {kernel_name}(FusedAdvanceArgs a)
+{{
+    constexpr int NV = {nv};
+    constexpr bool SAME_QVEL = {"true" if same_qvel else "false"};
+    constexpr bool HAS_TIME = {"true" if has_time else "false"};
+    const int tid = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    const int total = a.nworld * NV;
+    if (tid >= total) return;
+    const int w = tid / NV;
+    const int d = tid - w * NV;
+    const size_t w_sz = static_cast<size_t>(w);
+
+    const float* __restrict__ ts = reinterpret_cast<const float*>(a.opt_timestep);
+    const float dt = (a.ts_len == 1) ? ts[0] : ts[w % a.ts_len];
+    const uint32_t meta = reinterpret_cast<const uint32_t*>(a.jnt_type)[d];
+    const uint32_t kind = meta >> 24;
+    if (kind != 4u) {{
+        const float* __restrict__ qvi_w = reinterpret_cast<const float*>(a.qvel_in) + w_sz * static_cast<size_t>(a.s0_qvel_in);
+        const float* __restrict__ qa_w = reinterpret_cast<const float*>(a.qacc_in) + w_sz * static_cast<size_t>(a.s0_qacc);
+        float* __restrict__ qvo_w = reinterpret_cast<float*>(a.qvel_out) + w_sz * static_cast<size_t>(a.s0_qvel_out);
+        const int qp = static_cast<int>(meta & 0x00ffffffu);
+        const float* __restrict__ qpi_w = reinterpret_cast<const float*>(a.qpos_in) + w_sz * static_cast<size_t>(a.s0_qpos_in);
+        float* __restrict__ qpo_w = reinterpret_cast<float*>(a.qpos_out) + w_sz * static_cast<size_t>(a.s0_qpos_out);
+        const float vs = a.qvel_scale;
+        if (kind == 0u) {{
+            const float v_new = qvi_w[d] + a.qacc_scale * qa_w[d] * dt;
+            qvo_w[d] = v_new;
+            const float v_pos = SAME_QVEL
+                ? v_new
+                : reinterpret_cast<const float*>(a.qvel_pos_in)[w_sz * static_cast<size_t>(a.s0_qvel_pos) + d];
+            qpo_w[qp] = qpi_w[qp] + dt * v_pos * vs;
+        }} else {{
+            const float vx = qvi_w[d + 0] + a.qacc_scale * qa_w[d + 0] * dt;
+            const float vy = qvi_w[d + 1] + a.qacc_scale * qa_w[d + 1] * dt;
+            const float vz = qvi_w[d + 2] + a.qacc_scale * qa_w[d + 2] * dt;
+            qvo_w[d + 0] = vx;
+            qvo_w[d + 1] = vy;
+            qvo_w[d + 2] = vz;
+            float wx, wy, wz;
+            if constexpr (SAME_QVEL) {{
+                wx = vx; wy = vy; wz = vz;
+            }} else {{
+                const float* __restrict__ qvp_w = reinterpret_cast<const float*>(a.qvel_pos_in) + w_sz * static_cast<size_t>(a.s0_qvel_pos);
+                wx = qvp_w[d + 0];
+                wy = qvp_w[d + 1];
+                wz = qvp_w[d + 2];
+            }}
+            float o0, o1, o2, o3;
+            hip_quat_integrate(
+                qpi_w[qp + 0], qpi_w[qp + 1], qpi_w[qp + 2], qpi_w[qp + 3],
+                wx * vs, wy * vs, wz * vs, dt, o0, o1, o2, o3);
+            qpo_w[qp + 0] = o0;
+            qpo_w[qp + 1] = o1;
+            qpo_w[qp + 2] = o2;
+            qpo_w[qp + 3] = o3;
+        }}
+    }}
+
+    if constexpr (HAS_TIME) {{
+        if (d == 0) {{
+            const float* __restrict__ ti = reinterpret_cast<const float*>(a.time_in);
+            float* __restrict__ to = reinterpret_cast<float*>(a.time_out);
+            to[w] = ti[w] + dt;
+            int ov = 0;
+            if (reinterpret_cast<const int*>(a.nefc_in)[w] > a.njmax) ov |= a.bit_nefc;
+            if (reinterpret_cast<const int*>(a.ncollision_in)[0] > a.naconmax) ov |= a.bit_bp;
+            if (reinterpret_cast<const int*>(a.nacon_in)[0] > a.naconmax) ov |= a.bit_np;
+            if (ov != 0) {{
+                int* __restrict__ oo = reinterpret_cast<int*>(a.overflow_out);
+                oo[w] = oo[w] | ov;
+            }}
+        }}
+    }}
+}}
+"""
+    h = hashlib.sha256((device.arch_str + "\n" + src).encode("utf-8")).hexdigest()[:16]
+    out_dir = os.path.join(cache_dir, f"hip_fused_adv1dg_{h}")
+    os.makedirs(out_dir, exist_ok=True)
+    cu_path = os.path.join(out_dir, f"{kernel_name}.cu")
+    hsaco_path = os.path.join(out_dir, f"{kernel_name}.hsaco")
+
+    if not os.path.exists(hsaco_path):
+        tmp_cu = f"{cu_path}.tmp.{os.getpid()}"
+        with open(tmp_cu, "w", encoding="utf-8") as f:
+            f.write(src)
+        os.replace(tmp_cu, cu_path)
+        tmp_hsaco = f"{hsaco_path}.tmp.{os.getpid()}"
+        from warp._src import build as _wp_build  # noqa: PLC0415
+
+        try:
+            _wp_build.build_cuda(
+                cu_path, device.arch_str, tmp_hsaco, pch_dir=None, config="release",
+                optimization_level=3, verify_fp=False, fast_math=True, fuse_fp=True,
+                use_precompiled_headers=False,
+            )
+            os.replace(tmp_hsaco, hsaco_path)
+        except Exception:
+            if os.path.exists(tmp_hsaco):
+                try:
+                    os.remove(tmp_hsaco)
+                except OSError:
+                    pass
+            return None
+
+    mod = runtime.core.wp_cuda_load_module(device.context, hsaco_path.encode("utf-8"))
+    if not mod:
+        return None
+    fn = runtime.core.wp_cuda_get_kernel(device.context, mod, kernel_name.encode("utf-8"))
+    if not fn:
+        return None
+    fn_int = int(fn.value) if hasattr(fn, "value") else int(fn)
+    mod_int = int(mod.value) if hasattr(mod, "value") else int(mod)
+    _FUSED_ADVANCE_CACHE[key] = (mod_int, fn_int)
+    return fn_int
+
+
+
 class _FusedEulerArgs(ctypes.Structure):
     _fields_ = [
         ("nworld", ctypes.c_int32),
@@ -22034,9 +25586,9 @@ def _plan_pass27_euler_advance_fusion(
             if dd_node in used_nodes or dd_info.func not in _DAMPING_DERIV_REGISTRY:
                 continue
             mc_node = _next_meaningful(dd_node)
-            if mc_node is None or mc_node in used_nodes or _node_type(mc_node) != _NODE_TYPE_MEMCPY:
+            if mc_node is None or mc_node in used_nodes:
                 continue
-            mc_span = _get_hip_memcpy_node_spans(mc_node)
+            mc_span = _get_any_memcpy_node_spans(core, mc_node, p_kernels.get(mc_node))
             if mc_span is None:
                 continue
             mc_src, mc_dst, mc_bytes = mc_span
@@ -22402,29 +25954,31 @@ def _plan_pass27_euler_advance_fusion(
             if any(int(d.strides[0]) != 4 for d in (ch_beid, ch_bdof, nv_ts, np_jt, np_jq, np_jd)):
                 continue
 
-            # Verify local provenance of elided qacc temporary and no other reader
-            qa_bytes = nworld * int(ch_x.strides[0])
-            if _has_local_provenance(device.ordinal, ch_x, qa_bytes) is None:
-                continue
-            chain_set = {ch_node, nv_node, np_node}
-            if nt_info is not None:
-                chain_set.add(nt_info.node)
-            qa_live = False
-            for on, oki in p_kernels.items():
-                if on in chain_set:
+            # For n <= 32, elide qacc temporary (requires local provenance and no other reader).
+            # For 32 < n <= 56, write qacc directly from registers so local provenance is not required.
+            if n <= 32:
+                qa_bytes = nworld * int(ch_x.strides[0])
+                if _has_local_provenance(device.ordinal, ch_x, qa_bytes) is None:
                     continue
-                rw = _RW_REGISTRY.get(oki.func)
-                if rw is None:
-                    continue
-                for idx in rw[0]:
-                    sp = _array_span_proven(device.ordinal, oki.kernel_params, idx)
-                    if sp is not None and sp[1] > 0 and _ranges_overlap(int(ch_x.data), qa_bytes, sp[0], sp[1]):
-                        qa_live = True
+                chain_set = {ch_node, nv_node, np_node}
+                if nt_info is not None:
+                    chain_set.add(nt_info.node)
+                qa_live = False
+                for on, oki in p_kernels.items():
+                    if on in chain_set:
+                        continue
+                    rw = _RW_REGISTRY.get(oki.func)
+                    if rw is None:
+                        continue
+                    for idx in rw[0]:
+                        sp = _array_span_proven(device.ordinal, oki.kernel_params, idx)
+                        if sp is not None and sp[1] > 0 and _ranges_overlap(int(ch_x.data), qa_bytes, sp[0], sp[1]):
+                            qa_live = True
+                            break
+                    if qa_live:
                         break
                 if qa_live:
-                    break
-            if qa_live:
-                continue
+                    continue
 
             bdof_b = _hip_memcpy_d2h(int(ch_bdof.data), 4)
             if not bdof_b:
@@ -22463,21 +26017,24 @@ def _plan_pass27_euler_advance_fusion(
                     nt_info = None
 
             free_val, ball_val = _NEXT_POS_REGISTRY[np_info.func]
-            fn_ptr = _compile_fused_euler(device, runtime, n, upper, free_val, ball_val, has_time, has_damp=False)
+            if n <= 32:
+                fn_ptr = _compile_fused_euler(device, runtime, n, upper, free_val, ball_val, has_time, has_damp=False)
+            else:
+                fn_ptr = _compile_fused_chol_n56_advance(device, runtime, n, upper, free_val, ball_val, has_time)
             if not fn_ptr:
                 continue
 
             args_obj = _FusedEulerArgs(
                 nworld=nworld, njnt=njnt, nu=0, m_cols=int(ch_M.shape[1]),
                 ts_len=int(nv_ts.shape[0]), dd_len=1, ddp_len=1, ad_len=1, adp_len=1, ag_len=1,
-                s0_dd=0, s0_ddp=0, s0_ad=0, s0_adp=0, s0_ag=0,
+                s0_dd=(int(ch_x.strides[0]) // 4) if n > 32 else 0, s0_ddp=0, s0_ad=0, s0_adp=0, s0_ag=0,
                 s0_M=int(ch_M.strides[0]) // 4, s0_y=int(ch_y.strides[0]) // 4,
                 s0_qvel_in=int(nv_qvi.strides[0]) // 4, s0_qvel_out=int(nv_qvo.strides[0]) // 4,
                 s0_qpos_in=int(np_qpi.strides[0]) // 4, s0_qpos_out=int(np_qpo.strides[0]) // 4,
                 qacc_scale=nv_scale, qvel_scale=np_scale,
                 naconmax=int(naconmax_v or 0), njmax=int(njmax_v or 0),
                 bit_nefc=bit_nefc, bit_bp=bit_bp, bit_np=bit_np,
-                opt_timestep=int(nv_ts.data), jnt_actuatorid=0, dof_jntid=0,
+                opt_timestep=int(nv_ts.data), jnt_actuatorid=int(ch_x.data) if n > 32 else 0, dof_jntid=0,
                 dof_damping=0, dof_dampingpoly=0, actuator_trntype=0, actuator_trnid=0,
                 actuator_damping=0, actuator_dampingpoly=0, actuator_gear=0,
                 M_in=int(ch_M.data), block_elemid=int(ch_beid.data), y_in=int(ch_y.data),
@@ -22501,7 +26058,15 @@ def _plan_pass27_euler_advance_fusion(
 
             wpb = 8 if n <= 16 else 4
             grid = ((nworld + wpb - 1) // wpb, 1, 1)
-            if _set_kernel_node_info(core, ch_node, fn_ptr, grid, (128, 1, 1), 0, int(host_buf), ok_ret):
+            set_ok = (
+                (
+                    _set_kernel_node_info(core, ch_node, fn_ptr, grid, ch_info.block, 0, int(host_buf), ok_ret)
+                    and _set_kernel_node_info(core, ch_node, fn_ptr, grid, (128, 1, 1), 0, int(host_buf), ok_ret)
+                )
+                if ch_info.block[0] < 128
+                else _set_kernel_node_info(core, ch_node, fn_ptr, grid, (128, 1, 1), 0, int(host_buf), ok_ret)
+            )
+            if set_ok:
                 for bn in (nv_node, np_node):
                     core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(root_graph), ctypes.c_void_p(bn))
                     used_nodes.add(bn)
@@ -22550,7 +26115,7 @@ def _plan_pass27_euler_advance_fusion(
             nworld = int(b_nv.shape[0])
             nv = int(b_nv.shape[1])
             njnt = int(b_np.shape[1])
-            if nworld <= 0 or nv <= 0 or njnt != nv or int(b_np.shape[0]) != nworld:
+            if nworld <= 0 or nv <= 0 or njnt <= 0 or njnt > nv or int(b_np.shape[0]) != nworld:
                 continue
 
             nv_ts = _read_array_desc(nv_info.kernel_params, 0)
@@ -22583,20 +26148,76 @@ def _plan_pass27_euler_advance_fusion(
                 continue
 
             free_val, ball_val = _NEXT_POS_REGISTRY[np_info.func]
-            raw_jt = _hip_memcpy_d2h(int(np_jt.data), nv * 4)
-            raw_jd = _hip_memcpy_d2h(int(np_jd.data), nv * 4)
-            raw_jq = _hip_memcpy_d2h(int(np_jq.data), nv * 4) if int(np_jq.data) not in written_ptrs27 else None
-            if raw_jt is None or len(raw_jt) != nv * 4 or raw_jd is None or len(raw_jd) != nv * 4:
+            raw_jt = _hip_memcpy_d2h(int(np_jt.data), njnt * 4)
+            raw_jd = _hip_memcpy_d2h(int(np_jd.data), njnt * 4)
+            raw_jq = _hip_memcpy_d2h(int(np_jq.data), njnt * 4) if int(np_jq.data) not in written_ptrs27 else None
+            if raw_jt is None or len(raw_jt) != njnt * 4 or raw_jd is None or len(raw_jd) != njnt * 4:
                 continue
-            jt_vals = _st27d.unpack(f"<{nv}i", raw_jt)
-            jd_vals = _st27d.unpack(f"<{nv}i", raw_jd)
-            if any(jt in (free_val, ball_val) for jt in jt_vals) or any(jd_vals[j] != j for j in range(nv)):
-                continue
-            id_qpos = (
-                raw_jq is not None
-                and len(raw_jq) == nv * 4
-                and all(v == j for j, v in enumerate(_st27d.unpack(f"<{nv}i", raw_jq)))
+            jt_vals = _st27d.unpack(f"<{njnt}i", raw_jt)
+            jd_vals = _st27d.unpack(f"<{njnt}i", raw_jd)
+            simple_1dof = (
+                njnt == nv
+                and not any(jt in (free_val, ball_val) for jt in jt_vals)
+                and all(jd_vals[j] == j for j in range(nv))
             )
+            dof_meta_dev = 0
+            if simple_1dof:
+                id_qpos = (
+                    raw_jq is not None
+                    and len(raw_jq) == nv * 4
+                    and all(v == j for j, v in enumerate(_st27d.unpack(f"<{nv}i", raw_jq)))
+                )
+            else:
+                if raw_jq is None or len(raw_jq) != njnt * 4:
+                    continue
+                jq_vals = _st27d.unpack(f"<{njnt}i", raw_jq)
+                dof_meta = [0x04000000] * nv
+                seen_dofs: set[int] = set()
+                meta_ok = True
+                for j_i in range(njnt):
+                    jt = jt_vals[j_i]
+                    qp = jq_vals[j_i]
+                    da = jd_vals[j_i]
+                    if jt == free_val:
+                        if da < 0 or da + 6 > nv or qp < 0:
+                            meta_ok = False
+                            break
+                        for k_i in range(6):
+                            if (da + k_i) in seen_dofs:
+                                meta_ok = False
+                                break
+                            seen_dofs.add(da + k_i)
+                        if not meta_ok:
+                            break
+                        dof_meta[da + 0] = (qp + 0) & 0x00FFFFFF
+                        dof_meta[da + 1] = (qp + 1) & 0x00FFFFFF
+                        dof_meta[da + 2] = (qp + 2) & 0x00FFFFFF
+                        dof_meta[da + 3] = (2 << 24) | ((qp + 3) & 0x00FFFFFF)
+                    elif jt == ball_val:
+                        if da < 0 or da + 3 > nv or qp < 0:
+                            meta_ok = False
+                            break
+                        for k_i in range(3):
+                            if (da + k_i) in seen_dofs:
+                                meta_ok = False
+                                break
+                            seen_dofs.add(da + k_i)
+                        if not meta_ok:
+                            break
+                        dof_meta[da + 0] = (3 << 24) | (qp & 0x00FFFFFF)
+                    else:
+                        if da < 0 or da >= nv or qp < 0 or da in seen_dofs:
+                            meta_ok = False
+                            break
+                        seen_dofs.add(da)
+                        dof_meta[da] = qp & 0x00FFFFFF
+                if not meta_ok or len(seen_dofs) != nv:
+                    continue
+                sb_ptr = core.wp_hip_graph_alloc_sideband(ctypes.c_void_p(root_graph), ctypes.c_size_t(nv * 4))
+                if not sb_ptr or not _hip_memcpy_h2d(int(sb_ptr), _st27d.pack(f"<{nv}I", *dof_meta)):
+                    continue
+                dof_meta_dev = int(sb_ptr)
+                id_qpos = False
 
             same_qvel = int(np_qvi.data) == int(nv_qvo.data)
             has_time = False
@@ -22627,7 +26248,10 @@ def _plan_pass27_euler_advance_fusion(
                 else:
                     nt_info = None
 
-            fn_ptr = _compile_fused_advance_flat1d(device, runtime, nv, same_qvel, has_time, id_qpos)
+            if simple_1dof:
+                fn_ptr = _compile_fused_advance_flat1d(device, runtime, nv, same_qvel, has_time, id_qpos)
+            else:
+                fn_ptr = _compile_fused_advance_flat1d_gen(device, runtime, nv, same_qvel, has_time)
             if not fn_ptr:
                 continue
 
@@ -22642,7 +26266,8 @@ def _plan_pass27_euler_advance_fusion(
                 bit_nefc=bit_nefc, bit_bp=bit_bp, bit_np=bit_np, _pad=0,
                 opt_timestep=int(nv_ts.data), qvel_in=int(nv_qvi.data), qacc_in=int(nv_qa.data),
                 qvel_out=int(nv_qvo.data),
-                jnt_type=int(np_jt.data), jnt_qposadr=int(np_jq.data), jnt_dofadr=int(np_jd.data),
+                jnt_type=int(np_jt.data) if simple_1dof else dof_meta_dev,
+                jnt_qposadr=int(np_jq.data), jnt_dofadr=int(np_jd.data),
                 qpos_in=int(np_qpi.data), qvel_pos_in=int(np_qvi.data), qpos_out=int(np_qpo.data),
                 nefc_in=int(nt_nefc.data) if has_time else 0,
                 time_in=int(nt_ti.data) if has_time else 0,
@@ -22805,6 +26430,27 @@ def _plan_pass27_euler_advance_fusion(
     return fused
 
 
+
+def _is_indexed_matrix_copy(adj, source, dest):
+    """Accept only the five lowered operations for a same-index transfer."""
+    if len(adj.blocks) != 1 or adj.called_user_functions:
+        return False
+    ops = [op.strip() for op in adj.blocks[0].body_forward if op.strip() and not op.lstrip().startswith("//")]
+    if len(ops) != 5:
+        return False
+    src = re.escape(adj.args[source].emit())
+    dst = re.escape(adj.args[dest].emit())
+    match = re.fullmatch(
+        r"builtin_tid2d\((var_\d+), (var_\d+)\); "
+        rf"(var_\d+) = wp::address\({src}, \1, \2\); "
+        rf"(var_\d+) = wp::load\(\3, {src}, var_\d+\); "
+        r"(var_\d+) = wp::copy\(\4\); "
+        rf"wp::array_store\({dst}, \1, \2, \5\);",
+        " ".join(ops),
+    )
+    return match is not None and match[1] != match[2]
+
+
 def _append_crb_rne_fwdaccel_tags(adj, forward_body: str, writes_out: list[int]) -> None:
     """Structurally match _qfrc_bias (Pass 8b), _crb_subtree/_M (Pass 26), and _qfrc_smooth/_apply_ft_scatter (Pass 28)."""
     from warp._src import hip_stage_fusions as _hsf  # noqa: PLC0415
@@ -22911,6 +26557,16 @@ def _append_crb_rne_fwdaccel_tags(adj, forward_body: str, writes_out: list[int])
         return
 
 
+    # The unconditional version has no constraint-dependent selection.
+    if (
+        nargs == 5
+        and _is_1d(0, int32)
+        and all(_is_2d(k, float32) for k in range(1, 5))
+        and _is_indexed_matrix_copy(adj, 1, 3)
+    ):
+        writes_out.extend([_RW_TAG_SOLVE_INIT_DOF_DENSE, 1, 6])
+        return
+
     # 6. Dense _solve_init_dof(warmstart=True, sparse=False, run_qacc_smooth=True): 2D, 5 args, arg4 unused
     if (
         nargs == 5
@@ -22962,8 +26618,8 @@ class _FusedCrbArgs(ctypes.Structure):
     ]
 
 
-def _compile_fused_crb(device, runtime, lanes: int) -> int | None:
-    key = (device.ordinal, lanes)
+def _compile_fused_crb(device, runtime, lanes: int, two_per_lane: bool = False) -> int | None:
+    key = (device.ordinal, lanes, two_per_lane)
     cached = _FUSED_CRB_CACHE.get(key)
     if cached is not None:
         return cached[1]
@@ -22977,7 +26633,8 @@ def _compile_fused_crb(device, runtime, lanes: int) -> int | None:
 
     blk_sz = max(128, lanes)
     wpb = blk_sz // lanes
-    kernel_name = f"hip_fused_crb_l{lanes}"
+    crb_sync = "__builtin_amdgcn_wave_barrier();" if lanes <= 32 else "__syncthreads();"
+    kernel_name = f"hip_fused_crb_l{lanes}{'_2x' if two_per_lane else ''}"
     src = f"""#include <hip/hip_runtime.h>
 #include <stdint.h>
 
@@ -23017,92 +26674,103 @@ extern "C" __launch_bounds__({blk_sz}) __global__ void {kernel_name}(FusedCrbArg
             for (int k = 0; k < 6; ++k) s_cdof[d * 6 + k] = cd[d * 6 + k];
         }}
     }}
-    __syncthreads();
+    {crb_sync}
 
     float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f, c4 = 0.0f;
     float c5 = 0.0f, c6 = 0.0f, c7 = 0.0f, c8 = 0.0f, c9 = 0.0f;
-    if (valid_w && lane < a.nbody) {{
-        c0 = s_crb[lane * 10 + 0]; c1 = s_crb[lane * 10 + 1];
-        c2 = s_crb[lane * 10 + 2]; c3 = s_crb[lane * 10 + 3];
-        c4 = s_crb[lane * 10 + 4]; c5 = s_crb[lane * 10 + 5];
-        c6 = s_crb[lane * 10 + 6]; c7 = s_crb[lane * 10 + 7];
-        c8 = s_crb[lane * 10 + 8]; c9 = s_crb[lane * 10 + 9];
-        if (lane != 0) {{
-            const int end_b = lane + reinterpret_cast<const int*>(a.body_subtreenum)[lane];
-            for (int j = lane + 1; j < end_b; ++j) {{
-                c0 += s_crb[j * 10 + 0]; c1 += s_crb[j * 10 + 1];
-                c2 += s_crb[j * 10 + 2]; c3 += s_crb[j * 10 + 3];
-                c4 += s_crb[j * 10 + 4]; c5 += s_crb[j * 10 + 5];
-                c6 += s_crb[j * 10 + 6]; c7 += s_crb[j * 10 + 7];
-                c8 += s_crb[j * 10 + 8]; c9 += s_crb[j * 10 + 9];
-            }}
-        }}
+    {"float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f, d4 = 0.0f; float d5 = 0.0f, d6 = 0.0f, d7 = 0.0f, d8 = 0.0f, d9 = 0.0f;" if two_per_lane else ""}
+    if (valid_w) {{
         float* __restrict__ cro = reinterpret_cast<float*>(a.crb_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_crb);
-        cro[lane * 10 + 0] = c0; cro[lane * 10 + 1] = c1;
-        cro[lane * 10 + 2] = c2; cro[lane * 10 + 3] = c3;
-        cro[lane * 10 + 4] = c4; cro[lane * 10 + 5] = c5;
-        cro[lane * 10 + 6] = c6; cro[lane * 10 + 7] = c7;
-        cro[lane * 10 + 8] = c8; cro[lane * 10 + 9] = c9;
+        const int* __restrict__ bsub = reinterpret_cast<const int*>(a.body_subtreenum);
+        {"for (int b = lane, bi = 0; b < a.nbody; b += LANES, ++bi)" if two_per_lane else "if (lane < a.nbody) { const int b = lane;"} {{
+            float t0 = s_crb[b * 10 + 0], t1 = s_crb[b * 10 + 1];
+            float t2 = s_crb[b * 10 + 2], t3 = s_crb[b * 10 + 3];
+            float t4 = s_crb[b * 10 + 4], t5 = s_crb[b * 10 + 5];
+            float t6 = s_crb[b * 10 + 6], t7 = s_crb[b * 10 + 7];
+            float t8 = s_crb[b * 10 + 8], t9 = s_crb[b * 10 + 9];
+            if (b != 0) {{
+                const int end_b = b + bsub[b];
+                for (int j = b + 1; j < end_b; ++j) {{
+                    t0 += s_crb[j * 10 + 0]; t1 += s_crb[j * 10 + 1];
+                    t2 += s_crb[j * 10 + 2]; t3 += s_crb[j * 10 + 3];
+                    t4 += s_crb[j * 10 + 4]; t5 += s_crb[j * 10 + 5];
+                    t6 += s_crb[j * 10 + 6]; t7 += s_crb[j * 10 + 7];
+                    t8 += s_crb[j * 10 + 8]; t9 += s_crb[j * 10 + 9];
+                }}
+            }}
+            cro[b * 10 + 0] = t0; cro[b * 10 + 1] = t1;
+            cro[b * 10 + 2] = t2; cro[b * 10 + 3] = t3;
+            cro[b * 10 + 4] = t4; cro[b * 10 + 5] = t5;
+            cro[b * 10 + 6] = t6; cro[b * 10 + 7] = t7;
+            cro[b * 10 + 8] = t8; cro[b * 10 + 9] = t9;
+            {"if (bi == 0) { c0 = t0; c1 = t1; c2 = t2; c3 = t3; c4 = t4; c5 = t5; c6 = t6; c7 = t7; c8 = t8; c9 = t9; } else { d0 = t0; d1 = t1; d2 = t2; d3 = t3; d4 = t4; d5 = t5; d6 = t6; d7 = t7; d8 = t8; d9 = t9; }" if two_per_lane else "c0 = t0; c1 = t1; c2 = t2; c3 = t3; c4 = t4; c5 = t5; c6 = t6; c7 = t7; c8 = t8; c9 = t9;"}
+        }} {"" if two_per_lane else "}"}
     }}
-    __syncthreads();
+    {crb_sync}
 
-    if (valid_w && lane < a.nbody) {{
-        s_crb[lane * 10 + 0] = c0; s_crb[lane * 10 + 1] = c1;
-        s_crb[lane * 10 + 2] = c2; s_crb[lane * 10 + 3] = c3;
-        s_crb[lane * 10 + 4] = c4; s_crb[lane * 10 + 5] = c5;
-        s_crb[lane * 10 + 6] = c6; s_crb[lane * 10 + 7] = c7;
-        s_crb[lane * 10 + 8] = c8; s_crb[lane * 10 + 9] = c9;
+    if (valid_w) {{
+        if (lane < a.nbody) {{
+            s_crb[lane * 10 + 0] = c0; s_crb[lane * 10 + 1] = c1;
+            s_crb[lane * 10 + 2] = c2; s_crb[lane * 10 + 3] = c3;
+            s_crb[lane * 10 + 4] = c4; s_crb[lane * 10 + 5] = c5;
+            s_crb[lane * 10 + 6] = c6; s_crb[lane * 10 + 7] = c7;
+            s_crb[lane * 10 + 8] = c8; s_crb[lane * 10 + 9] = c9;
+        }}
+        {"if (lane + LANES < a.nbody) { const int b2 = lane + LANES; s_crb[b2 * 10 + 0] = d0; s_crb[b2 * 10 + 1] = d1; s_crb[b2 * 10 + 2] = d2; s_crb[b2 * 10 + 3] = d3; s_crb[b2 * 10 + 4] = d4; s_crb[b2 * 10 + 5] = d5; s_crb[b2 * 10 + 6] = d6; s_crb[b2 * 10 + 7] = d7; s_crb[b2 * 10 + 8] = d8; s_crb[b2 * 10 + 9] = d9; }" if two_per_lane else ""}
     }}
-    __syncthreads();
+    {crb_sync}
 
-    if (valid_w && lane < a.nv) {{
-        const int bodyid = reinterpret_cast<const int*>(a.dof_bodyid)[lane];
-        const int rowadr = reinterpret_cast<const int*>(a.M_rowadr)[lane];
-        int madr_ij = rowadr + reinterpret_cast<const int*>(a.M_rownnz)[lane] - 1;
-        const float* __restrict__ ic = s_crb + bodyid * 10;
-        const float* __restrict__ v = s_cdof + lane * 6;
-        const float v0 = v[0], v1 = v[1], v2 = v[2], v3 = v[3], v4 = v[4], v5 = v[5];
-        const float b0 = ic[0] * v0 + ic[3] * v1 + ic[4] * v2 - ic[8] * v4 + ic[7] * v5;
-        const float b1 = ic[3] * v0 + ic[1] * v1 + ic[5] * v2 + ic[8] * v3 - ic[6] * v5;
-        const float b2 = ic[4] * v0 + ic[5] * v1 + ic[2] * v2 - ic[7] * v3 + ic[6] * v4;
-        const float b3 = ic[8] * v1 - ic[7] * v2 + ic[9] * v3;
-        const float b4 = ic[6] * v2 - ic[8] * v0 + ic[9] * v4;
-        const float b5 = ic[7] * v0 - ic[6] * v1 + ic[9] * v5;
-
-        const int jntid = reinterpret_cast<const int*>(a.dof_jntid)[lane];
-        const int actid = reinterpret_cast<const int*>(a.jnt_actuatorid)[jntid];
-        float arm = 0.0f;
+    if (valid_w) {{
         const int w_ag = (a.ag_len == 1) ? 0 : (w % a.ag_len);
         const int w_aa = (a.aa_len == 1) ? 0 : (w % a.aa_len);
+        const int w_da = (a.da_len == 1) ? 0 : (w % a.da_len);
         const float* __restrict__ ag = reinterpret_cast<const float*>(a.actuator_gear) + static_cast<size_t>(w_ag) * static_cast<size_t>(a.s0_ag);
         const float* __restrict__ aa = reinterpret_cast<const float*>(a.actuator_armature) + static_cast<size_t>(w_aa) * static_cast<size_t>(a.s0_aa);
-        if (actid >= 0) {{
-            const float g = ag[actid * 6];
-            arm = aa[actid] * g * g;
-        }} else if (actid < -1) {{
-            const int* __restrict__ trntype = reinterpret_cast<const int*>(a.actuator_trntype);
-            const int* __restrict__ trnid = reinterpret_cast<const int*>(a.actuator_trnid);
-            for (int k = 0; k < a.nu; ++k) {{
-                if (trnid[k * 2] != jntid) continue;
-                const int tt = trntype[k];
-                if (tt != 0 && tt != 1) continue;
-                const float g = ag[k * 6];
-                arm += aa[k] * g * g;
-            }}
-        }}
-        const int w_da = (a.da_len == 1) ? 0 : (w % a.da_len);
-        arm += reinterpret_cast<const float*>(a.dof_armature)[static_cast<size_t>(w_da) * static_cast<size_t>(a.s0_da) + lane];
-
+        const float* __restrict__ da = reinterpret_cast<const float*>(a.dof_armature) + static_cast<size_t>(w_da) * static_cast<size_t>(a.s0_da);
         float* __restrict__ Mo = reinterpret_cast<float*>(a.M_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_M);
-        Mo[madr_ij] = arm + (v0 * b0 + v1 * b1 + v2 * b2 + v3 * b3 + v4 * b4 + v5 * b5);
-        --madr_ij;
         const int* __restrict__ dpar = reinterpret_cast<const int*>(a.dof_parentid);
-        int dofid = dpar[lane];
-        while (dofid >= 0 && madr_ij >= rowadr) {{
-            const float* __restrict__ vp = s_cdof + dofid * 6;
-            Mo[madr_ij] = vp[0] * b0 + vp[1] * b1 + vp[2] * b2 + vp[3] * b3 + vp[4] * b4 + vp[5] * b5;
+        for (int df = lane; df < a.nv; df += LANES) {{
+            const int bodyid = reinterpret_cast<const int*>(a.dof_bodyid)[df];
+            const int rowadr = reinterpret_cast<const int*>(a.M_rowadr)[df];
+            int madr_ij = rowadr + reinterpret_cast<const int*>(a.M_rownnz)[df] - 1;
+            const float* __restrict__ ic = s_crb + bodyid * 10;
+            const float* __restrict__ v = s_cdof + df * 6;
+            const float v0 = v[0], v1 = v[1], v2 = v[2], v3 = v[3], v4 = v[4], v5 = v[5];
+            const float b0 = ic[0] * v0 + ic[3] * v1 + ic[4] * v2 - ic[8] * v4 + ic[7] * v5;
+            const float b1 = ic[3] * v0 + ic[1] * v1 + ic[5] * v2 + ic[8] * v3 - ic[6] * v5;
+            const float b2 = ic[4] * v0 + ic[5] * v1 + ic[2] * v2 - ic[7] * v3 + ic[6] * v4;
+            const float b3 = ic[8] * v1 - ic[7] * v2 + ic[9] * v3;
+            const float b4 = ic[6] * v2 - ic[8] * v0 + ic[9] * v4;
+            const float b5 = ic[7] * v0 - ic[6] * v1 + ic[9] * v5;
+
+            const int jntid = reinterpret_cast<const int*>(a.dof_jntid)[df];
+            const int actid = reinterpret_cast<const int*>(a.jnt_actuatorid)[jntid];
+            float arm = 0.0f;
+            if (actid >= 0) {{
+                const float g = ag[actid * 6];
+                arm = aa[actid] * g * g;
+            }} else if (actid < -1) {{
+                const int* __restrict__ trntype = reinterpret_cast<const int*>(a.actuator_trntype);
+                const int* __restrict__ trnid = reinterpret_cast<const int*>(a.actuator_trnid);
+                for (int k = 0; k < a.nu; ++k) {{
+                    if (trnid[k * 2] != jntid) continue;
+                    const int tt = trntype[k];
+                    if (tt != 0 && tt != 1) continue;
+                    const float g = ag[k * 6];
+                    arm += aa[k] * g * g;
+                }}
+            }}
+            arm += da[df];
+
+            Mo[madr_ij] = arm + (v0 * b0 + v1 * b1 + v2 * b2 + v3 * b3 + v4 * b4 + v5 * b5);
             --madr_ij;
-            dofid = dpar[dofid];
+            int dofid = dpar[df];
+            while (dofid >= 0 && madr_ij >= rowadr) {{
+                const float* __restrict__ vp = s_cdof + dofid * 6;
+                Mo[madr_ij] = vp[0] * b0 + vp[1] * b1 + vp[2] * b2 + vp[3] * b3 + vp[4] * b4 + vp[5] * b5;
+                --madr_ij;
+                dofid = dpar[dofid];
+            }}
         }}
     }}
 }}
@@ -23239,14 +26907,19 @@ def _plan_pass26_crb_fusion(core, device, runtime, parent_graph: int, ok_ret: in
         if any(int(d.strides[0]) != 4 for d in (bsub, jact, dbid, djid, dpar, att, mrnnz, mradr)) or int(atid.strides[0]) != 8:
             continue
 
-        lanes = 16 if mx <= 16 else (32 if mx <= 32 else (64 if mx <= 64 else (128 if mx <= 128 else 256)))
+        lanes = 4 if mx <= 4 else (8 if mx <= 8 else (16 if mx <= 16 else (32 if mx <= 32 else (32 if 48 < mx <= 64 else (64 if mx <= 64 else (128 if mx <= 128 else 256))))))
         blk_sz = max(128, lanes)
         wpb = blk_sz // lanes
         smem_bytes = wpb * (nbody * 10 + nv * 6) * 4
+        if smem_bytes > 32768 and mx <= 64:
+            lanes = 64
+            blk_sz = 128
+            wpb = 2
+            smem_bytes = wpb * (nbody * 10 + nv * 6) * 4
         if smem_bytes > 32768:
             continue
 
-        fn_ptr = _compile_fused_crb(device, runtime, lanes)
+        fn_ptr = _compile_fused_crb(device, runtime, lanes, two_per_lane=(mx > lanes))
         if not fn_ptr:
             continue
 
@@ -23357,8 +27030,9 @@ class _FusedQfrcSmoothXfrcArgs(ctypes.Structure):
     ]
 
 
-def _compile_fused_qfrc_smooth_xfrc(device, runtime, lanes: int, has_act_fuse: bool = False, has_afrc_fuse: bool = False) -> int | None:
-    key = (device.ordinal, lanes, has_act_fuse, has_afrc_fuse)
+def _compile_fused_qfrc_smooth_xfrc(device, runtime, lanes: int, has_act_fuse: bool = False, has_afrc_fuse: bool = False, max_d: int = 0) -> int | None:
+    eff_stride = max(lanes, max_d)
+    key = (device.ordinal, lanes, has_act_fuse, has_afrc_fuse, eff_stride)
     cached = _FUSED_QFRC_SMOOTH_XFRC_CACHE.get(key)
     if cached is not None:
         return cached[1]
@@ -23372,7 +27046,7 @@ def _compile_fused_qfrc_smooth_xfrc(device, runtime, lanes: int, has_act_fuse: b
 
     blk_sz = max(128, lanes)
     wpb = blk_sz // lanes
-    kernel_name = f"hip_fused_qfrc_smooth_xfrc_l{lanes}_a{int(has_act_fuse)}_f{int(has_afrc_fuse)}"
+    kernel_name = f"hip_fused_qfrc_smooth_xfrc_l{lanes}_s{eff_stride}_a{int(has_act_fuse)}_f{int(has_afrc_fuse)}"
     sync_act = "__builtin_amdgcn_wave_barrier();" if lanes <= 32 else "__syncthreads();"
     afrc_compute = (
         """
@@ -23406,7 +27080,7 @@ def _compile_fused_qfrc_smooth_xfrc(device, runtime, lanes: int, has_act_fuse: b
     act_block = (
         f"""
     if (valid_w) {{
-        sq[lane] = 0.0f;
+        for (int d = lane; d < a.nv; d += LANES) sq[d] = 0.0f;
     }}
     {sync_act}
     if (valid_w) {{
@@ -23426,19 +27100,19 @@ def _compile_fused_qfrc_smooth_xfrc(device, runtime, lanes: int, has_act_fuse: b
         }}
     }}
     {sync_act}
-    float qval = 0.0f;
+    float qval0 = 0.0f, qval1 = 0.0f;
     if (valid_w) {{
         const float* __restrict__ qpass = reinterpret_cast<const float*>(a.qfrc_passive) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qpass);
         const float* __restrict__ qbias = reinterpret_cast<const float*>(a.qfrc_bias) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qbias);
         float* __restrict__ qact = reinterpret_cast<float*>(a.qfrc_actuator) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qact);
         const float* __restrict__ qapp = reinterpret_cast<const float*>(a.qfrc_applied) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qapp);
-        if (lane < a.nv) {{
-            float qa = sq[lane];
+        for (int d = lane, di = 0; d < a.nv; d += LANES, ++di) {{
+            float qa = sq[d];
             if (a.dof_jntid) {{
-                const int jid = reinterpret_cast<const int*>(a.dof_jntid)[lane];
+                const int jid = reinterpret_cast<const int*>(a.dof_jntid)[d];
                 if (a.gravity_enabled && reinterpret_cast<const int*>(a.jnt_actgravcomp)[jid]) {{
                     const float* __restrict__ qgrav = reinterpret_cast<const float*>(a.qfrc_gravcomp) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qgrav);
-                    qa += qgrav[lane];
+                    qa += qgrav[d];
                 }}
                 if (reinterpret_cast<const uint8_t*>(a.jnt_actfrclimited)[jid]) {{
                     const int r_row = (a.frcrange_len > 1) ? (w % a.frcrange_len) : 0;
@@ -23446,23 +27120,27 @@ def _compile_fused_qfrc_smooth_xfrc(device, runtime, lanes: int, has_act_fuse: b
                     qa = fminf(fmaxf(qa, rng[0]), rng[1]);
                 }}
             }}
-            qact[lane] = qa;
-            qval = qpass[lane] - qbias[lane] + qa + qapp[lane];
-            sq[lane] = qval;
+            qact[d] = qa;
+            const float qv = qpass[d] - qbias[d] + qa + qapp[d];
+            if (di == 0) qval0 = qv;
+            else qval1 = qv;
+            sq[d] = qv;
         }}
     }}
 """
         if has_act_fuse
         else """
-    float qval = 0.0f;
+    float qval0 = 0.0f, qval1 = 0.0f;
     if (valid_w) {
         const float* __restrict__ qpass = reinterpret_cast<const float*>(a.qfrc_passive) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qpass);
         const float* __restrict__ qbias = reinterpret_cast<const float*>(a.qfrc_bias) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qbias);
         const float* __restrict__ qact = reinterpret_cast<const float*>(a.qfrc_actuator) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qact);
         const float* __restrict__ qapp = reinterpret_cast<const float*>(a.qfrc_applied) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qapp);
-        if (lane < a.nv) {
-            qval = qpass[lane] - qbias[lane] + qact[lane] + qapp[lane];
-            sq[lane] = qval;
+        for (int d = lane, di = 0; d < a.nv; d += LANES, ++di) {
+            const float qv = qpass[d] - qbias[d] + qact[d] + qapp[d];
+            if (di == 0) qval0 = qv;
+            else qval1 = qv;
+            sq[d] = qv;
         }
     }
 """
@@ -23494,54 +27172,64 @@ extern "C" __launch_bounds__({blk_sz}) __global__ void {kernel_name}(FusedQfrcSm
     const int w = static_cast<int>(blockIdx.x) * WPB + sub;
     const bool valid_w = (w < a.nworld);
 
-    __shared__ float s_qfrc[{blk_sz}];
-    float* __restrict__ sq = s_qfrc + sub * LANES;
+    __shared__ float s_qfrc[{wpb * eff_stride}];
+    float* __restrict__ sq = s_qfrc + sub * {eff_stride};
 {act_block}
 
     bool has_ft = false;
-    float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f, t0 = 0.0f, t1 = 0.0f, t2 = 0.0f;
-    if (valid_w && lane < a.nbody) {{
-        const float* __restrict__ xf = reinterpret_cast<const float*>(a.xfrc_applied) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_xfrc) + lane * 6;
-        f0 = xf[0]; f1 = xf[1]; f2 = xf[2]; t0 = xf[3]; t1 = xf[4]; t2 = xf[5];
-        has_ft = (f0 != 0.0f || f1 != 0.0f || f2 != 0.0f || t0 != 0.0f || t1 != 0.0f || t2 != 0.0f);
+    if (valid_w) {{
+        const float* __restrict__ xf_base = reinterpret_cast<const float*>(a.xfrc_applied) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_xfrc);
+        for (int b = lane; b < a.nbody; b += LANES) {{
+            const float* __restrict__ xf = xf_base + b * 6;
+            if (xf[0] != 0.0f || xf[1] != 0.0f || xf[2] != 0.0f || xf[3] != 0.0f || xf[4] != 0.0f || xf[5] != 0.0f) {{
+                has_ft = true;
+            }}
+        }}
     }}
 
-    const bool any_ft = (__syncthreads_or(has_ft ? 1 : 0) != 0);
+    const bool any_ft = ({'(__ballot(has_ft) != 0ULL)' if lanes <= 32 else '(__syncthreads_or(has_ft ? 1 : 0) != 0)'});
     if (!any_ft) {{
-        if (valid_w && lane < a.nv) {{
+        if (valid_w) {{
             float* __restrict__ qo = reinterpret_cast<float*>(a.qfrc_smooth_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qsmooth);
-            qo[lane] = qval;
+            if (lane < a.nv) qo[lane] = qval0;
+            if ({1 if eff_stride > lanes else 0} && lane + LANES < a.nv) qo[lane + LANES] = qval1;
         }}
         return;
     }}
 
     if (has_ft) {{
-        const int weldid = reinterpret_cast<const int*>(a.body_weldid)[lane];
-        const int dofnum = reinterpret_cast<const int*>(a.body_dofnum)[weldid];
-        if (dofnum > 0) {{
-            const int rootid = reinterpret_cast<const int*>(a.body_rootid)[lane];
-            const float* __restrict__ xi = reinterpret_cast<const float*>(a.xipos_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_xipos) + lane * 3;
-            const float* __restrict__ sc = reinterpret_cast<const float*>(a.subtree_com_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_subcom) + rootid * 3;
-            const float ox = xi[0] - sc[0], oy = xi[1] - sc[1], oz = xi[2] - sc[2];
-            const float tx = t0 + (oy * f2 - oz * f1);
-            const float ty = t1 + (oz * f0 - ox * f2);
-            const float tz = t2 + (ox * f1 - oy * f0);
-            const float* __restrict__ cd = reinterpret_cast<const float*>(a.cdof_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cdof);
-            const int* __restrict__ dpar = reinterpret_cast<const int*>(a.dof_parentid);
-            int dofid = reinterpret_cast<const int*>(a.body_dofadr)[weldid] + dofnum - 1;
-            while (dofid >= 0) {{
-                const float* __restrict__ c = cd + dofid * 6;
-                const float qf = (c[3] * f0 + c[4] * f1 + c[5] * f2) + (c[0] * tx + c[1] * ty + c[2] * tz);
-                atomicAdd(&sq[dofid], qf);
-                dofid = dpar[dofid];
+        const float* __restrict__ xf_base = reinterpret_cast<const float*>(a.xfrc_applied) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_xfrc);
+        const float* __restrict__ cd = reinterpret_cast<const float*>(a.cdof_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cdof);
+        const int* __restrict__ dpar = reinterpret_cast<const int*>(a.dof_parentid);
+        for (int b = lane; b < a.nbody; b += LANES) {{
+            const float* __restrict__ xf = xf_base + b * 6;
+            const float f0 = xf[0], f1 = xf[1], f2 = xf[2], t0 = xf[3], t1 = xf[4], t2 = xf[5];
+            if (f0 == 0.0f && f1 == 0.0f && f2 == 0.0f && t0 == 0.0f && t1 == 0.0f && t2 == 0.0f) continue;
+            const int weldid = reinterpret_cast<const int*>(a.body_weldid)[b];
+            const int dofnum = reinterpret_cast<const int*>(a.body_dofnum)[weldid];
+            if (dofnum > 0) {{
+                const int rootid = reinterpret_cast<const int*>(a.body_rootid)[b];
+                const float* __restrict__ xi = reinterpret_cast<const float*>(a.xipos_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_xipos) + b * 3;
+                const float* __restrict__ sc = reinterpret_cast<const float*>(a.subtree_com_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_subcom) + rootid * 3;
+                const float ox = xi[0] - sc[0], oy = xi[1] - sc[1], oz = xi[2] - sc[2];
+                const float tx = t0 + (oy * f2 - oz * f1);
+                const float ty = t1 + (oz * f0 - ox * f2);
+                const float tz = t2 + (ox * f1 - oy * f0);
+                int dofid = reinterpret_cast<const int*>(a.body_dofadr)[weldid] + dofnum - 1;
+                while (dofid >= 0) {{
+                    const float* __restrict__ c = cd + dofid * 6;
+                    const float qf = (c[3] * f0 + c[4] * f1 + c[5] * f2) + (c[0] * tx + c[1] * ty + c[2] * tz);
+                    atomicAdd(&sq[dofid], qf);
+                    dofid = dpar[dofid];
+                }}
             }}
         }}
     }}
-    __syncthreads();
+    {sync_act}
 
-    if (valid_w && lane < a.nv) {{
+    if (valid_w) {{
         float* __restrict__ qo = reinterpret_cast<float*>(a.qfrc_smooth_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qsmooth);
-        qo[lane] = sq[lane];
+        for (int d = lane; d < a.nv; d += LANES) qo[d] = sq[d];
     }}
 }}
 """
@@ -23867,7 +27555,7 @@ extern "C" __launch_bounds__(128) __global__ void {kernel_name}(FusedFwdAccelCho
         has_ft = (f0 != 0.0f || f1 != 0.0f || f2 != 0.0f || t0 != 0.0f || t1 != 0.0f || t2 != 0.0f);
     }}
 
-    const bool any_ft = (__syncthreads_or(has_ft ? 1 : 0) != 0);
+    const bool any_ft = ({'(__ballot(has_ft) != 0ULL)' if lanes <= 32 else '(__syncthreads_or(has_ft ? 1 : 0) != 0)'});
     if (any_ft) {{
         if (has_ft) {{
             const int weldid = reinterpret_cast<const int*>(a.body_weldid)[lane];
@@ -23891,7 +27579,7 @@ extern "C" __launch_bounds__(128) __global__ void {kernel_name}(FusedFwdAccelCho
                 }}
             }}
         }}
-        __syncthreads();
+        {"__builtin_amdgcn_wave_barrier();" if lanes <= 32 else "__syncthreads();"}
         if (valid_w && lane < N) qval = sq[lane];
     }}
 
@@ -24032,7 +27720,7 @@ def _plan_pass28_fwd_accel_fusion(core, device, runtime, parent_graph: int, ok_r
         if any(int(d.strides[0]) != 4 for d in (broot, bweld, bdnum, bdadr, dpar)):
             continue
 
-        lanes = 16 if mx <= 16 else (32 if mx <= 32 else (64 if mx <= 64 else (128 if mx <= 128 else 256)))
+        lanes = 4 if mx <= 4 else (8 if mx <= 8 else (16 if mx <= 16 else (32 if mx <= 32 else (64 if mx <= 64 else (128 if mx <= 128 else 256)))))
         blk_sz = max(128, lanes)
         wpb = blk_sz // lanes
 
@@ -24050,6 +27738,7 @@ def _plan_pass28_fwd_accel_fusion(core, device, runtime, parent_graph: int, ok_r
             "ctrl_in": 0, "actuator_length_in": 0, "actuator_velocity_in": 0,
         }
         act_rm_nodes: list[int] = []
+        act_zero_absorb: tuple[int, tuple[int, int]] | None = None
         has_act_fuse = False
         has_afrc_fuse = False
         if lanes <= 64 and os.environ.get("WARP_HIP_FWD_ACT_ACCEL_FUSION", "1") != "0":
@@ -24122,13 +27811,17 @@ def _plan_pass28_fwd_accel_fusion(core, device, runtime, parent_graph: int, ok_r
                             b_qa is not None
                             and int(b_qa.coord_mult) in (0, 1)
                             and int(b_qa.shape[0]) == nworld
-                            and 0 < int(b_qa.shape[1]) <= 32
+                            and 0 < int(b_qa.shape[1]) <= 64
                             and all(d is not None and d.data for d in q_ds)
                             and int(q_ds[5].data) == int(qact.data)
+                            # Keep the dedicated LDS scatter for wide moment rows. The fused
+                            # path serializes each row's indexed loads and atomics on one lane.
+                            and int(q_ds[3].shape[1]) <= 8 * int(b_qa.shape[1])
                             and all(int(d.strides[1]) == 4 for d in q_ds)
                         ):
                             # Find preceding MEMSET(0) or zero_2d on qfrc_actuator
                             m_node = 0
+                            m_absorb_span: tuple[int, int] | None = None
                             c_m = qa_info.node
                             vis_m = {c_m}
                             for _ in range(6):
@@ -24143,10 +27836,12 @@ def _plan_pass28_fwd_accel_fusion(core, device, runtime, parent_graph: int, ok_r
                                 if nt_m in _TRANSPARENT:
                                     c_m = pr_m
                                     continue
-                                if nt_m == _NODE_TYPE_MEMSET:
-                                    mi = _get_hip_memset_node_info(pr_m)
-                                    if mi is not None and mi[2] == 0 and mi[0] == int(qact.data) and mi[1] == nworld * int(qact.strides[0]):
+                                z_spans = _get_zero_node_spans(core, pr_m, p_kernels.get(pr_m))
+                                if z_spans is not None:
+                                    qact_sp = (int(qact.data), nworld * int(qact.strides[0]))
+                                    if qact_sp in z_spans:
                                         m_node = pr_m
+                                        m_absorb_span = qact_sp
                                 elif pr_m in p_kernels:
                                     z_ki = p_kernels[pr_m]
                                     if z_ki.meta is not None and z_ki.meta.role == "zero_2d":
@@ -24157,8 +27852,10 @@ def _plan_pass28_fwd_accel_fusion(core, device, runtime, parent_graph: int, ok_r
                             if (m_node and m_node not in used_nodes) or int(b_qa.coord_mult) == 0:
                                 has_act_fuse = True
                                 act_rm_nodes = [qa_info.node]
-                                if m_node:
+                                if m_node and m_absorb_span is None:
                                     act_rm_nodes.append(m_node)
+                                elif m_node and m_absorb_span is not None:
+                                    act_zero_absorb = (m_node, m_absorb_span)
                                 if lim_info is not None:
                                     act_rm_nodes.append(lim_info.node)
                                 act_fuse_kw.update({
@@ -24363,7 +28060,11 @@ def _plan_pass28_fwd_accel_fusion(core, device, runtime, parent_graph: int, ok_r
         if ch_info is not None:
             continue
 
-        fn_ptr = _compile_fused_qfrc_smooth_xfrc(device, runtime, lanes, has_act_fuse, has_afrc_fuse)
+        p28_lanes = 32 if (48 < mx <= 64) else lanes
+        p28_max_d = 64 if (48 < mx <= 64) else lanes
+        p28_blk = max(128, p28_lanes)
+        p28_wpb = p28_blk // p28_lanes
+        fn_ptr = _compile_fused_qfrc_smooth_xfrc(device, runtime, p28_lanes, has_act_fuse, has_afrc_fuse, max_d=p28_max_d)
         if not fn_ptr:
             continue
 
@@ -24390,12 +28091,18 @@ def _plan_pass28_fwd_accel_fusion(core, device, runtime, parent_graph: int, ok_r
         ctypes.memmove(arg_addr, ctypes.byref(args_obj), args_size)
         ctypes.c_uint64.from_address(int(host_buf)).value = arg_addr
 
-        grid = ((nworld + wpb - 1) // wpb, 1, 1)
-        if _set_kernel_node_info(core, qs_node, fn_ptr, grid, (blk_sz, 1, 1), 0, int(host_buf), ok_ret):
+        grid = ((nworld + p28_wpb - 1) // p28_wpb, 1, 1)
+        if _set_kernel_node_info(core, qs_node, fn_ptr, grid, (p28_blk, 1, 1), 0, int(host_buf), ok_ret):
             core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(xf_info.node))
             for arn in act_rm_nodes:
                 core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(arn))
                 used_nodes.add(arn)
+            if act_zero_absorb is not None:
+                _, dest_a28 = _absorb_zero_spans_from_node(
+                    core, parent_graph, parent_graph, act_zero_absorb[0], {act_zero_absorb[1]}, ok_ret
+                )
+                if dest_a28:
+                    used_nodes.add(act_zero_absorb[0])
             used_nodes.add(qs_node)
             used_nodes.add(xf_info.node)
             fused += 1
@@ -25150,8 +28857,20 @@ def _compile_fused_sparse_noncontact_efc(
     ct_fric: int,
     ct_lim: int,
     refsafe_bit: int,
+    append_mode: bool = False,
 ) -> int | None:
-    key = (device.ordinal, has_eq, has_fric, has_lim, is_newton, ct_eq, ct_fric, ct_lim, refsafe_bit)
+    key = (
+        device.ordinal,
+        has_eq,
+        has_fric,
+        has_lim,
+        is_newton,
+        ct_eq,
+        ct_fric,
+        ct_lim,
+        refsafe_bit,
+        append_mode,
+    )
     cached = _FUSED_SPARSE_NC_EFC_CACHE.get(key)
     if cached is not None:
         return cached[1]
@@ -25163,7 +28882,34 @@ def _compile_fused_sparse_noncontact_efc(
     if not cache_dir:
         return None
 
-    kernel_name = f"hip_fused_sparse_nc_efc_{int(has_eq)}_{int(has_fric)}_{int(has_lim)}_n{int(is_newton)}"
+    kernel_name = (
+        f"hip_fused_sparse_nc_efc_{int(has_eq)}_{int(has_fric)}_{int(has_lim)}_n{int(is_newton)}"
+        f"{'_app' if append_mode else ''}"
+    )
+    init_ne = "reinterpret_cast<const int*>(a.ne_out)[w]" if (append_mode and has_eq) else "0"
+    init_nf = "reinterpret_cast<const int*>(a.nf_out)[w]" if (append_mode and has_fric) else "0"
+    init_nl = "reinterpret_cast<const int*>(a.nl_out)[w]" if (append_mode and has_lim) else "0"
+    init_nefc = "reinterpret_cast<const int*>(a.nefc_out)[w]" if append_mode else "0"
+    init_nb = "reinterpret_cast<const int*>(a.jtdaj_nblock_out)[w]" if (append_mode and is_newton and (has_eq or has_lim)) else "0"
+    init_nnz = "reinterpret_cast<const int*>(a.efc_nnz_out)[w]" if append_mode else "0"
+    if append_mode:
+        store_counts = """    if (lane == 0) {
+        if constexpr (HAS_EQ) reinterpret_cast<int*>(a.ne_out)[w] = ne;
+        if constexpr (HAS_FRIC) reinterpret_cast<int*>(a.nf_out)[w] = nf;
+        if constexpr (HAS_LIM) reinterpret_cast<int*>(a.nl_out)[w] = nl;
+        reinterpret_cast<int*>(a.nefc_out)[w] = nefc;
+        if constexpr (IS_NEWTON && (HAS_EQ || HAS_LIM)) reinterpret_cast<int*>(a.jtdaj_nblock_out)[w] = nblock;
+        reinterpret_cast<int*>(a.efc_nnz_out)[w] = nnz;
+    }"""
+    else:
+        store_counts = """    if (lane == 0) {
+        reinterpret_cast<int*>(a.ne_out)[w] = ne;
+        reinterpret_cast<int*>(a.nf_out)[w] = nf;
+        reinterpret_cast<int*>(a.nl_out)[w] = nl;
+        reinterpret_cast<int*>(a.nefc_out)[w] = nefc;
+        reinterpret_cast<int*>(a.jtdaj_nblock_out)[w] = nblock;
+        reinterpret_cast<int*>(a.efc_nnz_out)[w] = nnz;
+    }"""
     src = f"""#include <hip/hip_runtime.h>
 #include <stdint.h>
 
@@ -25272,7 +29018,7 @@ extern "C" __launch_bounds__(128) __global__ void {kernel_name}(SparseNonContact
     float* __restrict__ efc_aref_w = reinterpret_cast<float*>(a.efc_aref_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_earef);
     float* __restrict__ efc_fl_w = reinterpret_cast<float*>(a.efc_floss_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_efl);
 
-    int ne = 0, nf = 0, nl = 0, nefc = 0, nblock = 0, nnz = 0;
+    int ne = {init_ne}, nf = {init_nf}, nl = {init_nl}, nefc = {init_nefc}, nblock = {init_nb}, nnz = {init_nnz};
     const int njmax = a.njmax;
     const int njmax_nnz = a.njmax_nnz;
 
@@ -25398,10 +29144,21 @@ extern "C" __launch_bounds__(128) __global__ void {kernel_name}(SparseNonContact
                 colind_w[rowadr] = d;
                 efc_J_w[rowadr] = 1.0f;
                 const float Jqvel = qvel_w[d];
-                float kk, bb, imp;
-                _kbimp_snc(a.opt_disableflags, timestep, d_sr[d * 2], d_sr[d * 2 + 1],
-                    d_si[d * 5], d_si[d * 5 + 1], d_si[d * 5 + 2], d_si[d * 5 + 3], d_si[d * 5 + 4],
-                    0.0f, kk, bb, imp);
+                constexpr float MJ_MINVAL = 1.0e-15f;
+                constexpr float MJ_MINIMP = 0.0001f;
+                constexpr float MJ_MAXIMP = 0.9999f;
+                const float sr0 = d_sr[d * 2];
+                const float sr1 = d_sr[d * 2 + 1];
+                float timeconst = sr0;
+                if (!(a.opt_disableflags & {refsafe_bit})) {{
+                    timeconst = fmaxf(timeconst, 2.0f * timestep);
+                }}
+                const float dmin_f = fminf(fmaxf(d_si[d * 5], MJ_MINIMP), MJ_MAXIMP);
+                const float dmax_f = fminf(fmaxf(d_si[d * 5 + 1], MJ_MINIMP), MJ_MAXIMP);
+                const float w_raw = d_si[d * 5 + 2];
+                const float imp = (dmin_f == dmax_f || w_raw <= MJ_MINVAL) ? (0.5f * (dmin_f + dmax_f)) : dmin_f;
+                const float bb = (sr1 <= 0.0f) ? (-sr1 / fmaxf(MJ_MINVAL, dmax_f))
+                                               : (2.0f / fmaxf(MJ_MINVAL, dmax_f * timeconst));
                 efc_D_w[efcid] = 1.0f / fmaxf(invw_w[d] * (1.0f - imp) / imp, 1.0e-15f);
                 efc_aref_w[efcid] = -bb * Jqvel;
                 efc_vel_w[efcid] = Jqvel;
@@ -25498,14 +29255,7 @@ extern "C" __launch_bounds__(128) __global__ void {kernel_name}(SparseNonContact
         }}
     }}
 
-    if (lane == 0) {{
-        reinterpret_cast<int*>(a.ne_out)[w] = ne;
-        reinterpret_cast<int*>(a.nf_out)[w] = nf;
-        reinterpret_cast<int*>(a.nl_out)[w] = nl;
-        reinterpret_cast<int*>(a.nefc_out)[w] = nefc;
-        reinterpret_cast<int*>(a.jtdaj_nblock_out)[w] = nblock;
-        reinterpret_cast<int*>(a.efc_nnz_out)[w] = nnz;
-    }}
+{store_counts}
 }}
 """
     h = hashlib.sha256((device.arch_str + "\n" + src).encode("utf-8")).hexdigest()[:16]
@@ -25556,10 +29306,8 @@ def _plan_pass19b_sparse_noncontact_efc_fusion(
     parent_graph: int,
     ok_ret: int,
 ) -> int:
-    """Pass 19b: Fuse _zero_constraint_counts + sparse {_equality_joint, _friction_dof, _limit_slide_hinge}."""
+    """Pass 19b: Fuse [_zero_constraint_counts +] sparse {_equality_joint, _friction_dof, _limit_slide_hinge}."""
     if not parent_graph or os.environ.get("WARP_HIP_SPARSE_NC_EFC_FUSION", "1") == "0":
-        return 0
-    if not _ZERO_EFC_COUNTS_REGISTRY:
         return 0
     if not (_EQ_JOINT_SPARSE_REGISTRY or _FRIC_DOF_SPARSE_REGISTRY or _LIM_SH_SPARSE_REGISTRY):
         return 0
@@ -25600,64 +29348,37 @@ def _plan_pass19b_sparse_noncontact_efc_fusion(
     fused = 0
     used_nodes: set[int] = set()
 
-    for z_node, z_info in p_kernels.items():
-        if z_node in used_nodes or z_info.func not in _ZERO_EFC_COUNTS_REGISTRY:
-            continue
-        z_bounds = _read_launch_bounds(z_info.kernel_params, 1)
-        if z_bounds is None:
-            continue
-        nworld = int(z_bounds.shape[0])
-        if nworld <= 0:
-            continue
+    def _rd(ki, idx):
+        return _read_array_desc(ki.kernel_params, idx)
 
-        eq_info: _KernelNodeInfo | None = None
-        fric_info: _KernelNodeInfo | None = None
-        lim_info: _KernelNodeInfo | None = None
-        chain_nodes: list[int] = []
-        cur_node = z_node
-        stage = 0
-        while stage < 3:
-            nxt = _next_kernel(cur_node)
-            if nxt is None or nxt.node in used_nodes:
-                break
-            if stage < 1 and nxt.func in _EQ_JOINT_SPARSE_REGISTRY:
-                eq_info = nxt
-                chain_nodes.append(nxt.node)
-                cur_node = nxt.node
-                stage = 1
-            elif stage < 2 and nxt.func in _FRIC_DOF_SPARSE_REGISTRY:
-                fric_info = nxt
-                chain_nodes.append(nxt.node)
-                cur_node = nxt.node
-                stage = 2
-            elif stage < 3 and nxt.func in _LIM_SH_SPARSE_REGISTRY:
-                lim_info = nxt
-                chain_nodes.append(nxt.node)
-                cur_node = nxt.node
-                stage = 3
-            else:
-                break
-
-        if not chain_nodes:
-            continue
-
-        def _rd(ki, idx):
-            return _read_array_desc(ki.kernel_params, idx)
-
-        z_ne = _rd(z_info, 0)
-        z_nf = _rd(z_info, 1)
-        z_nl = _rd(z_info, 2)
-        z_nefc = _rd(z_info, 3)
-        z_nb = _rd(z_info, 4)
-        z_nnz = _rd(z_info, 5)
-        if any(d is None or not d.data for d in (z_ne, z_nf, z_nl, z_nefc, z_nb, z_nnz)):
-            continue
+    def _try_fuse_sparse_chain(
+        anchor_node: int,
+        z_info: _KernelNodeInfo | None,
+        eq_info: _KernelNodeInfo | None,
+        fric_info: _KernelNodeInfo | None,
+        lim_info: _KernelNodeInfo | None,
+        rm_nodes: list[int],
+        nworld: int,
+    ) -> bool:
+        append_mode = z_info is None
+        if z_info is not None:
+            z_ne = _rd(z_info, 0)
+            z_nf = _rd(z_info, 1)
+            z_nl = _rd(z_info, 2)
+            z_nefc = _rd(z_info, 3)
+            z_nb = _rd(z_info, 4)
+            z_nnz = _rd(z_info, 5)
+            if any(d is None or not d.data for d in (z_ne, z_nf, z_nl, z_nefc, z_nb, z_nnz)):
+                return False
+        else:
+            z_ne = z_nf = z_nl = z_nefc = z_nb = z_nnz = None
 
         nv = njmax = njmax_nnz = dflags = refsafe_bit = None
         is_newton = False
-        ts_d = invw_d = qpos_d = qvel_d = jqpos_d = jdof_d = None
-        etype_d = eid_d = jadr_d = jnrow_d = rnnz_d = radr_d = colind_d = eJ_d = None
+        ts_d = invw_d = qpos_d = qvel_d = jqpos_d = jdof_d = nefc_d = nnz_d = None
+        etype_d = eid_d = jadr_d = jnrow_d = jnb_d = rnnz_d = radr_d = colind_d = eJ_d = None
         epos_d = emrg_d = eD_d = evel_d = earef_d = efl_d = None
+        e_ne = f_nf = l_nl = None
         ok = True
         neq_jnt = nlim_sh = 0
         ct_eq = ct_fric = ct_lim = 0
@@ -25666,7 +29387,7 @@ def _plan_pass19b_sparse_noncontact_efc_fusion(
             c_nv, c_njmax, c_njmax_nnz, c_dflags, c_rs, c_ts, c_invw, c_qvel, c_nefc, c_nnz,
             c_et, c_ei, c_rnz, c_radr, c_col, c_eJ, c_ep, c_em, c_eD, c_ev, c_ea, c_ef,
         ):
-            nonlocal nv, njmax, njmax_nnz, dflags, refsafe_bit, ts_d, invw_d, qvel_d
+            nonlocal nv, njmax, njmax_nnz, dflags, refsafe_bit, ts_d, invw_d, qvel_d, nefc_d, nnz_d
             nonlocal etype_d, eid_d, rnnz_d, radr_d, colind_d, eJ_d, epos_d, emrg_d, eD_d, evel_d, earef_d, efl_d
             if any(x is None for x in (c_nv, c_njmax, c_njmax_nnz, c_dflags)) or any(
                 x is None or not x.data
@@ -25675,20 +29396,20 @@ def _plan_pass19b_sparse_noncontact_efc_fusion(
                 return False
             if c_nv <= 0 or c_njmax <= 0 or c_njmax_nnz <= 0:
                 return False
-            if int(c_nefc.data) != int(z_nefc.data) or int(c_nnz.data) != int(z_nnz.data):
+            if z_nefc is not None and (int(c_nefc.data) != int(z_nefc.data) or int(c_nnz.data) != int(z_nnz.data)):
                 return False
             if int(c_col.strides[2]) != 4 or int(c_eJ.strides[2]) != 4:
                 return False
             if nv is None:
                 nv, njmax, njmax_nnz, dflags, refsafe_bit = c_nv, c_njmax, c_njmax_nnz, c_dflags, c_rs
-                ts_d, invw_d, qvel_d = c_ts, c_invw, c_qvel
+                ts_d, invw_d, qvel_d, nefc_d, nnz_d = c_ts, c_invw, c_qvel, c_nefc, c_nnz
                 etype_d, eid_d, rnnz_d, radr_d, colind_d, eJ_d = c_et, c_ei, c_rnz, c_radr, c_col, c_eJ
                 epos_d, emrg_d, eD_d, evel_d, earef_d, efl_d = c_ep, c_em, c_eD, c_ev, c_ea, c_ef
             else:
                 if (c_nv, c_njmax, c_njmax_nnz, c_dflags, c_rs) != (nv, njmax, njmax_nnz, dflags, refsafe_bit):
                     return False
-                if (c_ts.data, c_invw.data, c_qvel.data, c_et.data, c_ei.data, c_rnz.data, c_radr.data, c_col.data, c_eJ.data, c_ep.data, c_em.data, c_eD.data, c_ev.data, c_ea.data, c_ef.data) != (
-                    ts_d.data, invw_d.data, qvel_d.data, etype_d.data, eid_d.data, rnnz_d.data, radr_d.data, colind_d.data, eJ_d.data, epos_d.data, emrg_d.data, eD_d.data, evel_d.data, earef_d.data, efl_d.data
+                if (c_nefc.data, c_nnz.data, c_ts.data, c_invw.data, c_qvel.data, c_et.data, c_ei.data, c_rnz.data, c_radr.data, c_col.data, c_eJ.data, c_ep.data, c_em.data, c_eD.data, c_ev.data, c_ea.data, c_ef.data) != (
+                    nefc_d.data, nnz_d.data, ts_d.data, invw_d.data, qvel_d.data, etype_d.data, eid_d.data, rnnz_d.data, radr_d.data, colind_d.data, eJ_d.data, epos_d.data, emrg_d.data, eD_d.data, evel_d.data, earef_d.data, efl_d.data
                 ):
                     return False
             return True
@@ -25722,8 +29443,8 @@ def _plan_pass19b_sparse_noncontact_efc_fusion(
                     jadr_d, jnrow_d, jnb_d = _rd(eq_info, 22), _rd(eq_info, 23), _rd(eq_info, 24)
                     if (
                         any(d is None or not d.data for d in (e_ne, qpos0_d, jqpos_d, jdof_d, eq_o1, eq_o2, eq_sr, eq_si, eq_da, eq_ja, qpos_d, eq_ac))
-                        or int(e_ne.data) != int(z_ne.data)
-                        or (em["is_newton"] and (any(d is None or not d.data for d in (jadr_d, jnrow_d, jnb_d)) or int(jnb_d.data) != int(z_nb.data)))
+                        or (z_ne is not None and int(e_ne.data) != int(z_ne.data))
+                        or (em["is_newton"] and (any(d is None or not d.data for d in (jadr_d, jnrow_d, jnb_d)) or (z_nb is not None and int(jnb_d.data) != int(z_nb.data))))
                     ):
                         ok = False
 
@@ -25750,7 +29471,7 @@ def _plan_pass19b_sparse_noncontact_efc_fusion(
                 if ok:
                     f_nf = _rd(fric_info, 10)
                     dof_sr, dof_si, dof_fl, dof_fadr = _rd(fric_info, 3), _rd(fric_info, 4), _rd(fric_info, 5), _rd(fric_info, 24)
-                    if any(d is None or not d.data for d in (f_nf, dof_sr, dof_si, dof_fl, dof_fadr)) or int(f_nf.data) != int(z_nf.data):
+                    if any(d is None or not d.data for d in (f_nf, dof_sr, dof_si, dof_fl, dof_fadr)) or (z_nf is not None and int(f_nf.data) != int(z_nf.data)):
                         ok = False
 
         jnt_sr = jnt_si = jnt_rng = jnt_mrg = jnt_lim_adr = None
@@ -25785,9 +29506,9 @@ def _plan_pass19b_sparse_noncontact_efc_fusion(
                         )
                         l_qpos = _rd(lim_info, 11)
                         l_jadr, l_jnrow, l_jnb = _rd(lim_info, 19), _rd(lim_info, 20), _rd(lim_info, 21)
-                        if any(d is None or not d.data for d in (l_nl, l_jq, l_jd, jnt_sr, jnt_si, jnt_rng, jnt_mrg, jnt_lim_adr, l_qpos)) or int(l_nl.data) != int(z_nl.data):
+                        if any(d is None or not d.data for d in (l_nl, l_jq, l_jd, jnt_sr, jnt_si, jnt_rng, jnt_mrg, jnt_lim_adr, l_qpos)) or (z_nl is not None and int(l_nl.data) != int(z_nl.data)):
                             ok = False
-                        elif lm["is_newton"] and (any(d is None or not d.data for d in (l_jadr, l_jnrow, l_jnb)) or int(l_jnb.data) != int(z_nb.data)):
+                        elif lm["is_newton"] and (any(d is None or not d.data for d in (l_jadr, l_jnrow, l_jnb)) or (z_nb is not None and int(l_jnb.data) != int(z_nb.data))):
                             ok = False
                         else:
                             if qpos_d is None:
@@ -25796,20 +29517,21 @@ def _plan_pass19b_sparse_noncontact_efc_fusion(
                                 ok = False
                             if lm["is_newton"]:
                                 if jadr_d is None:
-                                    jadr_d, jnrow_d = l_jadr, l_jnrow
-                                elif (jadr_d.data, jnrow_d.data) != (l_jadr.data, l_jnrow.data):
+                                    jadr_d, jnrow_d, jnb_d = l_jadr, l_jnrow, l_jnb
+                                elif (jadr_d.data, jnrow_d.data, jnb_d.data) != (l_jadr.data, l_jnrow.data, l_jnb.data):
                                     ok = False
 
-        if not ok or nv is None:
-            continue
+        if not ok or nv is None or nefc_d is None or nnz_d is None:
+            return False
 
         fn_ptr = _compile_fused_sparse_noncontact_efc(
             device, runtime,
             eq_info is not None, fric_info is not None, lim_info is not None, is_newton,
             ct_eq, ct_fric, ct_lim, int(refsafe_bit),
+            append_mode=append_mode,
         )
         if not fn_ptr:
-            continue
+            return False
 
         args_obj = _SparseNonContactEfcArgs(
             nworld=nworld, nv=int(nv), njmax=int(njmax), njmax_nnz=int(njmax_nnz),
@@ -25859,8 +29581,12 @@ def _plan_pass19b_sparse_noncontact_efc_fusion(
             opt_timestep=int(ts_d.data), dof_invweight0=int(invw_d.data),
             qpos_in=int(qpos_d.data) if qpos_d else 0, qvel_in=int(qvel_d.data),
             jnt_qposadr=int(jqpos_d.data) if jqpos_d else 0, jnt_dofadr=int(jdof_d.data) if jdof_d else 0,
-            ne_out=int(z_ne.data), nf_out=int(z_nf.data), nl_out=int(z_nl.data),
-            nefc_out=int(z_nefc.data), jtdaj_nblock_out=int(z_nb.data), efc_nnz_out=int(z_nnz.data),
+            ne_out=int(z_ne.data) if z_ne is not None else (int(e_ne.data) if e_ne is not None else 0),
+            nf_out=int(z_nf.data) if z_nf is not None else (int(f_nf.data) if f_nf is not None else 0),
+            nl_out=int(z_nl.data) if z_nl is not None else (int(l_nl.data) if l_nl is not None else 0),
+            nefc_out=int(z_nefc.data) if z_nefc is not None else int(nefc_d.data),
+            jtdaj_nblock_out=int(z_nb.data) if z_nb is not None else (int(jnb_d.data) if jnb_d is not None else 0),
+            efc_nnz_out=int(z_nnz.data) if z_nnz is not None else int(nnz_d.data),
             efc_type_out=int(etype_d.data), efc_id_out=int(eid_d.data),
             efc_jtdaj_adr_out=int(jadr_d.data) if jadr_d else 0,
             efc_jtdaj_nrow_out=int(jnrow_d.data) if jnrow_d else 0,
@@ -25884,18 +29610,103 @@ def _plan_pass19b_sparse_noncontact_efc_fusion(
         args_size = ctypes.sizeof(_SparseNonContactEfcArgs)
         host_buf = core.wp_hip_graph_alloc_host_params(ctypes.c_void_p(parent_graph), ctypes.c_size_t(16 + args_size))
         if not host_buf:
-            continue
+            return False
         arg_addr = int(host_buf) + 16
         ctypes.memmove(arg_addr, ctypes.byref(args_obj), args_size)
         ctypes.c_uint64.from_address(int(host_buf)).value = arg_addr
 
         grid = ((nworld + 3) // 4, 1, 1)
-        if _set_kernel_node_info(core, z_node, fn_ptr, grid, (128, 1, 1), 0, int(host_buf), ok_ret):
-            for cn in chain_nodes:
+        if _set_kernel_node_info(core, anchor_node, fn_ptr, grid, (128, 1, 1), 0, int(host_buf), ok_ret):
+            for cn in rm_nodes:
                 core.wp_hip_graph_bypass_and_destroy_node(ctypes.c_void_p(parent_graph), ctypes.c_void_p(cn))
                 used_nodes.add(cn)
-            used_nodes.add(z_node)
+            used_nodes.add(anchor_node)
+            return True
+        return False
+
+    # 1. Zero-anchored chains: _zero_constraint_counts -> [eq_joint] -> [fric_dof] -> [lim_sh]
+    for z_node, z_info in p_kernels.items():
+        if z_node in used_nodes or z_info.func not in _ZERO_EFC_COUNTS_REGISTRY:
+            continue
+        z_bounds = _read_launch_bounds(z_info.kernel_params, 1)
+        if z_bounds is None:
+            continue
+        nworld = int(z_bounds.shape[0])
+        if nworld <= 0:
+            continue
+
+        eq_info: _KernelNodeInfo | None = None
+        fric_info: _KernelNodeInfo | None = None
+        lim_info: _KernelNodeInfo | None = None
+        chain_nodes: list[int] = []
+        cur_node = z_node
+        stage = 0
+        while stage < 3:
+            nxt = _next_kernel(cur_node)
+            if nxt is None or nxt.node in used_nodes:
+                break
+            if stage < 1 and nxt.func in _EQ_JOINT_SPARSE_REGISTRY:
+                eq_info = nxt
+                chain_nodes.append(nxt.node)
+                cur_node = nxt.node
+                stage = 1
+            elif stage < 2 and nxt.func in _FRIC_DOF_SPARSE_REGISTRY:
+                fric_info = nxt
+                chain_nodes.append(nxt.node)
+                cur_node = nxt.node
+                stage = 2
+            elif stage < 3 and nxt.func in _LIM_SH_SPARSE_REGISTRY:
+                lim_info = nxt
+                chain_nodes.append(nxt.node)
+                cur_node = nxt.node
+                stage = 3
+            else:
+                break
+
+        if chain_nodes and _try_fuse_sparse_chain(z_node, z_info, eq_info, fric_info, lim_info, chain_nodes, nworld):
             fused += 1
+
+    # 2. Append-mode chains (e.g. after _equality_weld): [eq_joint] -> [fric_dof] -> [lim_sh]
+    for start_stage in (1, 2, 3):
+        for s_node, s_info in p_kernels.items():
+            if s_node in used_nodes:
+                continue
+            eq_info = fric_info = lim_info = None
+            if start_stage == 1 and s_info.func in _EQ_JOINT_SPARSE_REGISTRY:
+                eq_info = s_info
+            elif start_stage == 2 and s_info.func in _FRIC_DOF_SPARSE_REGISTRY:
+                fric_info = s_info
+            elif start_stage == 3 and s_info.func in _LIM_SH_SPARSE_REGISTRY:
+                lim_info = s_info
+            else:
+                continue
+            s_bounds = _read_launch_bounds(s_info.kernel_params, 2)
+            if s_bounds is None:
+                continue
+            nworld = int(s_bounds.shape[0])
+            if nworld <= 0:
+                continue
+            rm_nodes: list[int] = []
+            cur_node = s_node
+            stage = start_stage
+            while stage < 3:
+                nxt = _next_kernel(cur_node)
+                if nxt is None or nxt.node in used_nodes:
+                    break
+                if stage < 2 and nxt.func in _FRIC_DOF_SPARSE_REGISTRY:
+                    fric_info = nxt
+                    rm_nodes.append(nxt.node)
+                    cur_node = nxt.node
+                    stage = 2
+                elif stage < 3 and nxt.func in _LIM_SH_SPARSE_REGISTRY:
+                    lim_info = nxt
+                    rm_nodes.append(nxt.node)
+                    cur_node = nxt.node
+                    stage = 3
+                else:
+                    break
+            if _try_fuse_sparse_chain(s_node, None, eq_info, fric_info, lim_info, rm_nodes, nworld):
+                fused += 1
 
     return fused
 
@@ -26741,6 +30552,176 @@ extern "C" __launch_bounds__(64) __global__ void {kernel_name}(ComvelCaccRneArgs
     )
 
 
+def _compile_fused_cacc_rne_1t(
+    device,
+    runtime,
+    flg_acc: bool,
+    has_world: bool,
+    flg_ext: bool,
+    has_qfrc_bias: bool,
+    nbody: int,
+    nv: int,
+) -> int | None:
+    """Fuse tiny-tree acceleration and force passes using one thread per world."""
+    if not (2 <= nbody <= 8 and 1 <= nv <= 8):
+        return None
+    use_lds = device.arch_str.partition(":")[0] == "gfx1201"
+    kernel_name = f"hip_ccr_1t_{int(flg_acc)}_{int(has_world)}_{int(flg_ext)}_{int(has_qfrc_bias)}_b{nbody}_v{nv}"
+    # Each lane owns a column. Shared body indices give consecutive lanes
+    # consecutive LDS banks, including when the parent index is dynamic.
+    storage = (
+        "__shared__ float spatial[nbody * 6][128];"
+        if use_lds else "float spatial[nbody * 6][1];"
+    )
+    lane = "threadIdx.x" if use_lds else "0"
+    src = f"""#include <hip/hip_runtime.h>
+#include <stdint.h>
+
+struct ComvelCaccRneArgs {{
+    int nworld, ntopo, nbody, nv, jt_free, jt_ball, grav_len, pad0;
+    int s0_qvel, s0_qacc, s0_cdof, s0_cdofdot, s0_cvel, s0_cacc, s0_cinert, s0_cfrcext, s0_cfrcint, s0_qbias;
+    uint64_t topo_tbl, body_parentid, body_jntnum, body_jntadr, body_dofnum, body_dofadr, body_subtreenum;
+    uint64_t jnt_type, dof_bodyid, qvel_in, qacc_in, cdof_in, cdof_dot_io, gravity_in;
+    uint64_t cinert_in, cfrc_ext_in, cvel_io, cacc_out, cfrc_int_out, qfrc_bias_out;
+}};
+
+__device__ __forceinline__ void _ccr1_inert_vec(
+    const float* __restrict__ i,
+    float v0, float v1, float v2, float v3, float v4, float v5,
+    float& r0, float& r1, float& r2, float& r3, float& r4, float& r5
+) {{
+    r0 = i[0] * v0 + i[3] * v1 + i[4] * v2 - i[8] * v4 + i[7] * v5;
+    r1 = i[3] * v0 + i[1] * v1 + i[5] * v2 + i[8] * v3 - i[6] * v5;
+    r2 = i[4] * v0 + i[5] * v1 + i[2] * v2 - i[7] * v3 + i[6] * v4;
+    r3 = i[8] * v1 - i[7] * v2 + i[9] * v3;
+    r4 = i[6] * v2 - i[8] * v0 + i[9] * v4;
+    r5 = i[7] * v0 - i[6] * v1 + i[9] * v5;
+}}
+
+extern "C" __launch_bounds__(128) __global__ void {kernel_name}(ComvelCaccRneArgs a)
+{{
+    const int w = static_cast<int>(blockIdx.x * 128u + threadIdx.x);
+    if (w >= a.nworld) return;
+
+    constexpr int nbody = {nbody};
+    constexpr int nv = {nv};
+    const int* __restrict__ topo_bodies = reinterpret_cast<const int*>(a.topo_tbl);
+    const int* __restrict__ body_parentid = reinterpret_cast<const int*>(a.body_parentid);
+    const int* __restrict__ body_dofnum = reinterpret_cast<const int*>(a.body_dofnum);
+    const int* __restrict__ body_dofadr = reinterpret_cast<const int*>(a.body_dofadr);
+    const int* __restrict__ body_subtreenum = reinterpret_cast<const int*>(a.body_subtreenum);
+
+    const float* __restrict__ g_qvel = reinterpret_cast<const float*>(a.qvel_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qvel);
+    const float* __restrict__ g_qacc = ({("reinterpret_cast<const float*>(a.qacc_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qacc)" if flg_acc else "nullptr")});
+    const float* __restrict__ g_cdof = reinterpret_cast<const float*>(a.cdof_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cdof);
+    const float* __restrict__ g_cdofdot = reinterpret_cast<const float*>(a.cdof_dot_io) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cdofdot);
+    const float* __restrict__ g_cvel = reinterpret_cast<const float*>(a.cvel_io) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cvel);
+    float* __restrict__ g_cacc = reinterpret_cast<float*>(a.cacc_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cacc);
+    const float* __restrict__ g_cinert = reinterpret_cast<const float*>(a.cinert_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cinert);
+    const float* __restrict__ g_cfrcext = ({("reinterpret_cast<const float*>(a.cfrc_ext_in) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cfrcext)" if flg_ext else "nullptr")});
+    float* __restrict__ g_cfrcint = reinterpret_cast<float*>(a.cfrc_int_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_cfrcint);
+
+    {storage}
+    const int lane = {lane};
+    if constexpr ({1 if has_world else 0}) {{
+        const int gw = (a.grav_len > 1) ? (w % a.grav_len) : 0;
+        const float* __restrict__ grav = reinterpret_cast<const float*>(a.gravity_in) + static_cast<size_t>(gw) * 3u;
+        spatial[0][lane] = 0.0f; spatial[1][lane] = 0.0f; spatial[2][lane] = 0.0f;
+        spatial[3][lane] = -grav[0]; spatial[4][lane] = -grav[1]; spatial[5][lane] = -grav[2];
+        g_cacc[0] = 0.0f; g_cacc[1] = 0.0f; g_cacc[2] = 0.0f;
+        g_cacc[3] = spatial[3][lane]; g_cacc[4] = spatial[4][lane]; g_cacc[5] = spatial[5][lane];
+    }} else {{
+        #pragma unroll
+        for (int k = 0; k < 6; ++k) spatial[k][lane] = g_cacc[k];
+    }}
+
+    for (int t = 0; t < a.ntopo; ++t) {{
+        const int b = topo_bodies[t];
+        const int pid = body_parentid[b];
+        float c0 = spatial[pid * 6 + 0][lane], c1 = spatial[pid * 6 + 1][lane], c2 = spatial[pid * 6 + 2][lane];
+        float c3 = spatial[pid * 6 + 3][lane], c4 = spatial[pid * 6 + 4][lane], c5 = spatial[pid * 6 + 5][lane];
+        const int dnum = body_dofnum[b];
+        const int dadr = body_dofadr[b];
+        for (int j = 0; j < dnum; ++j) {{
+            const int df = dadr + j;
+            const float qv = g_qvel[df];
+            const float* __restrict__ cdd = g_cdofdot + df * 6;
+            c0 = fmaf(cdd[0], qv, c0); c1 = fmaf(cdd[1], qv, c1); c2 = fmaf(cdd[2], qv, c2);
+            c3 = fmaf(cdd[3], qv, c3); c4 = fmaf(cdd[4], qv, c4); c5 = fmaf(cdd[5], qv, c5);
+            if constexpr ({1 if flg_acc else 0}) {{
+                const float qa = g_qacc[df];
+                const float* __restrict__ cd = g_cdof + df * 6;
+                c0 = fmaf(cd[0], qa, c0); c1 = fmaf(cd[1], qa, c1); c2 = fmaf(cd[2], qa, c2);
+                c3 = fmaf(cd[3], qa, c3); c4 = fmaf(cd[4], qa, c4); c5 = fmaf(cd[5], qa, c5);
+            }}
+        }}
+        spatial[b * 6 + 0][lane] = c0; spatial[b * 6 + 1][lane] = c1; spatial[b * 6 + 2][lane] = c2;
+        spatial[b * 6 + 3][lane] = c3; spatial[b * 6 + 4][lane] = c4; spatial[b * 6 + 5][lane] = c5;
+        g_cacc[b * 6 + 0] = c0; g_cacc[b * 6 + 1] = c1; g_cacc[b * 6 + 2] = c2;
+        g_cacc[b * 6 + 3] = c3; g_cacc[b * 6 + 4] = c4; g_cacc[b * 6 + 5] = c5;
+    }}
+
+    // Replace each acceleration with the body's individual force.
+    for (int k = 0; k < 6; ++k) spatial[k][lane] = 0.0f;
+    for (int b = 1; b < nbody; ++b) {{
+        const float* __restrict__ ci = g_cinert + b * 10;
+        const float* __restrict__ cv = g_cvel + b * 6;
+        float f0, f1, f2, f3, f4, f5;
+        _ccr1_inert_vec(ci, spatial[b * 6 + 0][lane], spatial[b * 6 + 1][lane], spatial[b * 6 + 2][lane], spatial[b * 6 + 3][lane], spatial[b * 6 + 4][lane], spatial[b * 6 + 5][lane], f0, f1, f2, f3, f4, f5);
+        float iv0, iv1, iv2, iv3, iv4, iv5;
+        const float v0 = cv[0], v1 = cv[1], v2 = cv[2], v3 = cv[3], v4 = cv[4], v5 = cv[5];
+        _ccr1_inert_vec(ci, v0, v1, v2, v3, v4, v5, iv0, iv1, iv2, iv3, iv4, iv5);
+        f0 += (v1 * iv2 - v2 * iv1) + (v4 * iv5 - v5 * iv4);
+        f1 += (v2 * iv0 - v0 * iv2) + (v5 * iv3 - v3 * iv5);
+        f2 += (v0 * iv1 - v1 * iv0) + (v3 * iv4 - v4 * iv3);
+        f3 += (v1 * iv5 - v2 * iv4);
+        f4 += (v2 * iv3 - v0 * iv5);
+        f5 += (v0 * iv4 - v1 * iv3);
+        if constexpr ({1 if flg_ext else 0}) {{
+            const float* __restrict__ ext = g_cfrcext + b * 6;
+            f0 -= ext[0]; f1 -= ext[1]; f2 -= ext[2]; f3 -= ext[3]; f4 -= ext[4]; f5 -= ext[5];
+        }}
+        spatial[b * 6 + 0][lane] = f0; spatial[b * 6 + 1][lane] = f1; spatial[b * 6 + 2][lane] = f2;
+        spatial[b * 6 + 3][lane] = f3; spatial[b * 6 + 4][lane] = f4; spatial[b * 6 + 5][lane] = f5;
+    }}
+
+    // Phase 3: subtree + world accumulation + optional _qfrc_bias
+    // Each subtree starts at b (world starts at 1). After summing b,
+    // later subtrees never read its individual force, so reuse its six slots.
+    for (int b = 0; b < nbody; ++b) {{
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f;
+        const int j0 = (b == 0) ? 1 : b;
+        const int j1 = (b == 0) ? nbody : (b + body_subtreenum[b]);
+        for (int j = j0; j < j1; ++j) {{
+            s0 += spatial[j * 6 + 0][lane]; s1 += spatial[j * 6 + 1][lane]; s2 += spatial[j * 6 + 2][lane];
+            s3 += spatial[j * 6 + 3][lane]; s4 += spatial[j * 6 + 4][lane]; s5 += spatial[j * 6 + 5][lane];
+        }}
+        spatial[b * 6 + 0][lane] = s0; spatial[b * 6 + 1][lane] = s1; spatial[b * 6 + 2][lane] = s2;
+        spatial[b * 6 + 3][lane] = s3; spatial[b * 6 + 4][lane] = s4; spatial[b * 6 + 5][lane] = s5;
+        g_cfrcint[b * 6 + 0] = s0; g_cfrcint[b * 6 + 1] = s1; g_cfrcint[b * 6 + 2] = s2;
+        g_cfrcint[b * 6 + 3] = s3; g_cfrcint[b * 6 + 4] = s4; g_cfrcint[b * 6 + 5] = s5;
+    }}
+
+    if constexpr ({1 if has_qfrc_bias else 0}) {{
+        const int* __restrict__ dof_bodyid = reinterpret_cast<const int*>(a.dof_bodyid);
+        float* __restrict__ g_qbias = reinterpret_cast<float*>(a.qfrc_bias_out) + static_cast<size_t>(w) * static_cast<size_t>(a.s0_qbias);
+        for (int d = 0; d < nv; ++d) {{
+            const int bid = dof_bodyid[d];
+            const float* __restrict__ cd = g_cdof + d * 6;
+            g_qbias[d] = cd[0] * spatial[bid * 6 + 0][lane] + cd[1] * spatial[bid * 6 + 1][lane] + cd[2] * spatial[bid * 6 + 2][lane] + cd[3] * spatial[bid * 6 + 3][lane] + cd[4] * spatial[bid * 6 + 4][lane] + cd[5] * spatial[bid * 6 + 5][lane];
+        }}
+    }}
+}}
+"""
+    return _compile_topo_kernel(
+        device,
+        runtime,
+        (device.ordinal, "ccr_1t", flg_acc, has_world, flg_ext, has_qfrc_bias, nbody, nv),
+        kernel_name,
+        src,
+    )
+
+
 def _plan_pass29_comvel_cacc_rne_fusion(
     core,
     device,
@@ -26981,7 +30962,31 @@ def _plan_pass29_comvel_cacc_rne_fusion(
             rw = _RW_REGISTRY.get(other_ki.func)
             if rw is None:
                 continue
+            o_role = other_ki.meta.role if other_ki.meta is not None else None
+            o_info = other_ki.meta.info if other_ki.meta is not None else None
             for idx in rw[0]:
+                # Another substep's rne_cfrc only overwrites c_out (pure write, not a read).
+                if o_role == "rne_cfrc" and o_info is not None and idx == int(o_info.get("out_idx", -1)):
+                    continue
+                # Another substep's rne_cfrc_subtree reading c_out is killed if immediately preceded
+                # by an rne_cfrc that overwrites the exact same (nworld, nbody) c_out buffer.
+                if o_role == "rne_cfrc_subtree" and o_info is not None and idx == int(o_info.get("in_idx", -1)):
+                    prv_r = _prev_kernel(other_n)
+                    if (
+                        prv_r is not None
+                        and prv_r.meta is not None
+                        and prv_r.meta.role == "rne_cfrc"
+                    ):
+                        prv_b = _read_launch_bounds(prv_r.kernel_params, 2)
+                        prv_out = _read_array_desc(prv_r.kernel_params, int(prv_r.meta.info.get("out_idx", -1)))
+                        if (
+                            prv_b is not None
+                            and int(prv_b.shape[0]) == nworld
+                            and int(prv_b.shape[1]) == nbody
+                            and prv_out is not None
+                            and _array_sig(prv_out, 2) == _array_sig(c_out, 2)
+                        ):
+                            continue
                 sp = _array_span_proven(device_ordinal, other_ki.kernel_params, idx)
                 if sp is not None and sp[1] > 0 and _ranges_overlap(c_out_sp[0], c_out_sp[1], sp[0], sp[1]):
                     c_out_live = True
@@ -27111,8 +31116,31 @@ def _plan_pass29_comvel_cacc_rne_fusion(
                         # Intermediate kernel: must be provably disjoint from cvel/cdofdot (R/W) and qvel/cdof (W)
                         rw = _RW_REGISTRY.get(pki.func)
                         if rw is None:
-                            commute_ok = False
-                            break
+                            m_sps = _get_memops_zero_spans(pki)
+                            if m_sps is None:
+                                f32 = _get_memops_fill32_span(pki)
+                                if f32 is not None:
+                                    m_sps = [(f32[0], f32[1])]
+                                else:
+                                    b8 = _get_memops_batch8_spans(pki)
+                                    if b8 is not None:
+                                        m_sps = b8
+                                    else:
+                                        cp = _get_memops_copy_span(pki)
+                                        if cp is not None:
+                                            m_sps = [(cp[0], cp[2]), (cp[1], cp[2])]
+                            if m_sps is None:
+                                commute_ok = False
+                                break
+                            if any(
+                                _ranges_overlap(sp0, sp1, t0, t1)
+                                for sp0, sp1 in m_sps
+                                for t0, t1 in (cvel_sp, cdofdot_sp, qvel_sp, cdof_sp)
+                            ):
+                                commute_ok = False
+                                break
+                            cur = prv
+                            continue
                         wr_set = set(rw[1])
                         for idx in rw[0]:
                             d_chk = _read_array_desc(pki.kernel_params, idx)
@@ -27182,6 +31210,20 @@ def _plan_pass29_comvel_cacc_rne_fusion(
             smem_bytes = 2 * 16 * (nv * 6 + nbody * 12 + nv) * 4
             grid = ((nworld + 31) // 32, 1, 1)
             blk = (64, 1, 1)
+        elif not has_comvel and nbody <= 8 and nv <= 8:
+            fn_ptr = _compile_fused_cacc_rne_1t(
+                device, runtime, flg_acc, has_world, flg_ext, has_qfrc_bias, nbody, nv
+            )
+            if not fn_ptr:
+                continue
+            tbl_bytes = _np29.array(topo_bodies, dtype=_np29.int32).tobytes()
+            dev_tbl = core.wp_hip_graph_alloc_sideband(ctypes.c_void_p(parent_graph), ctypes.c_size_t(len(tbl_bytes)))
+            if not dev_tbl or not _hip_memcpy_h2d(int(dev_tbl), tbl_bytes):
+                continue
+            ntopo_arg = len(topo_bodies)
+            smem_bytes = 0
+            grid = ((nworld + 127) // 128, 1, 1)
+            blk = (128, 1, 1)
         else:
             # Small narrow trees that didn't match comvel+cacc stay faster on Pass 22 wpw=16
             if 2 * 16 * (nv * 6 + nbody * 6 + nv) * 4 <= 32768:
@@ -27261,7 +31303,7 @@ def _plan_pass29_comvel_cacc_rne_fusion(
     return fused
 
 
-def plan_conditional_body(body_graph, device, runtime) -> dict[str, int]:
+def plan_conditional_body(body_graph, device, runtime, *, while_predicate: int = 0) -> dict[str, int]:
     """Run gfx1201 HIP graph planner Passes 1 & 2 on a conditional body graph.
 
     Called from context.py right before wp_cuda_graph_check_conditional_body().
@@ -27398,6 +31440,9 @@ def plan_conditional_body(body_graph, device, runtime) -> dict[str, int]:
         parent_graph=parent_graph,
         cond_node=cond_node,
     )
+    cleared = p14_res if isinstance(p14_res, _ClearedWhile) else None
+    if cleared is not None:
+        p14_res = 2
     if parent_graph:
         if p14_res != 2:
             summary["pass11_muljac_efc"] = _plan_pass11_muljac_efc(
@@ -27531,4 +31576,6 @@ def plan_conditional_body(body_graph, device, runtime) -> dict[str, int]:
                 ki, _ = _inspect_kernel_node(core, n)
                 if ki is not None and _RW_REGISTRY.get(ki.func) is None:
                     synth_funcs.add(ki.func)
+    if cleared and while_predicate and os.environ.get("WARP_HIP_ELIDE_CLEARED_WHILE", "1") != "0":
+        summary["cleared_while"] = _remove_cleared_while(core, parent_graph, cond_node, cleared, while_predicate, body_ptr)
     return summary

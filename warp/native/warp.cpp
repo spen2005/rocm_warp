@@ -1136,6 +1136,12 @@ void* wp_alloc_device(void* context, size_t s, const char* tag) { return NULL; }
 void* wp_alloc_device_default(void* context, size_t s, const char* tag) { return NULL; }
 
 void* wp_alloc_graph_resident_array(void* context, size_t s) { return NULL; }
+void* wp_alloc_graph_resident_array_ex(void*, size_t, uint64_t* resident_capture_id)
+{
+    if (resident_capture_id)
+        *resident_capture_id = 0;
+    return NULL;
+}
 void* wp_alloc_device_async(void* context, size_t s, void* stream, const char* tag) { return NULL; }
 
 void* wp_alloc_device_managed(void* context, size_t s, const char* tag) { return NULL; }

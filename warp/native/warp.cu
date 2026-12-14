@@ -1204,6 +1204,13 @@ void wp_free_device_default(void* context, void* ptr)
 
 void* wp_alloc_graph_resident_array(void* context, size_t size)
 {
+    return wp_alloc_graph_resident_array_ex(context, size, nullptr);
+}
+
+void* wp_alloc_graph_resident_array_ex(void* context, size_t size, uint64_t* resident_capture_id)
+{
+    if (resident_capture_id)
+        *resident_capture_id = 0;
 #if defined(__HIP_PLATFORM_AMD__)
     WP_CHECK_DEVICE_WORK(context, nullptr);
     ContextGuard guard(context);
@@ -1233,6 +1240,10 @@ void* wp_alloc_graph_resident_array(void* context, size_t size)
         info.resident_storage = true;
         info.ref_exists = true;
         g_graph_allocs[ptr] = info;
+        // Resident storage survives Python reference release until graph destruction.
+        // The fallback below never grants this ownership to the calling capture.
+        if (resident_capture_id)
+            *resident_capture_id = capture->id;
         if (g_alloc_tracker.enabled)
             g_alloc_tracker.record_alloc(ptr, size, ALLOC_KIND_DEVICE, wp_cuda_context_get_device_ordinal(context), nullptr);
         return ptr;
@@ -4037,6 +4048,12 @@ void wp_cuda_stream_unregister(void* context, void* stream)
 
     // release temporary radix sort scratch space associated with this stream
     radix_sort_stream_release(context, stream);
+
+#if defined(__HIP_PLATFORM_AMD__)
+    // Flush any lazily deferred graph tail events on this stream before it can be destroyed
+    // and bump the stream destroy generation so recycled handles are detected.
+    wp::hip_graph_order::flush_stream(static_cast<hipStream_t>(stream), true);
+#endif
 }
 
 void* wp_cuda_stream_get_current() { return get_current_stream(); }
@@ -4045,6 +4062,9 @@ bool wp_cuda_stream_synchronize(void* stream) { return check_cu(cuStreamSynchron
 
 void wp_cuda_stream_wait_event(void* stream, void* event, bool external)
 {
+#if defined(__HIP_PLATFORM_AMD__)
+    wp::hip_graph_order::flush_stream(static_cast<hipStream_t>(stream), false);
+#endif
     // the external flag can only be used during graph capture
     if (external && !g_captures.empty() && wp_cuda_stream_is_capturing(stream)) {
         // wait for an external event during graph capture
@@ -4060,6 +4080,9 @@ void wp_cuda_stream_wait_event(void* stream, void* event, bool external)
 
 void wp_cuda_stream_wait_stream(void* stream, void* other_stream, void* event, bool external)
 {
+#if defined(__HIP_PLATFORM_AMD__)
+    wp::hip_graph_order::flush_stream(static_cast<hipStream_t>(stream), false);
+#endif
     unsigned record_flags = CU_EVENT_RECORD_DEFAULT;
     unsigned wait_flags = CU_EVENT_WAIT_DEFAULT;
 
@@ -4208,6 +4231,10 @@ bool wp_cuda_graph_begin_capture(void* context, void* stream, int external, int 
             wp::set_error_string("Warp error: failed to initialize CUDA context info");
             return false;
         }
+#if defined(__HIP_PLATFORM_AMD__)
+        // Flush any pending lazy graph tail events before capture begins so they are not recorded into the graph.
+        wp::hip_graph_order::flush_stream(static_cast<hipStream_t>(cuda_stream), false);
+#endif
         if (!check_cuda(cudaStreamBeginCapture(cuda_stream, capture_mode)))
             return false;
     }
@@ -4227,6 +4254,9 @@ bool wp_cuda_graph_begin_capture(void* context, void* stream, int external, int 
 
     // add to known captures
     g_captures[capture_id] = capture;
+#if defined(__HIP_PLATFORM_AMD__)
+    wp::hip_graph_order::begin_capture();
+#endif
 
     return true;
 }
@@ -4326,6 +4356,9 @@ bool wp_cuda_graph_end_capture(void* context, void* stream, void** graph_ret)
     // clear capture info
     stream_info->capture = NULL;
     g_captures.erase(capture_id);
+#if defined(__HIP_PLATFORM_AMD__)
+    wp::hip_graph_order::end_capture();
+#endif
     delete capture;
 
     // Exactly one owner releases the graph resources, even if capture is aborted
@@ -5496,6 +5529,7 @@ bool wp_cuda_graph_set_condition(void* context, void* stream, int arch, bool use
 int wp_hip_graph_conditional_supported(int) { return 0; }
 int wp_hip_graph_requires_managed_launch(void*) { return 0; }
 void* wp_hip_graph_get_conditional_parent(void*) { return nullptr; }
+int wp_hip_graph_matches_loop_wait(void*, void*, void*, void*) { return 0; }
 void* wp_hip_graph_get_conditional_node(void*) { return nullptr; }
 #endif
 // stubs for conditional graph node API if CUDA toolkit is too old.
@@ -5833,6 +5867,7 @@ int wp_hip_graph_node_get_type(void*) { return -1; }
 int wp_hip_graph_kernel_node_get_info(void*, void**, unsigned int*, unsigned int*, unsigned int*, void***) { return 0; }
 int wp_hip_graph_kernel_node_set_info(void*, void*, const unsigned int*, const unsigned int*, unsigned int, void**) { return 0; }
 void* wp_hip_graph_get_conditional_parent(void*) { return nullptr; }
+int wp_hip_graph_matches_loop_wait(void*, void*, void*, void*) { return 0; }
 void* wp_hip_graph_get_conditional_node(void*) { return nullptr; }
 void* wp_hip_graph_alloc_sideband(void*, size_t) { return nullptr; }
 void* wp_hip_graph_alloc_host_params(void*, size_t) { return nullptr; }
@@ -5856,12 +5891,18 @@ bool wp_cuda_graph_launch_with_context(void* context, void* graph_exec, void* st
 #if defined(__HIP_PLATFORM_AMD__)
     // HIP creates the replay tail event on the calling thread's device. Default
     // stream handles also refer to that device, regardless of the graph's owner.
-    ContextGuard guard(context, true);
+    // On single-GPU systems with a non-null stream, avoid the hipCtxGetCurrent() round-trip.
+    const bool need_guard = (g_devices.size() > 1) || (stream == nullptr);
+    ContextGuard guard(need_guard ? context : nullptr, true);
 #endif
     begin_cuda_range(WP_TIMING_GRAPH, stream, context ? context : get_stream_context(stream), "graph");
 
 #if defined(__HIP_PLATFORM_AMD__)
-    bool result = check_cuda(wp::hip_graph_order::launch((hipGraphExec_t)graph_exec, (hipStream_t)stream));
+    bool result = check_cuda(wp::hip_graph_order::launch_impl(
+        (hipGraphExec_t)graph_exec,
+        (hipStream_t)stream,
+        [](hipStream_t s) { return get_stream_info(static_cast<CUstream>(s)) != nullptr; }
+    ));
 #else
     bool result = check_cuda(cudaGraphLaunch((cudaGraphExec_t)graph_exec, (cudaStream_t)stream));
 #endif

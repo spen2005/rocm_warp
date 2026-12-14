@@ -310,6 +310,37 @@ def test_bvh(test, type, device, leaf_size, constructor=None, num_bounds=100):
                 bvh.rebuild()
 
 
+@wp.kernel(enable_backward=False)
+def _bvh_count_per_query(
+    handle: wp.uint64, lower: wp.array[wp.vec3], upper: wp.array[wp.vec3], hits: wp.array2d[int]
+):
+    i = wp.tid()
+    q = wp.bvh_query_aabb(handle, lower[i], upper[i])
+    j = int(0)
+    while wp.bvh_query_next(q, j):
+        hits[i, j] += 1
+
+
+def test_bvh_promoted_wave(test, device):
+    if not device.is_hip or device.arch_str.partition(":")[0] != "gfx1201":
+        test.skipTest("gfx1201 small-block promotion")
+    rng = np.random.default_rng(318)
+    a = rng.random((113, 3), dtype=np.float32)
+    b = a + 0.09
+    lower = rng.random((4129, 3), dtype=np.float32)
+    upper = lower + rng.random((4129, 3), dtype=np.float32) * 0.9
+    lower[::5] = 0.0
+    upper[::5] = 1.0
+    expected = ((lower[:, None, :] <= b) & (upper[:, None, :] >= a)).all(axis=-1)
+    with wp.ScopedDevice(device):
+        bounds_lo, bounds_hi, lo, hi = (wp.array(v, dtype=wp.vec3) for v in (a, b, lower, upper))
+        tree = wp.Bvh(bounds_lo, bounds_hi, leaf_size=1)
+        for block in (32, 16):
+            counts = wp.zeros(expected.shape, dtype=int)
+            wp.launch(_bvh_count_per_query, len(lower), inputs=[tree.id, lo, hi, counts], block_dim=block)
+            np.testing.assert_array_equal(counts.numpy(), expected)
+
+
 def test_bvh_query_aabb(test, device):
     for leaf_size in [1, 2, 4]:
         test_bvh(test, "AABB", device, leaf_size)
@@ -1356,6 +1387,7 @@ class TestBvh(unittest.TestCase):
             wp.Bvh(lowers, uppers, constructor="cubql", groups=groups)
 
 
+add_function_test(TestBvh, "test_bvh_promoted_wave", test_bvh_promoted_wave, devices=[d for d in devices if d.is_hip])
 add_function_test(TestBvh, "test_bvh_aabb", test_bvh_query_aabb, devices=devices)
 add_function_test(
     TestBvh,

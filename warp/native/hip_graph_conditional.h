@@ -120,6 +120,7 @@ struct HipConditional {
     bool loop {};
     hipGraph_t parent_graph {};
     hipGraphNode_t parent_entry_node {};
+    hipGraphNode_t loop_wait {};
     hipGraph_t capture[2] {};
     bool ready[2] {true, true};
     std::vector<HipBodyCommand> branch[2];
@@ -612,6 +613,8 @@ bool insert_hip_condition(void* context, void* stream_ptr, int* predicate, void*
                 return false;
         } else {
             dispatch = waited;
+            if (node->loop && !node->gate)
+                node->loop_wait = waited;
         }
     } else {
         hipHostNodeParams host {};
@@ -774,6 +777,30 @@ void* wp_hip_graph_get_conditional_node(void* body_graph)
         return nullptr;
     auto node = it->second.lock();
     return node ? static_cast<void*>(node->parent_entry_node) : nullptr;
+}
+
+// Called only for live nodes in a paused, Warp-owned capture. An event
+// bridge or an exit-validation kernel requires the full controller chain.
+int wp_hip_graph_matches_loop_wait(void* body_graph, void* seed, void* wait, void* predicate)
+{
+    std::shared_ptr<HipConditional> node;
+    {
+        std::lock_guard<std::mutex> lock(hip_condition_registry_mutex);
+        auto it = hip_capture_bodies.find(static_cast<hipGraph_t>(body_graph));
+        if (it == hip_capture_bodies.end())
+            return 0;
+        node = it->second.lock();
+    }
+    if (!node || !wait || wait != node->loop_wait || seed != node->parent_entry_node || predicate != node->predicate)
+        return 0;
+
+    hipBatchMemOpNodeParams params {};
+    if (hipGraphBatchMemOpNodeGetParams(node->loop_wait, &params) != hipSuccess || params.count != 1
+        || !params.paramArray || params.flags)
+        return 0;
+    const auto& op = params.paramArray[0].waitValue;
+    return op.operation == hipStreamMemOpWaitValue64 && op.address == node->completion && op.value64 == 0
+        && op.flags == hipStreamWaitValueEq;
 }
 
 int wp_hip_graph_conditional_supported(int ordinal)

@@ -386,7 +386,7 @@ inline CUDA_CALLABLE quat_t<Type> quat_from_matrix(const mat_t<Rows, Cols, Type>
         if (m.data[1][1] > m.data[0][0]) {
             max_diag = 1;
         }
-        if (m.data[2][2] > m.data[max_diag][max_diag]) {
+        if (m.data[2][2] > (max_diag == 0 ? m.data[0][0] : m.data[1][1])) {
             max_diag = 2;
         }
 
@@ -1533,7 +1533,7 @@ adj_quat_from_matrix(const mat_t<Rows, Cols, Type>& m, mat_t<Rows, Cols, Type>& 
         if (m.data[1][1] > m.data[0][0]) {
             max_diag = 1;
         }
-        if (m.data[2][2] > m.data[max_diag][max_diag]) {
+        if (m.data[2][2] > (max_diag == 0 ? m.data[0][0] : m.data[1][1])) {
             max_diag = 2;
         }
 

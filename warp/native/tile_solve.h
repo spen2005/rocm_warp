@@ -170,6 +170,60 @@ inline __device__ bool try_wave32_vector_substitution(TileA& A, TileX& X, TileY&
         }
     } else if constexpr (
         is_same<T, float>::value && is_same<typename TileX::Type, T>::value && is_same<typename TileY::Type, T>::value
+        && WP_TILE_BLOCK_DIM > 32 && n >= 2 && n <= 32
+        && sx0 > 0 && sy0 > 0 && sa0 > 0 && sa1 > 0
+    ) {
+        const auto x_base = reinterpret_cast<size_t>(X.data.ptr);
+        const auto y_base = reinterpret_cast<size_t>(Y.data.ptr);
+        const auto a_base = reinterpret_cast<size_t>(A.data.ptr);
+        const auto x_end = x_base + static_cast<size_t>((n - 1) * sx0 + 1) * sizeof(T);
+        const auto y_end = y_base + static_cast<size_t>((n - 1) * sy0 + 1) * sizeof(T);
+        const auto a_end = a_base + static_cast<size_t>((n - 1) * (sa0 + sa1) + 1) * sizeof(T);
+        if (__builtin_amdgcn_wavefrontsize() == 32 && blockDim.x >= 32 && blockDim.y == 1 && blockDim.z == 1
+            && ((x_base == y_base && sx0 == sy0) || x_end <= y_base || y_end <= x_base)
+            && (x_end <= a_base || a_end <= x_base)) {
+            WP_TILE_SYNC();
+            if (WP_TILE_THREAD_IDX < 32) {
+                const int lane = WP_TILE_THREAD_IDX;
+                auto broadcast = [](T value, int source) {
+                    return __builtin_bit_cast(T, __builtin_amdgcn_readlane(__builtin_bit_cast(int, value), source));
+                };
+                auto vec_coord = [](int i) {
+                    if constexpr (Rank1)
+                        return tile_coord(i);
+                    else
+                        return tile_coord(i, 0);
+                };
+                const T diag = lane < n ? A.data(index(lane, lane)) : T {};
+                const T inv_diag = (diag != T {}) ? (T(1) / diag) : T(1);
+                T value = lane < n ? Y.data(vec_coord(lane)) : T {};
+                if constexpr (Backward) {
+#pragma unroll
+                    for (int j = n - 1; j >= 0; --j) {
+                        if (lane == j)
+                            value *= inv_diag;
+                        const T pivot = broadcast(value, j);
+                        if (lane < j)
+                            value -= A.data(index(lane, j)) * pivot;
+                    }
+                } else {
+#pragma unroll
+                    for (int j = 0; j < n; ++j) {
+                        if (lane == j)
+                            value *= inv_diag;
+                        const T pivot = broadcast(value, j);
+                        if (lane > j && lane < n)
+                            value -= A.data(index(lane, j)) * pivot;
+                    }
+                }
+                if (lane < n)
+                    X.data(vec_coord(lane)) = value;
+            }
+            WP_TILE_SYNC();
+            return true;
+        }
+    } else if constexpr (
+        is_same<T, float>::value && is_same<typename TileX::Type, T>::value && is_same<typename TileY::Type, T>::value
         && WP_TILE_BLOCK_DIM == 32 && n >= 33 && n <= 64
         && sx0 > 0 && sy0 > 0 && sa0 > 0 && sa1 > 0
     ) {
@@ -272,9 +326,13 @@ inline __device__ bool try_register_substitution(TileA& A, TileX& X, TileY& Y, I
     constexpr bool unique = m == 1 ? sx != 0
                                    : (sy > 0 && sx > (m - 1) * sy) || (sx > 0 && sy > (n - 1) * sx);
     if constexpr (
-        is_same<T, float>::value && is_same<typename TileX::Type, T>::value && n == 16 && (m == 1 || m == 16)
-        && WP_TILE_BLOCK_DIM == 32 && unique
+        is_same<T, float>::value && is_same<typename TileX::Type, T>::value
+        && ((n == 16 && (m == 1 || m == 16) && WP_TILE_BLOCK_DIM == 32)
+            || (n >= 2 && n <= 32 && m >= 2 && m <= 64 && WP_TILE_BLOCK_DIM >= 32))
+        && unique
     ) {
+        if constexpr (WP_TILE_BLOCK_DIM > 32)
+            WP_TILE_SYNC();
         for (int col = WP_TILE_THREAD_IDX; col < m; col += WP_TILE_BLOCK_DIM) {
             T solved[n];
 #pragma unroll
@@ -330,6 +388,7 @@ inline CUDA_CALLABLE void scalar_cholesky_forward_substitution(TileA& A, TileX& 
             return;
 #endif
 
+        WP_TILE_SYNC();
         if (WP_TILE_THREAD_IDX == 0) {
             for (int i = 0; i < n; ++i) {
                 T s = Y.data(tile_coord(i));
@@ -350,6 +409,7 @@ inline CUDA_CALLABLE void scalar_cholesky_forward_substitution(TileA& A, TileX& 
             return;
 #endif
 
+        WP_TILE_SYNC();
         for (int k = WP_TILE_THREAD_IDX; k < m; k += WP_TILE_BLOCK_DIM) {
             for (int i = 0; i < n; ++i) {
                 T s = Y.data(tile_coord(i, k));
@@ -385,6 +445,7 @@ inline CUDA_CALLABLE void scalar_cholesky_back_substitution(TileA& A, TileX& X)
             return;
 #endif
 
+        WP_TILE_SYNC();
         if (WP_TILE_THREAD_IDX == 0) {
             for (int i = n - 1; i >= 0; --i) {
                 T s = X.data(tile_coord(i));
@@ -405,6 +466,7 @@ inline CUDA_CALLABLE void scalar_cholesky_back_substitution(TileA& A, TileX& X)
             return;
 #endif
 
+        WP_TILE_SYNC();
         for (int k = WP_TILE_THREAD_IDX; k < m; k += WP_TILE_BLOCK_DIM) {
             for (int i = n - 1; i >= 0; --i) {
                 T s = X.data(tile_coord(i, k));
@@ -867,16 +929,14 @@ CUDA_CALLABLE void adj_tile_upper_solve_inplace(
 template <bool Upper, typename Fwd, typename TileA, typename TileY, typename TileX>
 CUDA_CALLABLE TileX& tile_cholesky_solve(Fwd fun_forward, TileA& A, TileY& Y, TileX& X)
 {
-    // Copy y to x
-
-    X = Y;
-
 #if !defined(__CUDA_ARCH__) || WP_ENABLE_MATHDX == 0
     partitioned_gemm::scalar_cholesky_solve<Upper>(A, X, Y);
 #else
     if constexpr (wp_is_null_func<Fwd>::value) {
         partitioned_gemm::scalar_cholesky_solve<Upper>(A, X, Y);
     } else {
+        // Copy y to x for in-place MathDx solve
+        X = Y;
         WP_TILE_SYNC();
         fun_forward(A.data.ptr, X.data.ptr);
         WP_TILE_SYNC();

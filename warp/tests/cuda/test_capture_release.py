@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+import weakref
 from unittest.mock import patch
 
 import numpy as np
@@ -138,6 +139,30 @@ def test_hip_resident_graph_array_lifetime(test, device):
         wp.synchronize_device(device)
         np.testing.assert_array_equal(out.numpy(), np.full(16, 12))
         np.testing.assert_array_equal(escaped.numpy(), np.full(17, 3))
+
+
+def test_hip_transient_resident_provenance(test, device):
+    if not device.is_hip or device.arch_str.partition(":")[0] != "gfx1201":
+        test.skipTest("gfx1201 resident graph allocation provenance")
+    flags = {"WARP_EXPERIMENTAL_HIP_ELEMENT_ZERO": "1", "WARP_EXPERIMENTAL_HIP_DISJOINT_ZERO": "1",
+             "WARP_HIP_GRAPH_PLANNER": "1", "WARP_HIP_LINEARIZE_CAPTURE_STREAMS": "1"}
+    with wp.ScopedDevice(device), patch.dict(os.environ, flags), patch.object(wp.config, "hip_graph_resident_arrays", True):
+        out = wp.empty(32, dtype=wp.int32)
+        with wp.ScopedCapture(device) as capture:
+            temporary = wp.full(32, 19, dtype=wp.int32)
+            allocation = temporary.ptr
+            ref = weakref.ref(temporary)
+            wp.copy(out, temporary)
+            del temporary
+            gc.collect()
+            test.assertIsNone(ref())
+            graph = device.captures[wp.get_stream(device)]
+            test.assertEqual(graph._hip_element_resident.get(allocation), 128)
+        for _ in range(2):
+            out.zero_()
+            wp.capture_launch(capture.graph)
+            np.testing.assert_array_equal(out.numpy(), np.full(32, 19))
+
 
 
 def test_loaded_graph_del_during_capture(test, device):
@@ -355,6 +380,9 @@ add_function_test(
     "test_hip_resident_graph_array_lifetime",
     test_hip_resident_graph_array_lifetime,
     devices=mempool_devices,
+)
+add_function_test(
+    TestCaptureRelease, "test_hip_transient_resident_provenance", test_hip_transient_resident_provenance, devices=mempool_devices
 )
 add_function_test(
     TestCaptureRelease, "test_free_in_resumed_capture", test_free_in_resumed_capture, devices=mempool_devices

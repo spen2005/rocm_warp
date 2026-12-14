@@ -652,7 +652,7 @@ def match_tiled_constraint_grad(adj, options) -> dict[str, Any] | None:
             ):
                 qc = _match_2d_sub(stmt.body[0].targets[0], w_name, v_iter, arg_map, float32)
                 nvc = _resolve_int_const(adj, a1)
-                if qc is not None and nvc is not None and 0 < nvc <= 48:
+                if qc is not None and nvc is not None and 0 < nvc <= 64:
                     qfrc_constraint_idx = qc
                     nv_const = nvc
             # Constraint eval loop: has call to _eval_constraint (13 args, 3rd is False)
@@ -1429,7 +1429,13 @@ def _emit_persistent_solver_cu(
     sparse_s = "true" if is_sparse else "false"
     always_rc_s = "true" if always_rc else "false"
     fuse_init_s = "true" if fuse_init else "false"
-    sub_shift = 4 if subwave_size == 16 else 5
+    if subwave_size not in (8, 16, 32):
+        raise ValueError("Unsupported HIP subwave size")
+    if subwave_size == 8 and not (
+        fuse_init and not is_sparse and always_rc and rc_cap == 8 and 1 <= nv_const <= tile_size <= 8
+    ):
+        raise ValueError("Eight-lane solves require a dense fused system with one row chunk")
+    sub_shift = subwave_size.bit_length() - 1
     worlds_per_wg = 128 // subwave_size
     block_dim = 128
     tri_nv = (nv_const * (nv_const + 1)) >> 1
@@ -1475,7 +1481,9 @@ def _emit_persistent_solver_cu(
         f"wp_hip_persistent_wave32_solver_t{tile_size}_nv{nv_const}_ls{ls_iterations}"
         f"_u{int(upper)}_sn{int(skip_noflip)}_sp{int(is_sparse)}_rc{rc_cap}_ar{int(always_rc)}{fi_suf}{sw_suf}"
     )
-    src = f"""#define WP_NO_BFLOAT16
+    # Enable row-local DPP fused updates for all wave32 Cholesky tiles (nv <= 48).
+    chol_config = "#define WP_HIP_FUSE_CHOL_ROWS\n" if nv_const <= 48 else ""
+    src = f"""{chol_config}#define WP_NO_BFLOAT16
 #define WP_TILE_BLOCK_DIM 32
 #define WP_NO_CRT
 #include "builtin.h"
@@ -1603,6 +1611,8 @@ __device__ __forceinline__ float ps_safe_div(float x, float y) {{
 __device__ __forceinline__ float ps_wave_sum_f32(float v) {{
     v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xb1, 0xf, 0xf, true));
     v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x4e, 0xf, 0xf, true));
+    // A DPP row rotation would cross the boundary between eight-lane systems.
+    if constexpr (kSubWave == 8) return v + __shfl_xor(v, 4, 8);
     v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x164, 0xf, 0xf, true));
     v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x168, 0xf, 0xf, true));
     if constexpr (kSubWave == 32) {{
@@ -1616,6 +1626,7 @@ __device__ __forceinline__ float ps_wave_sum_f32(float v) {{
 __device__ __forceinline__ int ps_wave_sum_i32(int v) {{
     v += __builtin_amdgcn_mov_dpp(v, 0xb1, 0xf, 0xf, true);
     v += __builtin_amdgcn_mov_dpp(v, 0x4e, 0xf, 0xf, true);
+    if constexpr (kSubWave == 8) return v + __shfl_xor(v, 4, 8);
     v += __builtin_amdgcn_mov_dpp(v, 0x164, 0xf, 0xf, true);
     v += __builtin_amdgcn_mov_dpp(v, 0x168, 0xf, 0xf, true);
     if constexpr (kSubWave == 32) {{
@@ -1625,38 +1636,45 @@ __device__ __forceinline__ int ps_wave_sum_i32(int v) {{
 }}
 
 template <int N, bool Upper, typename LoadTri>
-__device__ __forceinline__ void ps_subwave16_cholesky_solve_reg_core(float& val0, LoadTri load_tri) {{
-    static_assert(N >= 2 && N <= 16, "ps_subwave16_cholesky_solve_reg_core supports 2 <= N <= 16");
-    const int lane = static_cast<int>(threadIdx.x & 15);
-    auto readlane16 = [](float value, int source) {{
-        return __shfl(value, source, 16);
+__device__ __forceinline__ void ps_subwave_cholesky_solve_reg_core(float& val0, LoadTri load_tri) {{
+    static_assert(N >= 2 && N <= kSubWave, "The Cholesky tile must fit in one subgroup");
+    const int lane = static_cast<int>(threadIdx.x & (kSubWave - 1));
+    auto read_subwave_lane = [](float value, int source) {{
+        return __shfl(value, source, kSubWave);
     }};
     float factors[N];
     float my_solve_inv_diag = 1.0f;
-#pragma unroll
-    for (int j = 0; j < N; ++j) {{
+    wp::hip_chol_columns<N>([&](auto tag) {{
+        constexpr int j = decltype(tag)::value;
         float value = (lane >= j && lane < N) ? load_tri(lane, j) : 0.0f;
 #pragma unroll
         for (int k = 0; k < j; ++k) {{
-            value -= factors[k] * readlane16(factors[k], j);
+#if defined(__gfx1201__)
+            if constexpr (kSubWave == 16) {{
+                // Both 16-lane half-waves independently broadcast their own lane j via DPP.
+                asm("v_fmac_f32_dpp %0, -%1, %1 row_share:%2" : "+v"(value) : "v"(factors[k]), "n"(j));
+                continue;
+            }}
+#endif
+            value -= factors[k] * read_subwave_lane(factors[k], j);
         }}
-        const float diag_sq = readlane16(value, j);
+        const float diag_sq = read_subwave_lane(value, j);
         const float inv_diag = (diag_sq > 0.0f) ? rsqrtf(diag_sq) : 0.0f;
         const float diag = diag_sq * inv_diag;
         const float solve_inv_diag = (diag_sq > 0.0f) ? inv_diag : 1.0f;
         if (lane == j) my_solve_inv_diag = solve_inv_diag;
         factors[j] = (lane == j) ? diag : value * inv_diag;
         if (lane == j) val0 *= solve_inv_diag;
-        const float pivot = readlane16(val0, j);
+        const float pivot = read_subwave_lane(val0, j);
         if (lane > j && lane < N) val0 -= factors[j] * pivot;
         __builtin_amdgcn_sched_barrier(0);
-    }}
+    }});
     if (lane == N - 1) val0 *= my_solve_inv_diag;
 #pragma unroll
     for (int i = N - 2; i >= 0; --i) {{
         float dot;
         if (i == N - 2) {{
-            dot = readlane16(factors[i] * val0, N - 1);
+            dot = read_subwave_lane(factors[i] * val0, N - 1);
         }} else {{
             const float prod = (lane > i && lane < N) ? (factors[i] * val0) : 0.0f;
             dot = ps_wave_sum_f32(prod);
@@ -2090,8 +2108,8 @@ __device__ __forceinline__ void ps_inc_hessian_dense_lds(
                 if (sign != 0.0f) {{
                     const float j_l = (lane < kNv) ? J_w[static_cast<size_t>(efcid) * s1_J + lane] : 0.0f;
                     const unsigned int rmask_raw = __ballot(j_l != 0.0f);
-                    const unsigned int rmask = (kSubWave == 16)
-                        ? ((rmask_raw >> ((threadIdx.x & 16) ? 16 : 0)) & 0xFFFFu)
+                    const unsigned int rmask = (kSubWave < 32)
+                        ? ((rmask_raw >> (threadIdx.x & (32 - kSubWave))) & (0xffffffffu >> (32 - kSubWave)))
                         : rmask_raw;
                     const int rcnt = __popc(rmask);
                     if (rcnt == 1) {{
@@ -2678,8 +2696,8 @@ extern "C" __launch_bounds__({block_dim}, {lb_min}) __global__ void {kernel_name
                 if (st == kStQuad && d != 0.0f) {{
                     if constexpr (kNv <= 32) {{
                         const unsigned int rmask_raw = __ballot(j0 != 0.0f);
-                        const unsigned int rmask = (kSubWave == 16)
-                            ? ((rmask_raw >> ((threadIdx.x & 16) ? 16 : 0)) & 0xFFFFu)
+                        const unsigned int rmask = (kSubWave < 32)
+                            ? ((rmask_raw >> (threadIdx.x & (32 - kSubWave))) & (0xffffffffu >> (32 - kSubWave)))
                             : rmask_raw;
                         const int rcnt = __popc(rmask);
                         if (rcnt == 1) {{
@@ -2941,7 +2959,7 @@ extern "C" __launch_bounds__({block_dim}, {lb_min}) __global__ void {kernel_name
                             if constexpr (kNoLdsBuf) {{
                                 sv = (kSubWave == 32)
                                     ? __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, s0), i))
-                                    : __shfl(s0, i, 16);
+                                    : __shfl(s0, i, kSubWave);
                             }} else {{
                                 sv = lds_buf[wave][i];
                             }}
@@ -2974,7 +2992,7 @@ extern "C" __launch_bounds__({block_dim}, {lb_min}) __global__ void {kernel_name
                                 if constexpr (kNoLdsBuf) {{
                                     sv = (kSubWave == 32)
                                         ? __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, s0), i))
-                                        : __shfl(s0, i, 16);
+                                        : __shfl(s0, i, kSubWave);
                                 }} else {{
                                     sv = lds_buf[wave][i];
                                 }}
@@ -3238,8 +3256,8 @@ extern "C" __launch_bounds__({block_dim}, {lb_min}) __global__ void {kernel_name
                     }}
                 }}
                 const unsigned int qmask_raw = __ballot(quad_flipped);
-                const unsigned int qmask = (kSubWave == 16)
-                    ? ((qmask_raw >> ((threadIdx.x & 16) ? 16 : 0)) & 0xFFFFu)
+                const unsigned int qmask = (kSubWave < 32)
+                    ? ((qmask_raw >> (threadIdx.x & (32 - kSubWave))) & (0xffffffffu >> (32 - kSubWave)))
                     : qmask_raw;
                 if (quad_flipped) {{
                     const int slot = qcnt + __popc(qmask & lower_mask);
@@ -3462,8 +3480,8 @@ extern "C" __launch_bounds__({block_dim}, {lb_min}) __global__ void {kernel_name
             }};
             auto noop_store = [](const float*, const float*, const float*) {{}};
             constexpr int kCholN = (kFuseInit && kNv >= 2 && kNv < kTileSize) ? kNv : kTileSize;
-            if constexpr (kSubWave == 16) {{
-                ps_subwave16_cholesky_solve_reg_core<kCholN, kUpper>(sol0, load_tri);
+            if constexpr (kSubWave < 32) {{
+                ps_subwave_cholesky_solve_reg_core<kCholN, kUpper>(sol0, load_tri);
             }} else {{
                 wp::hip_wave32_cholesky_solve_reg_core<kCholN, kUpper>(sol0, sol1, load_tri, noop_store);
             }}
@@ -5134,11 +5152,11 @@ def match_cholesky_blocked_compact(adj) -> dict[str, Any] | None:
                         sdot_idx = out1
                     elif _is_int_const(stmt.value.slice, 1):
                         ndec_idx = out1
-    if any(x is None for x in (ncdof_idx, done_idx, grad_idx, h_idx, hfactor_idx, search_idx, sdot_idx, ndec_idx)):
+    if any(x is None for x in (done_idx, grad_idx, h_idx, hfactor_idx, search_idx, sdot_idx, ndec_idx)):
         return None
     return {
         "role": "cholesky_blocked_compact",
-        "ncdof_idx": int(ncdof_idx),
+        "ncdof_idx": int(ncdof_idx) if ncdof_idx is not None else -1,
         "done_idx": int(done_idx),
         "grad_idx": int(grad_idx),
         "h_idx": int(h_idx),
@@ -5146,6 +5164,272 @@ def match_cholesky_blocked_compact(adj) -> dict[str, Any] | None:
         "search_idx": int(search_idx),
         "sdot_idx": int(sdot_idx),
         "ndec_idx": int(ndec_idx),
+        "num_args": len(adj.args),
+    }
+
+
+def match_cholesky_blocked_skip_unchanged(adj) -> dict[str, Any] | None:
+    """Structurally match `_update_gradient_cholesky_blocked_skip_unchanged`."""
+    if adj.kernel_dim != 1 or adj.uses_grad_call or adj.deterministic.enabled or adj.tree is None or not adj.tree.body:
+        return None
+    raw_body = _strip_docstring(adj.tree.body[0].body)
+    body = _FoldStatic(adj).visit(ast.Module(body=_clone_ast(raw_body), type_ignores=[])).body
+    if len(body) < 5 or len(adj.args) != 10:
+        return None
+    arg_map = {arg.label: (i, arg.type) for i, arg in enumerate(adj.args)}
+    if not (
+        isinstance(body[0], ast.Assign)
+        and len(body[0].targets) == 1
+        and isinstance(body[0].targets[0], ast.Name)
+        and _is_wp_call(adj, body[0].value, "tid")
+    ):
+        return None
+    w_name = body[0].targets[0].id
+
+    def _m3(e):
+        if isinstance(e, ast.Subscript) and isinstance(e.value, ast.Name) and e.value.id in arg_map:
+            ai, at = arg_map[e.value.id]
+            if matches_array_class(at, array) and at.ndim == 3 and at.dtype == float32:
+                return ai
+        return None
+
+    done_idx = scnt_idx = qcnt_idx = grad_idx = h_idx = hfactor_idx = search_idx = sdot_idx = ndec_idx = None
+    skip_noflip = 0
+    compact = 0
+    for stmt in body[1:]:
+        if isinstance(stmt, ast.If) and not stmt.orelse and len(stmt.body) == 1 and isinstance(stmt.body[0], ast.Return):
+            d = _match_1d_sub(stmt.test, w_name, arg_map, wp_bool)
+            if d is not None and done_idx is None:
+                done_idx = d
+            elif (
+                isinstance(stmt.test, ast.Compare)
+                and len(stmt.test.ops) == 1
+                and isinstance(stmt.test.ops[0], ast.Eq)
+                and _is_int_const(stmt.test.comparators[0], 0)
+            ):
+                sc = _match_1d_sub(stmt.test.left, w_name, arg_map, int32)
+                if sc is not None and scnt_idx is None:
+                    scnt_idx = sc
+                    skip_noflip = 1
+        elif (
+            isinstance(stmt, ast.If)
+            and len(stmt.body) == 1
+            and len(stmt.orelse) == 1
+            and isinstance(stmt.test, ast.Compare)
+            and len(stmt.test.ops) == 1
+            and isinstance(stmt.test.ops[0], ast.Gt)
+            and _is_int_const(stmt.test.comparators[0], 0)
+        ):
+            qc = _match_1d_sub(stmt.test.left, w_name, arg_map, int32)
+            b0 = stmt.body[0]
+            e0 = stmt.orelse[0]
+            if (
+                qc is not None
+                and isinstance(b0, ast.Assign)
+                and len(b0.targets) == 1
+                and isinstance(b0.value, ast.Call)
+                and len(b0.value.args) == 5
+                and isinstance(e0, ast.Assign)
+                and len(e0.targets) == 1
+                and isinstance(e0.value, ast.Call)
+                and len(e0.value.args) == 4
+            ):
+                ba = b0.value.args
+                ea = e0.value.args
+                hi = _m3(ba[0])
+                gi = _m3(ba[1])
+                hfi = _m3(ba[3])
+                si = _m3(ba[4])
+                if (
+                    hi is not None
+                    and gi is not None
+                    and hfi is not None
+                    and si is not None
+                    and _m3(ea[0]) == hfi
+                    and _m3(ea[1]) == gi
+                    and _m3(ea[3]) == si
+                ):
+                    qcnt_idx = qc
+                    h_idx, grad_idx, hfactor_idx, search_idx = hi, gi, hfi, si
+        elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            if isinstance(stmt.targets[0], ast.Name):
+                nc = _match_1d_sub(stmt.value, w_name, arg_map, int32)
+                if nc is not None:
+                    compact = 1
+            else:
+                out1 = _match_1d_sub(stmt.targets[0], w_name, arg_map, float32)
+                if out1 is not None and isinstance(stmt.value, ast.Subscript):
+                    if _is_int_const(stmt.value.slice, 0):
+                        sdot_idx = out1
+                    elif _is_int_const(stmt.value.slice, 1):
+                        ndec_idx = out1
+
+    if any(x is None for x in (done_idx, qcnt_idx, grad_idx, h_idx, hfactor_idx, search_idx, sdot_idx, ndec_idx)):
+        return None
+    if skip_noflip and scnt_idx is None:
+        return None
+    return {
+        "role": "cholesky_blocked_skip",
+        "done_idx": int(done_idx),
+        "grad_idx": int(grad_idx),
+        "h_idx": int(h_idx),
+        "qcnt_idx": int(qcnt_idx),
+        "scnt_idx": int(scnt_idx) if scnt_idx is not None else -1,
+        "hfactor_idx": int(hfactor_idx),
+        "search_idx": int(search_idx),
+        "sdot_idx": int(sdot_idx),
+        "ndec_idx": int(ndec_idx),
+        "skip_noflip": int(skip_noflip),
+        "compact": int(compact),
+        "num_args": len(adj.args),
+    }
+
+
+def match_cholesky_sparse_tiles(adj) -> dict[str, Any] | None:
+    """Structurally match `_update_gradient_cholesky_blocked_sparse_tiles[_skip_unchanged]`."""
+    if adj.kernel_dim != 1 or adj.uses_grad_call or adj.deterministic.enabled or adj.tree is None or not adj.tree.body:
+        return None
+    if len(adj.args) not in (11, 13):
+        return None
+    raw_body = _strip_docstring(adj.tree.body[0].body)
+    body = _FoldStatic(adj).visit(ast.Module(body=_clone_ast(raw_body), type_ignores=[])).body
+    if len(body) < 4:
+        return None
+    arg_map = {arg.label: (i, arg.type) for i, arg in enumerate(adj.args)}
+    if not (
+        isinstance(body[0], ast.Assign)
+        and len(body[0].targets) == 1
+        and isinstance(body[0].targets[0], ast.Name)
+        and _is_wp_call(adj, body[0].value, "tid")
+    ):
+        return None
+    w_name = body[0].targets[0].id
+
+    def _m_arr(e, ndim: int, dt=None):
+        if isinstance(e, ast.Subscript) and isinstance(e.value, ast.Name) and e.value.id in arg_map:
+            ai, at = arg_map[e.value.id]
+            if matches_array_class(at, array) and at.ndim == ndim and (dt is None or at.dtype == dt):
+                return ai
+        return None
+
+    done_idx = scnt_idx = qcnt_idx = None
+    h_idx = grad_idx = rhs_work_idx = row_mask_idx = col_mask_idx = tile_diag_idx = hfactor_idx = search_idx = None
+    sdot_idx = ndec_idx = None
+    is_skip = 1 if len(adj.args) == 13 else 0
+    skip_noflip = 0
+
+    for stmt in body[1:]:
+        if isinstance(stmt, ast.If) and not stmt.orelse and len(stmt.body) == 1 and isinstance(stmt.body[0], ast.Return):
+            d = _match_1d_sub(stmt.test, w_name, arg_map, wp_bool)
+            if d is not None and done_idx is None:
+                done_idx = d
+            elif (
+                is_skip
+                and isinstance(stmt.test, ast.Compare)
+                and len(stmt.test.ops) == 1
+                and isinstance(stmt.test.ops[0], ast.Eq)
+                and _is_int_const(stmt.test.comparators[0], 0)
+            ):
+                sc = _match_1d_sub(stmt.test.left, w_name, arg_map, int32)
+                if sc is not None and scnt_idx is None:
+                    scnt_idx = sc
+                    skip_noflip = 1
+        elif (
+            is_skip
+            and isinstance(stmt, ast.If)
+            and len(stmt.body) == 1
+            and len(stmt.orelse) == 1
+            and isinstance(stmt.test, ast.Compare)
+            and len(stmt.test.ops) == 1
+            and isinstance(stmt.test.ops[0], ast.Gt)
+            and _is_int_const(stmt.test.comparators[0], 0)
+        ):
+            qc = _match_1d_sub(stmt.test.left, w_name, arg_map, int32)
+            b0 = stmt.body[0]
+            e0 = stmt.orelse[0]
+            if (
+                qc is not None
+                and isinstance(b0, ast.Assign)
+                and len(b0.targets) == 1
+                and isinstance(b0.value, ast.Call)
+                and len(b0.value.args) == 9
+                and isinstance(e0, ast.Assign)
+                and len(e0.targets) == 1
+                and isinstance(e0.value, ast.Call)
+                and len(e0.value.args) == 8
+            ):
+                ba = b0.value.args
+                ea = e0.value.args
+                hi = _m_arr(ba[0], 3, float32)
+                gi = _m_arr(ba[1], 3, float32)
+                rwi = _m_arr(ba[2], 3, float32)
+                rmi = _m_arr(ba[3], 3)
+                cmi = _m_arr(ba[4], 3)
+                tdi = _m_arr(ba[5], 2, int32)
+                hfi = _m_arr(ba[7], 3, float32)
+                si = _m_arr(ba[8], 3, float32)
+                if (
+                    all(x is not None for x in (hi, gi, rwi, rmi, cmi, tdi, hfi, si))
+                    and _m_arr(ea[0], 3, float32) == hfi
+                    and _m_arr(ea[1], 3, float32) == gi
+                    and _m_arr(ea[2], 3, float32) == rwi
+                    and _m_arr(ea[3], 3) == rmi
+                    and _m_arr(ea[4], 3) == cmi
+                    and _m_arr(ea[5], 2, int32) == tdi
+                    and _m_arr(ea[7], 3, float32) == si
+                ):
+                    qcnt_idx = qc
+                    h_idx, grad_idx, rhs_work_idx = hi, gi, rwi
+                    row_mask_idx, col_mask_idx, tile_diag_idx = rmi, cmi, tdi
+                    hfactor_idx, search_idx = hfi, si
+        elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            if (
+                not is_skip
+                and isinstance(stmt.targets[0], ast.Name)
+                and isinstance(stmt.value, ast.Call)
+                and len(stmt.value.args) == 9
+            ):
+                ba = stmt.value.args
+                h_idx = _m_arr(ba[0], 3, float32)
+                grad_idx = _m_arr(ba[1], 3, float32)
+                rhs_work_idx = _m_arr(ba[2], 3, float32)
+                row_mask_idx = _m_arr(ba[3], 3)
+                col_mask_idx = _m_arr(ba[4], 3)
+                tile_diag_idx = _m_arr(ba[5], 2, int32)
+                hfactor_idx = _m_arr(ba[7], 3, float32)
+                search_idx = _m_arr(ba[8], 3, float32)
+            else:
+                out1 = _match_1d_sub(stmt.targets[0], w_name, arg_map, float32)
+                if out1 is not None and isinstance(stmt.value, ast.Subscript):
+                    if _is_int_const(stmt.value.slice, 0):
+                        sdot_idx = out1
+                    elif _is_int_const(stmt.value.slice, 1):
+                        ndec_idx = out1
+
+    req = (done_idx, h_idx, grad_idx, rhs_work_idx, row_mask_idx, col_mask_idx, tile_diag_idx, hfactor_idx, search_idx, sdot_idx, ndec_idx)
+    if any(x is None for x in req):
+        return None
+    if is_skip and qcnt_idx is None:
+        return None
+    if skip_noflip and scnt_idx is None:
+        return None
+    return {
+        "role": "cholesky_sparse_tiles",
+        "done_idx": int(done_idx),
+        "grad_idx": int(grad_idx),
+        "rhs_work_idx": int(rhs_work_idx),
+        "h_idx": int(h_idx),
+        "row_mask_idx": int(row_mask_idx),
+        "col_mask_idx": int(col_mask_idx),
+        "tile_diag_idx": int(tile_diag_idx),
+        "hfactor_idx": int(hfactor_idx),
+        "search_idx": int(search_idx),
+        "sdot_idx": int(sdot_idx),
+        "ndec_idx": int(ndec_idx),
+        "is_skip": int(is_skip),
+        "qcnt_idx": int(qcnt_idx) if qcnt_idx is not None else -1,
+        "scnt_idx": int(scnt_idx) if scnt_idx is not None else -1,
+        "skip_noflip": int(skip_noflip),
         "num_args": len(adj.args),
     }
 
@@ -5349,7 +5633,8 @@ def _emit_persistent_elliptic_solver_cu(
         f"_u{int(upper)}_sp{int(is_sparse)}_cd{max_condim}_rc{rc_cap}_ar{int(always_rc)}"
         f"_w{worlds_per_wg}{fi_suf}{cm_suf}"
     )
-    src = f"""#define WP_NO_BFLOAT16
+    chol_config = "#define WP_HIP_FUSE_CHOL_ROWS\n" if nv_const <= 48 else ""
+    src = f"""{chol_config}#define WP_NO_BFLOAT16
 #define WP_TILE_BLOCK_DIM 32
 #define WP_NO_CRT
 #include "builtin.h"
@@ -7210,116 +7495,124 @@ extern "C" {launch_attr} __global__ void {kernel_name}(PersistentEllipticSolveAr
                     q_nz_mask = 0u;
                 }};
 
-                for (int efcid = 0; efcid < nefc; ++efcid) {{
-                    const int st = state_w[efcid];
-                    if (st == kStQuad) {{
-                        const float j_l = has0 ? J_w[static_cast<size_t>(efcid) * s1_J + lane] : 0.0f;
-                        const float f_val = force_w[efcid];
-                        if (has0) qf0 += j_l * f_val;
-                        const float d = read_D(efcid);
-                        if (d != 0.0f) {{
-                            const unsigned int rmask = __ballot(j_l != 0.0f);
-                            const int rcnt = __popc(rmask);
-                            if (rcnt == 1) {{
-                                if (j_l != 0.0f) H_tri[((lane * (lane + 1)) >> 1) + lane] += d * j_l * j_l;
-                            }} else if (rcnt > 1) {{
-                                q_d[q_b] = d;
-                                q_j[q_b] = j_l;
-                                q_nz_mask |= rmask;
-                                ++q_b;
-                                if (q_b == 8) flush_quad_batch();
-                            }}
-                        }}
-                    }} else if (st == kStCone) {{
-                        const int conid = eid_w[efcid];
-                        const int efcid0 = args.contact_efc_addr[static_cast<size_t>(conid) * s0_cea + 0];
-                        if (efcid != efcid0) continue;
-                        const int dim = args.contact_dim[conid];
-                        const float* __restrict__ fric = args.contact_friction + static_cast<size_t>(conid) * 5;
-                        const float d0 = read_D(efcid0);
-                        const float mu = fric[0] * impratio_invsqrt;
-                        const float mu2 = mu * mu;
-                        const float dm = ps_safe_div(d0, mu2 * (1.0f + mu2));
-                        if (dm == 0.0f) continue;
-
-                        const float n_val = read_ja(efcid0) * mu;
-                        float uhat[6] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
-                        int rows[6] = {{efcid0, efcid0, efcid0, efcid0, efcid0, efcid0}};
-                        float tt = 0.0f;
-#pragma unroll
-                        for (int d = 1; d < kMaxCondim; ++d) {{
-                            if (d < dim) {{
-                                const int r_d = args.contact_efc_addr[static_cast<size_t>(conid) * s0_cea + d];
-                                rows[d] = r_d;
-                                if (r_d >= 0 && r_d < nefc) {{
-                                    const float uj = read_ja(r_d) * fric[d - 1];
-                                    uhat[d] = uj;
-                                    tt += uj * uj;
+                for (int base = 0; base < nefc; base += 32) {{
+                    const int chunk = (nefc - base < 32) ? (nefc - base) : 32;
+                    const int my_st = (lane < chunk) ? state_w[base + lane] : kStSat;
+                    unsigned int act = static_cast<unsigned int>(__ballot(my_st != kStSat));
+                    while (act != 0u) {{
+                        const int off = __ffs(act) - 1;
+                        act &= (act - 1u);
+                        const int efcid = base + off;
+                        const int st = __builtin_amdgcn_readlane(my_st, off);
+                        if (st == kStQuad) {{
+                            const float j_l = has0 ? J_w[static_cast<size_t>(efcid) * s1_J + lane] : 0.0f;
+                            const float f_val = force_w[efcid];
+                            if (has0) qf0 += j_l * f_val;
+                            const float d = read_D(efcid);
+                            if (d != 0.0f) {{
+                                const unsigned int rmask = __ballot(j_l != 0.0f);
+                                const int rcnt = __popc(rmask);
+                                if (rcnt == 1) {{
+                                    if (j_l != 0.0f) H_tri[((lane * (lane + 1)) >> 1) + lane] += d * j_l * j_l;
+                                }} else if (rcnt > 1) {{
+                                    q_d[q_b] = d;
+                                    q_j[q_b] = j_l;
+                                    q_nz_mask |= rmask;
+                                    ++q_b;
+                                    if (q_b == 8) flush_quad_batch();
                                 }}
                             }}
-                        }}
-                        const float inv_t = (tt > (kMjMinval * kMjMinval)) ? rsqrtf(tt) : (1.0f / kMjMinval);
-#pragma unroll
-                        for (int d = 1; d < kMaxCondim; ++d) {{
-                            if (d < dim) uhat[d] *= inv_t;
-                        }}
-                        const float mu_n_over_t = mu * n_val * inv_t;
-                        const float tangent_diag = mu2 - mu_n_over_t;
+                        }} else if (st == kStCone) {{
+                            const int conid = eid_w[efcid];
+                            const int efcid0 = args.contact_efc_addr[static_cast<size_t>(conid) * s0_cea + 0];
+                            if (efcid != efcid0) continue;
+                            const int dim = args.contact_dim[conid];
+                            const float* __restrict__ fric = args.contact_friction + static_cast<size_t>(conid) * 5;
+                            const float d0 = read_D(efcid0);
+                            const float mu = fric[0] * impratio_invsqrt;
+                            const float mu2 = mu * mu;
+                            const float dm = ps_safe_div(d0, mu2 * (1.0f + mu2));
+                            if (dm == 0.0f) continue;
 
-                        const float j0_l = has0 ? J_w[static_cast<size_t>(efcid0) * s1_J + lane] : 0.0f;
-                        if (has0) qf0 += j0_l * force_w[efcid0];
-                        const float z0 = mu * j0_l;
-                        bool any_nz = (z0 != 0.0f);
-                        float zd[5] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
-                        float proj = 0.0f;
+                            const float n_val = read_ja(efcid0) * mu;
+                            float uhat[6] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
+                            int rows[6] = {{efcid0, efcid0, efcid0, efcid0, efcid0, efcid0}};
+                            float tt = 0.0f;
 #pragma unroll
-                        for (int d = 1; d < kMaxCondim; ++d) {{
-                            if (d < dim && rows[d] >= 0 && rows[d] < nefc) {{
-                                const float jd_l = has0 ? J_w[static_cast<size_t>(rows[d]) * s1_J + lane] : 0.0f;
-                                if (has0) qf0 += jd_l * force_w[rows[d]];
-                                const float v = fric[d - 1] * jd_l;
-                                zd[d - 1] = v;
-                                proj += uhat[d] * v;
-                                if (v != 0.0f) any_nz = true;
-                            }}
-                        }}
-                        const unsigned int nz_mask = __ballot(any_nz);
-                        const int n_nz = __popc(nz_mask);
-                        if (n_nz > 0) {{
-                            int* __restrict__ lds_dofs = reinterpret_cast<int*>(lds_buf_w);
-                            if (any_nz) lds_dofs[__popc(nz_mask & lower_mask)] = lane;
-                            ps_wave_barrier();
-                            const int d_lane = (lane < n_nz) ? lds_dofs[lane] : 0;
-                            const int n_tri_nz = (n_nz * (n_nz + 1)) >> 1;
-                            for (int base = 0; base < n_tri_nz; base += 32) {{
-                                const int entry = base + lane;
-                                const int clamped = (entry < n_tri_nz) ? entry : 0;
-                                const int bc = wp::hip_inc_tri_c(clamped);
-                                const int br = clamped - ((bc * (bc + 1)) >> 1);
-                                const int row = __shfl(d_lane, br, 32);
-                                const int col = __shfl(d_lane, bc, 32);
-                                const float z0_r = __shfl(z0, row, 32);
-                                const float z0_c = __shfl(z0, col, 32);
-                                const float p_r = __shfl(proj, row, 32);
-                                const float p_c = __shfl(proj, col, 32);
-                                float tdot = 0.0f;
-#pragma unroll
-                                for (int d = 1; d < kMaxCondim; ++d) {{
-                                    if (d < dim) {{
-                                        tdot += __shfl(zd[d - 1], row, 32) * __shfl(zd[d - 1], col, 32);
+                            for (int d = 1; d < kMaxCondim; ++d) {{
+                                if (d < dim) {{
+                                    const int r_d = args.contact_efc_addr[static_cast<size_t>(conid) * s0_cea + d];
+                                    rows[d] = r_d;
+                                    if (r_d >= 0 && r_d < nefc) {{
+                                        const float uj = read_ja(r_d) * fric[d - 1];
+                                        uhat[d] = uj;
+                                        tt += uj * uj;
                                     }}
                                 }}
-                                const float hval = dm * (
-                                    z0_r * z0_c - mu * (z0_r * p_c + z0_c * p_r)
-                                    + mu_n_over_t * p_r * p_c + tangent_diag * tdot);
-                                if (entry < n_tri_nz && hval != 0.0f) {{
-                                    H_tri[((col * (col + 1)) >> 1) + row] += hval;
+                            }}
+                            const float inv_t = (tt > (kMjMinval * kMjMinval)) ? rsqrtf(tt) : (1.0f / kMjMinval);
+#pragma unroll
+                            for (int d = 1; d < kMaxCondim; ++d) {{
+                                if (d < dim) uhat[d] *= inv_t;
+                            }}
+                            const float mu_n_over_t = mu * n_val * inv_t;
+                            const float tangent_diag = mu2 - mu_n_over_t;
+
+                            const float j0_l = has0 ? J_w[static_cast<size_t>(efcid0) * s1_J + lane] : 0.0f;
+                            if (has0) qf0 += j0_l * force_w[efcid0];
+                            const float z0 = mu * j0_l;
+                            bool any_nz = (z0 != 0.0f);
+                            float zd[5] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};
+                            float proj = 0.0f;
+#pragma unroll
+                            for (int d = 1; d < kMaxCondim; ++d) {{
+                                if (d < dim && rows[d] >= 0 && rows[d] < nefc) {{
+                                    const float jd_l = has0 ? J_w[static_cast<size_t>(rows[d]) * s1_J + lane] : 0.0f;
+                                    if (has0) qf0 += jd_l * force_w[rows[d]];
+                                    const float v = fric[d - 1] * jd_l;
+                                    zd[d - 1] = v;
+                                    proj += uhat[d] * v;
+                                    if (v != 0.0f) any_nz = true;
                                 }}
                             }}
+                            const unsigned int nz_mask = __ballot(any_nz);
+                            const int n_nz = __popc(nz_mask);
+                            if (n_nz > 0) {{
+                                int* __restrict__ lds_dofs = reinterpret_cast<int*>(lds_buf_w);
+                                if (any_nz) lds_dofs[__popc(nz_mask & lower_mask)] = lane;
+                                ps_wave_barrier();
+                                const int d_lane = (lane < n_nz) ? lds_dofs[lane] : 0;
+                                const int n_tri_nz = (n_nz * (n_nz + 1)) >> 1;
+                                for (int b2 = 0; b2 < n_tri_nz; b2 += 32) {{
+                                    const int entry = b2 + lane;
+                                    const int clamped = (entry < n_tri_nz) ? entry : 0;
+                                    const int bc = wp::hip_inc_tri_c(clamped);
+                                    const int br = clamped - ((bc * (bc + 1)) >> 1);
+                                    const int row = __shfl(d_lane, br, 32);
+                                    const int col = __shfl(d_lane, bc, 32);
+                                    const float z0_r = __shfl(z0, row, 32);
+                                    const float z0_c = __shfl(z0, col, 32);
+                                    const float p_r = __shfl(proj, row, 32);
+                                    const float p_c = __shfl(proj, col, 32);
+                                    float tdot = 0.0f;
+#pragma unroll
+                                    for (int d = 1; d < kMaxCondim; ++d) {{
+                                        if (d < dim) {{
+                                            tdot += __shfl(zd[d - 1], row, 32) * __shfl(zd[d - 1], col, 32);
+                                        }}
+                                    }}
+                                    const float hval = dm * (
+                                        z0_r * z0_c - mu * (z0_r * p_c + z0_c * p_r)
+                                        + mu_n_over_t * p_r * p_c + tangent_diag * tdot);
+                                    if (entry < n_tri_nz && hval != 0.0f) {{
+                                        H_tri[((col * (col + 1)) >> 1) + row] += hval;
+                                    }}
+                                }}
+                            }}
+                        }} else {{
+                            const float f_val = force_w[efcid];
+                            if (f_val != 0.0f && has0) qf0 += J_w[static_cast<size_t>(efcid) * s1_J + lane] * f_val;
                         }}
-                    }} else if (st != kStSat) {{
-                        const float f_val = force_w[efcid];
-                        if (f_val != 0.0f && has0) qf0 += J_w[static_cast<size_t>(efcid) * s1_J + lane] * f_val;
                     }}
                 }}
                 flush_quad_batch();
@@ -7420,14 +7713,13 @@ extern "C" {launch_attr} __global__ void {kernel_name}(PersistentEllipticSolveAr
                 auto factor_col_32 = [&](int k, float vk0, float& lik0) {{
                     const float diag_val = ps_readlane_f32(vk0, k);
                     const float inv_d = (diag_val > 0.0f) ? rsqrtf(diag_val) : 0.0f;
-                    const float diag = diag_val * inv_d;
                     const float solve_inv_d = (diag_val > 0.0f) ? inv_d : 1.0f;
+                    // Only subdiagonal elements are read back from H_tri.
+                    const float piv = ps_readlane_f32(sol0, k) * solve_inv_d;
                     if (lane == k) {{
                         inv_d0 = solve_inv_d;
-                        H_tri[base0 + k] = diag;
-                        sol0 *= solve_inv_d;
+                        sol0 = piv;
                     }}
-                    const float piv = ps_readlane_f32(sol0, k);
                     lik0 = 0.0f;
                     if (lane > k && lane < n_act) {{
                         lik0 = vk0 * inv_d;
@@ -7508,22 +7800,20 @@ extern "C" {launch_attr} __global__ void {kernel_name}(PersistentEllipticSolveAr
                 auto factor_col_64 = [&](int k, float vk0, float vk1, float& lik0, float& lik1) {{
                     const float diag_val = shfl_64(vk0, vk1, k);
                     const float inv_d = (diag_val > 0.0f) ? rsqrtf(diag_val) : 0.0f;
-                    const float diag = diag_val * inv_d;
                     const float solve_inv_d = (diag_val > 0.0f) ? inv_d : 1.0f;
+                    // Only subdiagonal elements are read back from H_tri.
+                    const float piv = shfl_64(sol0, sol1, k) * solve_inv_d;
                     if (k < 32) {{
                         if (lane == k) {{
                             inv_d0 = solve_inv_d;
-                            H_tri[base0 + k] = diag;
-                            sol0 *= solve_inv_d;
+                            sol0 = piv;
                         }}
                     }} else {{
                         if (lane == k - 32) {{
                             inv_d1 = solve_inv_d;
-                            H_tri[base1 + k] = diag;
-                            sol1 *= solve_inv_d;
+                            sol1 = piv;
                         }}
                     }}
-                    const float piv = shfl_64(sol0, sol1, k);
                     lik0 = 0.0f;
                     if (lane > k) {{
                         lik0 = vk0 * inv_d;
@@ -8063,7 +8353,8 @@ def _emit_dense_solve_init_cu(
     upper_s = "true" if upper else "false"
     tri_entries = (tile_size * (tile_size + 1)) >> 1
     kernel_name = f"wp_hip_dense_solve_init_wave32_t{tile_size}_nv{nv_const}_u{int(upper)}"
-    src = f"""#define WP_NO_BFLOAT16
+    chol_config = "#define WP_HIP_FUSE_CHOL_ROWS\n" if nv_const <= 48 else ""
+    src = f"""{chol_config}#define WP_NO_BFLOAT16
 #define WP_TILE_BLOCK_DIM 32
 #define WP_NO_CRT
 #include "builtin.h"
@@ -8551,7 +8842,8 @@ def _emit_dense_elliptic_solve_init_cu(
     upper_s = "true" if upper else "false"
     tri_entries = (tile_size * (tile_size + 1)) >> 1
     kernel_name = f"wp_hip_dense_elliptic_solve_init_wave32_t{tile_size}_nv{nv_const}_u{int(upper)}"
-    src = f"""#define WP_NO_BFLOAT16
+    chol_config = "#define WP_HIP_FUSE_CHOL_ROWS\n" if nv_const <= 48 else ""
+    src = f"""{chol_config}#define WP_NO_BFLOAT16
 #define WP_TILE_BLOCK_DIM 32
 #define WP_NO_CRT
 #include "builtin.h"
@@ -9242,18 +9534,24 @@ def _emit_persistent_sparse_pyramidal_mw_cu(
     always_rc: bool = False,
     fuse_init: bool = False,
     fallback_queue: bool = False,
+    lds_hl: bool = False,
 ) -> tuple[str, str]:
     always_rc_s = "true" if always_rc else "false"
     fuse_init_s = "true" if fuse_init else "false"
     fbq_s = "true" if fallback_queue else "false"
-    min_blocks = 20 if nv_const <= 24 else (16 if nv_const <= 48 else 4)
+    lds_hl_s = "true" if lds_hl else "false"
+    # The direct 128-column factorization needs more registers. Relax the
+    # occupancy bound for that path to reduce scratch spills.
+    min_blocks = 4 if nv_const > 96 else 8
     fi_suf = "_fi1" if fuse_init else ""
     fbq_suf = "_fbq1" if fallback_queue else ""
+    lds_suf = "_lds1" if lds_hl else ""
     tri_nv = (nv_const * (nv_const + 1)) >> 1
     kernel_name = (
         f"wp_hip_persistent_bchol96_sp_pyr_nv{nv_const}_ls{ls_iterations}"
-        f"_rc{rc_cap}_ar{int(always_rc)}{fi_suf}{fbq_suf}"
+        f"_rc{rc_cap}_ar{int(always_rc)}{fi_suf}{fbq_suf}{lds_suf}"
     )
+    column_calls = "\n    ".join(f"column(wp_chol_column<{i}>{{}});" for i in range(32))
     src = f"""#define WP_NO_BFLOAT16
 #define WP_TILE_BLOCK_DIM 32
 #define WP_NO_CRT
@@ -9356,6 +9654,10 @@ constexpr bool kCacheDInLds = true;
 constexpr int kLdsDLen = kCacheDInLds ? kRcCap : 1;
 constexpr bool kFuseInit = {fuse_init_s};
 constexpr bool kFallbackQueue = {fbq_s};
+constexpr bool kLdsHL = {lds_hl_s};
+constexpr bool kLdsRegChol = kLdsHL && (kNv > 32) && (kNv <= 56);
+constexpr bool kRegRhs64 = (kNv <= 64) && !kLdsHL;
+constexpr bool kUseDirectBchol = (kNv > 96) || kRegRhs64;
 constexpr int kStSat = {st_sat};
 constexpr int kStQuad = {st_quad};
 constexpr int kStLneg = {st_lneg};
@@ -9374,12 +9676,13 @@ __device__ __forceinline__ void mw_wave_barrier() {{
 }}
 
 __device__ __forceinline__ float mw_wave_sum_f32(float v) {{
-    v += __shfl_xor(v, 16, 32);
-    v += __shfl_xor(v, 8, 32);
-    v += __shfl_xor(v, 4, 32);
-    v += __shfl_xor(v, 2, 32);
-    v += __shfl_xor(v, 1, 32);
-    return v;
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xb1, 0xf, 0xf, true));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x4e, 0xf, 0xf, true));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x164, 0xf, 0xf, true));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x168, 0xf, 0xf, true));
+    const float lo = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v), 0));
+    const float hi = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v), 16));
+    return lo + hi;
 }}
 
 struct Vec3f {{
@@ -9530,10 +9833,24 @@ __device__ __forceinline__ void mw_eval_efc_3alphas(
 }}
 
 __device__ __forceinline__ int mw_off_idx(int tr, int tc) {{
-    return ((tr * (9 - tr)) >> 1) + (tc - 1);
+    if constexpr (kNv > 96) {{
+        // Store all predecessors of a column in consecutive bits.
+        return ((tc * (tc - 1)) >> 1) + tr;
+    }} else {{
+        return ((tr * (9 - tr)) >> 1) + (tc - 1);
+    }}
 }}
 
 __device__ __forceinline__ wp::uint32 mw_wave_or_u32(wp::uint32 v) {{
+#if defined(__gfx1201__)
+    if constexpr (kNv > 96) {{
+        asm("v_or_b32_dpp %0, %0, %0 quad_perm:[1,0,3,2]" : "+v"(v));
+        asm("v_or_b32_dpp %0, %0, %0 quad_perm:[2,3,0,1]" : "+v"(v));
+        asm("v_or_b32_dpp %0, %0, %0 row_xmask:4" : "+v"(v));
+        asm("v_or_b32_dpp %0, %0, %0 row_xmask:8" : "+v"(v));
+        return __builtin_amdgcn_readlane(v, 0) | __builtin_amdgcn_readlane(v, 16);
+    }}
+#endif
     v |= __shfl_xor(v, 16, 32);
     v |= __shfl_xor(v, 8, 32);
     v |= __shfl_xor(v, 4, 32);
@@ -9637,11 +9954,888 @@ __device__ __forceinline__ wp::vec_t<2, float> mw_bchol_mode2(
     return sums;
 }}
 
+__device__ __forceinline__ wp::vec_t<2, float> mw_bchol128_factorize_solve(
+    const float* __restrict__ a_ptr,
+    float* __restrict__ u_ptr,
+    const float* __restrict__ b_ptr,
+    float* __restrict__ r_ptr,
+    int mat_n,
+    int a_s0,
+    int u_s0,
+    wp::uint32 h_nz_mask,
+    bool h_nz_valid,
+    wp::uint32& u_nz_mask,
+    bool& u_valid,
+    wp::uint32 dirty0,
+    wp::uint32 dirty1,
+    wp::uint32 dirty2,
+    wp::uint32 dirty3,
+    float g0_reg,
+    float g1_reg,
+    float& s0_reg,
+    float& s1_reg)
+{{
+    using namespace wp::hip_blocked_cholesky_detail;
+    const int lane = static_cast<int>(threadIdx.x);
+    const int ntiles = kRegRhs64 ? ((kNv + 15) >> 4) : (mat_n >> 4);
+    constexpr int kRhsCap = kRegRhs64 ? 64 : 128;
+    constexpr int kWs128Bytes = (3 * kTileElems + kRhsCap) * 4;
+    float* ws = reinterpret_cast<float*>(wp::tile_shared_storage_t::alloc(kWs128Bytes));
+    float* diag_tile = ws;
+    float* u_tile_a = ws + kTileElems;
+    float* u_tile_b = ws + 2 * kTileElems;
+    float* work_tile = u_tile_b;
+    float* smem_rhs = ws + 3 * kTileElems;
+
+    auto get_dirty16 = [&](int t) -> unsigned int {{
+        // The direct large-system solver needs only one dirty bit per 16-DOF tile.
+        if constexpr (kNv > 96) return dirty0 & (1u << t);
+        else if constexpr (kRegRhs64) {{
+            const unsigned int w = (t < 2) ? dirty0 : dirty1;
+            return (w >> ((t & 1) * 16)) & 0xffffu;
+        }} else {{
+            const unsigned int w = (t < 2) ? dirty0 : ((t < 4) ? dirty1 : ((t < 6) ? dirty2 : dirty3));
+            return (w >> ((t & 1) * 16)) & 0xffffu;
+        }}
+    }};
+    auto or_dirty16 = [&](int t, unsigned int bits) {{
+        const unsigned int shifted = bits << ((t & 1) * 16);
+        if constexpr (kNv > 96) {{
+            if (bits) dirty0 |= 1u << t;
+        }} else if constexpr (kRegRhs64) {{
+            if (t < 2) dirty0 |= shifted;
+            else dirty1 |= shifted;
+        }} else {{
+            if (t < 2) dirty0 |= shifted;
+            else if (t < 4) dirty1 |= shifted;
+            else if (t < 6) dirty2 |= shifted;
+            else dirty3 |= shifted;
+        }}
+    }};
+
+    const int bi = (lane >> 3) << 2;
+    const int bj = (lane & 7) << 1;
+    const int v_row = lane & 15;
+    const int v_half = lane >> 4;
+    const int v_kbase = v_half * 8;
+
+    bool can_reuse = u_valid;
+    wp::uint32 prev_nz = u_nz_mask;
+    wp::uint32 nz_mask = 0u;
+    bool pivot_bad = false;
+
+    while (true) {{
+        if constexpr (kRegRhs64) {{
+            smem_rhs[lane] = g0_reg;
+            smem_rhs[lane + 32] = (lane + 32 < kNv) ? g1_reg : 0.0f;
+        }} else {{
+            for (int i = lane; i < 128; i += 32) {{
+                smem_rhs[i] = (i < kNv) ? b_ptr[i] : 0.0f;
+            }}
+        }}
+        wave32_sync();
+
+        nz_mask = 0u;
+        pivot_bad = false;
+
+        for (int tk = 0; tk < ntiles; ++tk) {{
+            const int base_k = tk << 4;
+
+            if (can_reuse && (get_dirty16(tk) == 0u)) {{
+                load_tile_16x16(diag_tile, u_ptr + base_k * u_s0 + base_k, u_s0, lane);
+                wave32_sync();
+                const float diag = (lane < 16) ? diag_tile[lane * 16 + lane] : 0.0f;
+                const float inv_diag = (lane < 16 && diag != 0.0f) ? (1.0f / diag) : 1.0f;
+                float val = (lane < 16) ? smem_rhs[base_k + lane] : 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 16; ++j) {{
+                    if (lane == j && diag != 0.0f) val *= inv_diag;
+                    const float pivot = readlane_f32(val, j);
+                    if (lane > j && lane < 16) val = fmaf(-diag_tile[j * 16 + lane], pivot, val);
+                }}
+                if (lane < 16) smem_rhs[base_k + lane] = val;
+                wave32_sync();
+
+                for (int ti = tk + 1; ti < ntiles; ++ti) {{
+                    const wp::uint32 bit = 1u << mw_off_idx(tk, ti);
+                    if (!(prev_nz & bit)) continue;
+                    nz_mask |= bit;
+                    const int base_i = ti << 4;
+                    load_tile_16x16(u_tile_a, u_ptr + base_k * u_s0 + base_i, u_s0, lane);
+                    wave32_sync();
+                    float acc = 0.0f;
+                    const float* y_k = smem_rhs + base_k;
+                    #pragma unroll
+                    for (int kk = 0; kk < 8; ++kk)
+                        acc = fmaf(u_tile_a[(v_kbase + kk) * 16 + v_row], y_k[v_kbase + kk], acc);
+                    const float sum_ki = acc + __shfl_xor(acc, 16, 32);
+                    if (lane < 16) smem_rhs[base_i + lane] -= sum_ki;
+                    wave32_sync();
+                }}
+                continue;
+            }}
+
+            load_tile_16x16(diag_tile, a_ptr + base_k * a_s0 + base_k, a_s0, lane);
+            wave32_sync();
+
+            wp::uint32 prior = 0;
+            bool has_syrk = false;
+            if constexpr (kNv > 96) {{
+                prior = (nz_mask >> ((tk * (tk - 1)) >> 1)) & ((1u << tk) - 1u);
+                has_syrk = prior != 0;
+            }} else {{
+                for (int tj = 0; tj < tk; ++tj)
+                    has_syrk |= ((nz_mask & (1u << mw_off_idx(tj, tk))) != 0u);
+            }}
+            if (has_syrk) {{
+                float acc[4][2];
+                if (bi <= bj + 1) {{
+                    #pragma unroll
+                    for (int si = 0; si < 4; ++si)
+                        #pragma unroll
+                        for (int sj = 0; sj < 2; ++sj)
+                            acc[si][sj] = diag_tile[(bi + si) * 16 + (bj + sj)];
+                }}
+                wp::uint32 todo = prior;
+                for (int i = 0; (kNv > 96) ? todo != 0u : i < tk; ++i) {{
+                    int tj = i;
+                    if constexpr (kNv > 96) {{
+                        tj = __builtin_ctz(todo);
+                        todo &= todo - 1;
+                    }} else {{
+                        if (!(nz_mask & (1u << mw_off_idx(tj, tk)))) continue;
+                    }}
+                    const int base_j = tj << 4;
+                    load_tile_16x16(u_tile_a, u_ptr + base_j * u_s0 + base_k, u_s0, lane);
+                    wave32_sync();
+                    if (bi <= bj + 1) {{
+                        #pragma unroll 2
+                        for (int m = 0; m < 16; ++m) {{
+                            const float* row_m = u_tile_a + m * 16;
+                            const float4 av = *reinterpret_cast<const float4*>(row_m + bi);
+                            const float2 bv = *reinterpret_cast<const float2*>(row_m + bj);
+                            acc[0][0] = fmaf(-av.x, bv.x, acc[0][0]);
+                            acc[0][1] = fmaf(-av.x, bv.y, acc[0][1]);
+                            acc[1][0] = fmaf(-av.y, bv.x, acc[1][0]);
+                            acc[1][1] = fmaf(-av.y, bv.y, acc[1][1]);
+                            acc[2][0] = fmaf(-av.z, bv.x, acc[2][0]);
+                            acc[2][1] = fmaf(-av.z, bv.y, acc[2][1]);
+                            acc[3][0] = fmaf(-av.w, bv.x, acc[3][0]);
+                            acc[3][1] = fmaf(-av.w, bv.y, acc[3][1]);
+                        }}
+                    }}
+                    wave32_sync();
+                }}
+                if (bi <= bj + 1) {{
+                    #pragma unroll
+                    for (int si = 0; si < 4; ++si)
+                        #pragma unroll
+                        for (int sj = 0; sj < 2; ++sj) {{
+                            const int r = bi + si;
+                            const int c = bj + sj;
+                            if (r <= c) diag_tile[r * 16 + c] = acc[si][sj];
+                        }}
+                }}
+                wave32_sync();
+            }}
+
+            {{
+                for (int j = 0; j < 16; ++j) {{
+                    float val = (lane >= j && lane < 16) ? diag_tile[j * 16 + lane] : 0.0f;
+                    if (lane >= j && lane < 16) {{
+                        for (int m = 0; m < j; ++m) {{
+                            val = fmaf(-diag_tile[m * 16 + lane], diag_tile[m * 16 + j], val);
+                        }}
+                    }}
+                    const float val_jj = readlane_f32(val, j);
+                    if (base_k + j < kNv) {{
+                        if (!(val_jj > 0.0f) || ((__builtin_bit_cast(unsigned int, val_jj) & 0x7f800000u) == 0x7f800000u))
+                            pivot_bad = true;
+                    }}
+                    const float safe_jj = (base_k + j < kNv) ? fmaxf(val_jj, 1.0e-30f) : 1.0f;
+                    const float inv_diag = rsqrtf(safe_jj);
+                    const float diag = safe_jj * inv_diag;
+                    if (lane < 16) {{
+                        diag_tile[j * 16 + lane] = (lane < j) ? 0.0f : ((lane == j) ? diag : ((base_k + j < kNv) ? (val * inv_diag) : 0.0f));
+                    }}
+                    wave32_sync();
+                }}
+                if (can_reuse && pivot_bad) break;
+                store_tile_16x16(u_ptr + base_k * u_s0 + base_k, diag_tile, u_s0, lane);
+            }}
+
+            float inv_diag_k = 1.0f;
+            {{
+                const float diag = (lane < 16) ? diag_tile[lane * 16 + lane] : 0.0f;
+                inv_diag_k = (lane < 16 && diag != 0.0f) ? (1.0f / diag) : 1.0f;
+                float val = (lane < 16) ? smem_rhs[base_k + lane] : 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 16; ++j) {{
+                    if (lane == j && diag != 0.0f) val *= inv_diag_k;
+                    const float pivot = readlane_f32(val, j);
+                    if (lane > j && lane < 16) val = fmaf(-diag_tile[j * 16 + lane], pivot, val);
+                }}
+                if (lane < 16) smem_rhs[base_k + lane] = val;
+                wave32_sync();
+            }}
+
+            for (int ti = tk + 1; ti < ntiles; ++ti) {{
+                const int base_i = ti << 4;
+                const wp::uint32 tile_bit = 1u << mw_off_idx(tk, ti);
+                bool nz = false;
+                if (!(h_nz_valid && ((h_nz_mask & tile_bit) == 0u))) {{
+                    const unsigned int val_nz = load_tile_16x16_nz(work_tile, a_ptr + base_k * a_s0 + base_i, a_s0, false, lane);
+                    nz = (__ballot(val_nz != 0u) != 0ULL);
+                }}
+
+                wp::uint32 common = 0;
+                bool has_gemm = false;
+                if constexpr (kNv > 96) {{
+                    common = prior & (nz_mask >> ((ti * (ti - 1)) >> 1));
+                    has_gemm = common != 0;
+                }} else {{
+                    for (int tj = 0; tj < tk; ++tj) {{
+                        if ((nz_mask & (1u << mw_off_idx(tj, tk))) && (nz_mask & (1u << mw_off_idx(tj, ti)))) {{
+                            has_gemm = true;
+                            break;
+                        }}
+                    }}
+                }}
+
+                if (has_gemm) {{
+                    wave32_sync();
+                    float acc[4][2];
+                    #pragma unroll
+                    for (int si = 0; si < 4; ++si)
+                        #pragma unroll
+                        for (int sj = 0; sj < 2; ++sj)
+                            acc[si][sj] = nz ? work_tile[(bi + si) * 16 + (bj + sj)] : 0.0f;
+                    wave32_sync();
+                    for (int i = 0; (kNv > 96) ? common != 0u : i < tk; ++i) {{
+                        int tj = i;
+                        if constexpr (kNv > 96) {{
+                            tj = __builtin_ctz(common);
+                            common &= common - 1;
+                        }} else {{
+                            if (!(nz_mask & (1u << mw_off_idx(tj, tk))) || !(nz_mask & (1u << mw_off_idx(tj, ti))))
+                                continue;
+                        }}
+                        const int base_j = tj << 4;
+                        load_tile_16x16(u_tile_a, u_ptr + base_j * u_s0 + base_k, u_s0, lane);
+                        load_tile_16x16(u_tile_b, u_ptr + base_j * u_s0 + base_i, u_s0, lane);
+                        wave32_sync();
+                        #pragma unroll 2
+                        for (int m = 0; m < 16; ++m) {{
+                            const float* row_k = u_tile_a + m * 16;
+                            const float* row_i = u_tile_b + m * 16;
+                            const float4 av = *reinterpret_cast<const float4*>(row_k + bi);
+                            const float2 bv = *reinterpret_cast<const float2*>(row_i + bj);
+                            acc[0][0] = fmaf(-av.x, bv.x, acc[0][0]);
+                            acc[0][1] = fmaf(-av.x, bv.y, acc[0][1]);
+                            acc[1][0] = fmaf(-av.y, bv.x, acc[1][0]);
+                            acc[1][1] = fmaf(-av.y, bv.y, acc[1][1]);
+                            acc[2][0] = fmaf(-av.z, bv.x, acc[2][0]);
+                            acc[2][1] = fmaf(-av.z, bv.y, acc[2][1]);
+                            acc[3][0] = fmaf(-av.w, bv.x, acc[3][0]);
+                            acc[3][1] = fmaf(-av.w, bv.y, acc[3][1]);
+                        }}
+                        wave32_sync();
+                    }}
+                    #pragma unroll
+                    for (int si = 0; si < 4; ++si)
+                        #pragma unroll
+                        for (int sj = 0; sj < 2; ++sj)
+                            work_tile[(bi + si) * 16 + (bj + sj)] = acc[si][sj];
+                    nz = true;
+                }}
+
+                if (!nz) {{
+                    if (can_reuse && ((prev_nz & tile_bit) != 0u)) {{
+                        or_dirty16(ti, 0xffffu);
+                    }}
+                    continue;
+                }}
+
+                wave32_sync();
+                {{
+                    for (int i = 0; i < 16; ++i) {{
+                        const float inv_d = readlane_f32(inv_diag_k, i);
+                        if (lane < 16) {{
+                            float val = work_tile[i * 16 + lane];
+                            for (int j = 0; j < i; ++j)
+                                val = fmaf(-diag_tile[j * 16 + i], work_tile[j * 16 + lane], val);
+                            work_tile[i * 16 + lane] = val * inv_d;
+                        }}
+                    }}
+                }}
+                nz_mask |= tile_bit;
+                wave32_sync();
+
+                if (can_reuse) {{
+                    or_dirty16(ti, 0xffffu);
+                }}
+                store_tile_16x16(u_ptr + base_k * u_s0 + base_i, work_tile, u_s0, lane);
+                {{
+                    float acc = 0.0f;
+                    const float* y_k = smem_rhs + base_k;
+                    #pragma unroll
+                    for (int kk = 0; kk < 8; ++kk)
+                        acc = fmaf(work_tile[(v_kbase + kk) * 16 + v_row], y_k[v_kbase + kk], acc);
+                    const float sum_ki = acc + __shfl_xor(acc, 16, 32);
+                    if (lane < 16) smem_rhs[base_i + lane] -= sum_ki;
+                }}
+                wave32_sync();
+            }}
+        }}
+
+        if (can_reuse && pivot_bad) {{
+            can_reuse = false;
+            dirty0 = 0xffffffffu; dirty1 = 0xffffffffu; dirty2 = 0xffffffffu; dirty3 = 0xffffffffu;
+            continue;
+        }}
+        break;
+    }}
+
+    for (int ti = ntiles - 1; ti >= 0; --ti) {{
+        const int base_i = ti << 4;
+        float acc = 0.0f;
+        for (int tj = ti + 1; tj < ntiles; ++tj) {{
+            if (!(nz_mask & (1u << mw_off_idx(ti, tj)))) continue;
+            const int base_j = tj << 4;
+            load_tile_16x16(u_tile_a, u_ptr + base_i * u_s0 + base_j, u_s0, lane);
+            wave32_sync();
+            const float* u_row = u_tile_a + v_row * 16;
+            const float* x_j = smem_rhs + base_j;
+            #pragma unroll
+            for (int kk = 0; kk < 8; ++kk)
+                acc = fmaf(u_row[v_kbase + kk], x_j[v_kbase + kk], acc);
+            wave32_sync();
+        }}
+        const float sum_ij = acc + __shfl_xor(acc, 16, 32);
+        if (ti < ntiles - 1) {{
+            load_tile_16x16(diag_tile, u_ptr + base_i * u_s0 + base_i, u_s0, lane);
+            wave32_sync();
+        }}
+        const float diag = (lane < 16) ? diag_tile[lane * 16 + lane] : 0.0f;
+        const float inv_diag = (lane < 16 && diag != 0.0f) ? (1.0f / diag) : 1.0f;
+        float val = (lane < 16) ? (smem_rhs[base_i + lane] - sum_ij) : 0.0f;
+        #pragma unroll
+        for (int j = 15; j >= 0; --j) {{
+            if (lane == j && diag != 0.0f) val *= inv_diag;
+            const float pivot = readlane_f32(val, j);
+            if (lane < j) val = fmaf(-diag_tile[lane * 16 + j], pivot, val);
+        }}
+        if (lane < 16) smem_rhs[base_i + lane] = val;
+        wave32_sync();
+    }}
+
+    float ss = 0.0f;
+    float gs = 0.0f;
+    if constexpr (kRegRhs64) {{
+        const float sol0 = smem_rhs[lane];
+        const bool has1_s = (lane + 32 < kNv);
+        const float sol1 = has1_s ? smem_rhs[lane + 32] : 0.0f;
+        s0_reg = -sol0;
+        s1_reg = -sol1;
+        ss = sol0 * sol0 + sol1 * sol1;
+        gs = g0_reg * sol0 + (has1_s ? (g1_reg * sol1) : 0.0f);
+    }} else {{
+        for (int i = lane; i < kNv; i += 32) {{
+            const float sol = smem_rhs[i];
+            const float g = b_ptr[i];
+            ss = fmaf(sol, sol, ss);
+            gs = fmaf(g, sol, gs);
+            r_ptr[i] = -sol;
+        }}
+    }}
+    u_nz_mask = nz_mask;
+    u_valid = !pivot_bad;
+    wave32_sync();
+    wp::tile_shared_storage_t::alloc(-kWs128Bytes);
+    return wp::vec_t<2, float>(mw_wave_sum_f32(ss), mw_wave_sum_f32(gs));
+}}
+
+__device__ __forceinline__ wp::vec_t<2, float> mw_bchol128_solve(
+    const float* __restrict__ u_ptr,
+    const float* __restrict__ b_ptr,
+    float* __restrict__ r_ptr,
+    int mat_n,
+    int u_s0,
+    wp::uint32 known_nz_mask,
+    float g0_reg,
+    float g1_reg,
+    float& s0_reg,
+    float& s1_reg)
+{{
+    using namespace wp::hip_blocked_cholesky_detail;
+    const int lane = static_cast<int>(threadIdx.x);
+    const int ntiles = kRegRhs64 ? ((kNv + 15) >> 4) : (mat_n >> 4);
+    constexpr int kRhsCap = kRegRhs64 ? 64 : 128;
+    constexpr int kWs128Bytes = (3 * kTileElems + kRhsCap) * 4;
+    float* ws = reinterpret_cast<float*>(wp::tile_shared_storage_t::alloc(kWs128Bytes));
+    float* diag_tile = ws;
+    float* u_tile_a = ws + kTileElems;
+    float* smem_rhs = ws + 3 * kTileElems;
+
+    if constexpr (kRegRhs64) {{
+        smem_rhs[lane] = g0_reg;
+        smem_rhs[lane + 32] = (lane + 32 < kNv) ? g1_reg : 0.0f;
+    }} else {{
+        for (int i = lane; i < 128; i += 32) {{
+            smem_rhs[i] = (i < kNv) ? b_ptr[i] : 0.0f;
+        }}
+    }}
+    wave32_sync();
+
+    const int v_row = lane & 15;
+    const int v_half = lane >> 4;
+    const int v_kbase = v_half * 8;
+
+    for (int tk = 0; tk < ntiles; ++tk) {{
+        const int base_k = tk << 4;
+        load_tile_16x16(diag_tile, u_ptr + base_k * u_s0 + base_k, u_s0, lane);
+        wave32_sync();
+        const float diag = (lane < 16) ? diag_tile[lane * 16 + lane] : 0.0f;
+        const float inv_diag = (lane < 16 && diag != 0.0f) ? (1.0f / diag) : 1.0f;
+        float val = (lane < 16) ? smem_rhs[base_k + lane] : 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {{
+            if (lane == j && diag != 0.0f) val *= inv_diag;
+            const float pivot = readlane_f32(val, j);
+            if (lane > j && lane < 16) val = fmaf(-diag_tile[j * 16 + lane], pivot, val);
+        }}
+        if (lane < 16) smem_rhs[base_k + lane] = val;
+        wave32_sync();
+
+        for (int ti = tk + 1; ti < ntiles; ++ti) {{
+            if (!(known_nz_mask & (1u << mw_off_idx(tk, ti)))) continue;
+            const int base_i = ti << 4;
+            load_tile_16x16(u_tile_a, u_ptr + base_k * u_s0 + base_i, u_s0, lane);
+            wave32_sync();
+            float acc = 0.0f;
+            const float* y_k = smem_rhs + base_k;
+            #pragma unroll
+            for (int kk = 0; kk < 8; ++kk)
+                acc = fmaf(u_tile_a[(v_kbase + kk) * 16 + v_row], y_k[v_kbase + kk], acc);
+            const float sum_ki = acc + __shfl_xor(acc, 16, 32);
+            if (lane < 16) smem_rhs[base_i + lane] -= sum_ki;
+            wave32_sync();
+        }}
+    }}
+
+    for (int ti = ntiles - 1; ti >= 0; --ti) {{
+        const int base_i = ti << 4;
+        float acc = 0.0f;
+        for (int tj = ti + 1; tj < ntiles; ++tj) {{
+            if (!(known_nz_mask & (1u << mw_off_idx(ti, tj)))) continue;
+            const int base_j = tj << 4;
+            load_tile_16x16(u_tile_a, u_ptr + base_i * u_s0 + base_j, u_s0, lane);
+            wave32_sync();
+            const float* u_row = u_tile_a + v_row * 16;
+            const float* x_j = smem_rhs + base_j;
+            #pragma unroll
+            for (int kk = 0; kk < 8; ++kk)
+                acc = fmaf(u_row[v_kbase + kk], x_j[v_kbase + kk], acc);
+            wave32_sync();
+        }}
+        const float sum_ij = acc + __shfl_xor(acc, 16, 32);
+        if (ti < ntiles - 1) {{
+            load_tile_16x16(diag_tile, u_ptr + base_i * u_s0 + base_i, u_s0, lane);
+            wave32_sync();
+        }}
+        const float diag = (lane < 16) ? diag_tile[lane * 16 + lane] : 0.0f;
+        const float inv_diag = (lane < 16 && diag != 0.0f) ? (1.0f / diag) : 1.0f;
+        float val = (lane < 16) ? (smem_rhs[base_i + lane] - sum_ij) : 0.0f;
+        #pragma unroll
+        for (int j = 15; j >= 0; --j) {{
+            if (lane == j && diag != 0.0f) val *= inv_diag;
+            const float pivot = readlane_f32(val, j);
+            if (lane < j) val = fmaf(-diag_tile[lane * 16 + j], pivot, val);
+        }}
+        if (lane < 16) smem_rhs[base_i + lane] = val;
+        wave32_sync();
+    }}
+
+    float ss = 0.0f;
+    float gs = 0.0f;
+    if constexpr (kRegRhs64) {{
+        const float sol0 = smem_rhs[lane];
+        const bool has1_s = (lane + 32 < kNv);
+        const float sol1 = has1_s ? smem_rhs[lane + 32] : 0.0f;
+        s0_reg = -sol0;
+        s1_reg = -sol1;
+        ss = sol0 * sol0 + sol1 * sol1;
+        gs = g0_reg * sol0 + (has1_s ? (g1_reg * sol1) : 0.0f);
+    }} else {{
+        for (int i = lane; i < kNv; i += 32) {{
+            const float sol = smem_rhs[i];
+            const float g = b_ptr[i];
+            ss = fmaf(sol, sol, ss);
+            gs = fmaf(g, sol, gs);
+            r_ptr[i] = -sol;
+        }}
+    }}
+    wave32_sync();
+    wp::tile_shared_storage_t::alloc(-kWs128Bytes);
+    return wp::vec_t<2, float>(mw_wave_sum_f32(ss), mw_wave_sum_f32(gs));
+}}
+
 __device__ __forceinline__ float mw_compute_force(const float* fl_w, int efcid, int st, float d_v, float ja_v) {{
     if (st == kStQuad) return -d_v * ja_v;
     if (st == kStSat) return 0.0f;
     const float fl = fl_w[efcid];
     return (st == kStLneg) ? fl : -fl;
+}}
+
+__device__ __forceinline__ int lds64_tri_idx(int r, int c) {{
+    return r * kNv - ((r * (r - 1)) >> 1) + (c - r);
+}}
+
+template <int J> struct wp_chol_column {{ static constexpr int index = J; }};
+
+__device__ __attribute__((noinline)) wp::vec_t<4, float> lds56_reg_chol_solve(
+    const float* __restrict__ H_tri,
+    float g0,
+    float g1,
+    int lane)
+{{
+    constexpr int r = (kNv > 32) ? (kNv - 32) : 1;
+    auto readlane = [](float value, int source) {{
+        return __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, value), source));
+    }};
+    auto dpp_sum32 = [](float v) {{
+        v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xb1, 0xf, 0xf, true));
+        v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x4e, 0xf, 0xf, true));
+        v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x164, 0xf, 0xf, true));
+        v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x168, 0xf, 0xf, true));
+        const float lo = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v), 0));
+        const float hi = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v), 16));
+        return lo + hi;
+    }};
+
+    const bool has1 = (lane + 32) < kNv;
+    float val0 = g0;
+    float val1 = has1 ? g1 : 0.0f;
+
+    float factors[32];
+    float my_inv_diag0 = 0.0f;
+    float my_solve_inv_diag0 = 1.0f;
+    auto column = [&](auto tag) {{
+        constexpr int j = decltype(tag)::index;
+        const float h_val = (lane >= j) ? H_tri[lds64_tri_idx(j, lane)] : 0.0f;
+        auto dot_term = [&](float x, float acc) {{
+            // From column 16 onward, every live factor and diagonal is in the
+            // upper 16 lanes. DPP broadcasts within this half directly into the FMA.
+#if defined(__gfx1201__)
+            if constexpr (j >= 16) {{
+                asm("v_fmac_f32_dpp %0, %1, %1 row_share:%2" : "+v"(acc) : "v"(x), "n"(j & 15));
+                return acc;
+            }}
+#endif
+            return fmaf(x, readlane(x, j), acc);
+        }};
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        int k = 0;
+        #pragma unroll
+        for (; k + 3 < j; k += 4) {{
+            acc0 = dot_term(factors[k], acc0);
+            acc1 = dot_term(factors[k + 1], acc1);
+            acc0 = dot_term(factors[k + 2], acc0);
+            acc1 = dot_term(factors[k + 3], acc1);
+        }}
+        #pragma unroll
+        for (; k < j; ++k) {{
+            acc0 = dot_term(factors[k], acc0);
+        }}
+        const float value = h_val - (acc0 + acc1);
+        const float diag_sq = readlane(value, j);
+        const float inv_diag = (diag_sq > 0.0f) ? rsqrtf(diag_sq) : 0.0f;
+        const float diag = diag_sq * inv_diag;
+        const float solve_inv_diag = (diag_sq > 0.0f) ? inv_diag : 1.0f;
+        if (lane == j) {{
+            my_inv_diag0 = inv_diag;
+            my_solve_inv_diag0 = solve_inv_diag;
+            val0 *= solve_inv_diag;
+        }}
+        factors[j] = (lane == j) ? diag : value * inv_diag;
+        const float pivot = readlane(val0, j);
+        if (lane > j) val0 = fmaf(-factors[j], pivot, val0);
+        __builtin_amdgcn_sched_barrier(0);
+    }};
+    {column_calls}
+
+    float u01[r];
+    wp::uint32 u01_init_bits = 0u;
+    #pragma unroll
+    for (int c = 0; c < r; ++c) {{
+        u01[c] = H_tri[lds64_tri_idx(lane, 32 + c)];
+        u01_init_bits |= __builtin_bit_cast(wp::uint32, u01[c]);
+    }}
+    unsigned int u01_nz = static_cast<unsigned int>(__ballot(u01_init_bits != 0u));
+    wp::hip_chol_columns<32>([&](auto tag) {{
+        constexpr int j = decltype(tag)::value;
+        if ((u01_nz & (1u << j)) != 0u) {{
+            if (lane == j) {{
+                #pragma unroll
+                for (int c = 0; c < r; ++c) u01[c] *= my_inv_diag0;
+            }}
+            if constexpr (j < 31) {{
+                const float neg_lj = (lane > j) ? -factors[j] : 0.0f;
+#if defined(__gfx1201__)
+                if constexpr (j >= 16) {{
+                    #pragma unroll
+                    for (int c = 0; c < r; ++c) {{
+                        asm("v_fmac_f32_dpp %0, %0, %1 row_share:%2" : "+v"(u01[c]) : "v"(neg_lj), "n"(j & 15));
+                    }}
+                }} else
+#endif
+                {{
+                    int c = 0;
+                    #pragma unroll
+                    for (; c + 3 < r; c += 4) {{
+                        const float p0 = readlane(u01[c], j);
+                        const float p1 = readlane(u01[c + 1], j);
+                        const float p2 = readlane(u01[c + 2], j);
+                        const float p3 = readlane(u01[c + 3], j);
+                        u01[c] = fmaf(neg_lj, p0, u01[c]);
+                        u01[c + 1] = fmaf(neg_lj, p1, u01[c + 1]);
+                        u01[c + 2] = fmaf(neg_lj, p2, u01[c + 2]);
+                        u01[c + 3] = fmaf(neg_lj, p3, u01[c + 3]);
+                    }}
+                    #pragma unroll
+                    for (; c < r; ++c) {{
+                        const float piv = readlane(u01[c], j);
+                        u01[c] = fmaf(neg_lj, piv, u01[c]);
+                    }}
+                }}
+                u01_nz |= static_cast<unsigned int>(__ballot(lane > j && factors[j] != 0.0f));
+            }}
+        }}
+    }});
+
+    float tail[r];
+    #pragma unroll
+    for (int j = 0; j < r; ++j) {{
+        tail[j] = (lane >= j && lane < r) ? H_tri[lds64_tri_idx(32 + j, 32 + lane)] : 0.0f;
+    }}
+    wp::uint32 row_bits = 0u;
+    #pragma unroll
+    for (int c = 0; c < r; ++c) {{
+        row_bits |= __builtin_bit_cast(wp::uint32, u01[c]);
+    }}
+    unsigned int nz_rows = static_cast<unsigned int>(__ballot(row_bits != 0u));
+    while (nz_rows != 0u) {{
+        const int k = __ffs(nz_rows) - 1;
+        nz_rows &= (nz_rows - 1u);
+        float uk_arr[r];
+        #pragma unroll
+        for (int c = 0; c < r; ++c) {{
+            uk_arr[c] = readlane(u01[c], k);
+        }}
+        float uk_lane = 0.0f;
+        #pragma unroll
+        for (int c = 0; c < r; ++c) {{
+            if (lane == c) uk_lane = uk_arr[c];
+        }}
+        const float y0_k = readlane(val0, k);
+        if (lane < r) val1 = fmaf(-uk_lane, y0_k, val1);
+        #pragma unroll
+        for (int j = 0; j < r; ++j) {{
+            tail[j] = fmaf(-uk_arr[j], uk_lane, tail[j]);
+        }}
+    }}
+
+    float my_solve_inv_diag1 = 1.0f;
+    wp::hip_chol_columns<r>([&](auto tag) {{
+        constexpr int j = decltype(tag)::value;
+        float value = (lane >= j && lane < r) ? tail[j] : 0.0f;
+        float acc1 = 0.0f;
+#if defined(__gfx1201__)
+        if constexpr (r <= 16) {{
+            int k = 0;
+            #pragma unroll
+            for (; k + 1 < j; k += 2) {{
+                asm("v_fmac_f32_dpp %0, -%1, %1 row_share:%2" : "+v"(value) : "v"(tail[k]), "n"(j));
+                asm("v_fmac_f32_dpp %0, -%1, %1 row_share:%2" : "+v"(acc1) : "v"(tail[k + 1]), "n"(j));
+            }}
+            value += acc1;
+            if constexpr (j & 1) {{
+                asm("v_fmac_f32_dpp %0, -%1, %1 row_share:%2" : "+v"(value) : "v"(tail[j - 1]), "n"(j));
+            }}
+        }} else
+#endif
+        {{
+            int k = 0;
+            #pragma unroll
+            for (; k + 3 < j; k += 4) {{
+                const float f0 = readlane(tail[k], j);
+                const float f1 = readlane(tail[k + 1], j);
+                const float f2 = readlane(tail[k + 2], j);
+                const float f3 = readlane(tail[k + 3], j);
+                value = fmaf(-tail[k], f0, value);
+                acc1 = fmaf(-tail[k + 1], f1, acc1);
+                value = fmaf(-tail[k + 2], f2, value);
+                acc1 = fmaf(-tail[k + 3], f3, acc1);
+            }}
+            value += acc1;
+            #pragma unroll
+            for (; k < j; ++k) {{
+                value = fmaf(-tail[k], readlane(tail[k], j), value);
+            }}
+        }}
+        const float diag_sq = readlane(value, j);
+        const float inv_diag = (diag_sq > 0.0f) ? rsqrtf(diag_sq) : 0.0f;
+        const float diag = diag_sq * inv_diag;
+        const float solve_inv_diag = (diag_sq > 0.0f) ? inv_diag : 1.0f;
+        if (lane == j) my_solve_inv_diag1 = solve_inv_diag;
+        tail[j] = (lane == j) ? diag : value * inv_diag;
+        if (lane == j) val1 *= solve_inv_diag;
+        const float pivot = readlane(val1, j);
+        if (lane > j && lane < r) val1 = fmaf(-tail[j], pivot, val1);
+    }});
+
+    if (lane == r - 1) val1 *= my_solve_inv_diag1;
+    #pragma unroll
+    for (int i = r - 2; i >= 0; --i) {{
+        float dot;
+        if (i == r - 2) {{
+            dot = readlane(tail[i] * val1, r - 1);
+        }} else if constexpr (r <= 16) {{
+            float v = (lane > i && lane < r) ? (tail[i] * val1) : 0.0f;
+            v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xb1, 0xf, 0xf, true));
+            v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x4e, 0xf, 0xf, true));
+            v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x164, 0xf, 0xf, true));
+            v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x168, 0xf, 0xf, true));
+            dot = readlane(v, 0);
+        }} else {{
+            const float prod = (lane > i && lane < r) ? (tail[i] * val1) : 0.0f;
+            dot = dpp_sum32(prod);
+        }}
+        if (lane == i) val1 = (val1 - dot) * my_solve_inv_diag1;
+    }}
+
+    {{
+        int c = 0;
+        #pragma unroll
+        for (; c + 3 < r; c += 4) {{
+            const float x0 = readlane(val1, c);
+            const float x1 = readlane(val1, c + 1);
+            const float x2 = readlane(val1, c + 2);
+            const float x3 = readlane(val1, c + 3);
+            val0 = fmaf(-u01[c], x0, val0);
+            val0 = fmaf(-u01[c + 1], x1, val0);
+            val0 = fmaf(-u01[c + 2], x2, val0);
+            val0 = fmaf(-u01[c + 3], x3, val0);
+        }}
+        #pragma unroll
+        for (; c < r; ++c) {{
+            const float xc = readlane(val1, c);
+            val0 = fmaf(-u01[c], xc, val0);
+        }}
+    }}
+
+    if (lane == 31) val0 *= my_solve_inv_diag0;
+    #pragma unroll
+    for (int i = 30; i >= 0; --i) {{
+        float dot;
+        if (i == 30) {{
+            dot = readlane(factors[30] * val0, 31);
+        }} else if (i >= 15) {{
+            float v = (lane > i) ? (factors[i] * val0) : 0.0f;
+            v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xb1, 0xf, 0xf, true));
+            v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x4e, 0xf, 0xf, true));
+            v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x164, 0xf, 0xf, true));
+            v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x168, 0xf, 0xf, true));
+            dot = readlane(v, 16);
+        }} else {{
+            const float prod = (lane > i) ? (factors[i] * val0) : 0.0f;
+            dot = dpp_sum32(prod);
+        }}
+        if (lane == i) val0 = (val0 - dot) * my_solve_inv_diag0;
+    }}
+
+    const float s0_out = -val0;
+    const float s1_out = has1 ? -val1 : 0.0f;
+    const float sdot = mw_wave_sum_f32(s0_out * s0_out + s1_out * s1_out);
+    const float nd = mw_wave_sum_f32(g0 * val0 + (has1 ? g1 * val1 : 0.0f));
+    return wp::vec_t<4, float>(sdot, nd, s0_out, s1_out);
+}}
+
+__device__ __forceinline__ wp::vec_t<2, float> lds64_chol_factorize_solve(
+    const float* __restrict__ H_tri,
+    float* __restrict__ L_tri,
+    float* __restrict__ inv_d_arr,
+    float g0,
+    float g1,
+    float& s0,
+    float& s1,
+    int lane,
+    bool do_factorize)
+{{
+    if (do_factorize) {{
+        for (int i = lane; i < kTriNv; i += 32) {{
+            L_tri[i] = H_tri[i];
+        }}
+        mw_wave_barrier();
+        for (int k = 0; k < kNv; ++k) {{
+            const int k_off = k * kNv - ((k * (k - 1)) >> 1);
+            const float inv_d = rsqrtf(fmaxf(L_tri[k_off], 1.0e-30f));
+            if (lane == 0) {{
+                inv_d_arr[k] = inv_d;
+            }}
+            const int rem = kNv - 1 - k;
+            if (lane < rem) L_tri[k_off + 1 + lane] *= inv_d;
+            if (lane + 32 < rem) L_tri[k_off + 33 + lane] *= inv_d;
+            mw_wave_barrier();
+            for (int c = k + 1; c < kNv; ++c) {{
+                const float lck = L_tri[k_off + (c - k)];
+                if (lck == 0.0f) continue;
+                const int c_off = c * kNv - ((c * (c - 1)) >> 1);
+                const int clen = kNv - c;
+                const int k_base = k_off + (c - k);
+                if (lane < clen) L_tri[c_off + lane] = fmaf(-lck, L_tri[k_base + lane], L_tri[c_off + lane]);
+                if (lane + 32 < clen) L_tri[c_off + 32 + lane] = fmaf(-lck, L_tri[k_base + 32 + lane], L_tri[c_off + 32 + lane]);
+            }}
+            mw_wave_barrier();
+        }}
+    }}
+    const int r0 = lane;
+    const int r1 = lane + 32;
+    const bool has1 = (r1 < kNv);
+    float x0 = g0;
+    float x1 = has1 ? g1 : 0.0f;
+    for (int k = 0; k < kNv; ++k) {{
+        const int k_off = k * kNv - ((k * (k - 1)) >> 1);
+        const float inv_d = inv_d_arr[k];
+        float zk;
+        if (k < 32) {{
+            if (lane == k) x0 *= inv_d;
+            zk = __shfl(x0, k, 32);
+        }} else {{
+            if (lane == (k - 32)) x1 *= inv_d;
+            zk = __shfl(x1, k - 32, 32);
+        }}
+        if (r0 > k) x0 = fmaf(-L_tri[k_off + (r0 - k)], zk, x0);
+        if (has1 && r1 > k) x1 = fmaf(-L_tri[k_off + (r1 - k)], zk, x1);
+    }}
+    for (int k = kNv - 1; k >= 0; --k) {{
+        const int k_off = k * kNv - ((k * (k - 1)) >> 1);
+        float prod = (r0 > k) ? (L_tri[k_off + (r0 - k)] * x0) : 0.0f;
+        if (has1 && r1 > k) prod = fmaf(L_tri[k_off + (r1 - k)], x1, prod);
+        const float sum = mw_wave_sum_f32(prod);
+        const float inv_d = inv_d_arr[k];
+        if (k < 32) {{
+            if (lane == k) x0 = (x0 - sum) * inv_d;
+        }} else {{
+            if (lane == (k - 32)) x1 = (x1 - sum) * inv_d;
+        }}
+    }}
+    s0 = -x0;
+    s1 = has1 ? -x1 : 0.0f;
+    const float sdot = mw_wave_sum_f32(s0 * s0 + s1 * s1);
+    const float nd = mw_wave_sum_f32(g0 * x0 + (has1 ? g1 * x1 : 0.0f));
+    return wp::vec_t<2, float>(sdot, nd);
 }}
 
 __device__ __forceinline__ void mw_accum_outer_upper(
@@ -9681,10 +10875,14 @@ __device__ __forceinline__ void mw_accum_outer_upper(
                 if (prod != 0.0f) {{
                     const int r = (ca <= cb) ? ca : cb;
                     const int c = (ca <= cb) ? cb : ca;
-                    H_w[static_cast<size_t>(r) * s1_H + c] += prod;
-                    const int tr = r >> 4;
-                    const int tc = c >> 4;
-                    if (tr < tc) h_tile_nz |= (1u << mw_off_idx(tr, tc));
+                    if constexpr (kLdsHL) {{
+                        H_w[lds64_tri_idx(r, c)] += prod;
+                    }} else {{
+                        H_w[static_cast<size_t>(r) * s1_H + c] += prod;
+                        const int tr = r >> 4;
+                        const int tc = c >> 4;
+                        if (tr < tc) h_tile_nz |= (1u << mw_off_idx(tr, tc));
+                    }}
                 }}
             }}
         }}
@@ -9697,10 +10895,14 @@ __device__ __forceinline__ void mw_accum_outer_upper(
                 if (prod != 0.0f) {{
                     const int r = (ca <= c_lane) ? ca : c_lane;
                     const int c = (ca <= c_lane) ? c_lane : ca;
-                    H_w[static_cast<size_t>(r) * s1_H + c] += prod;
-                    const int tr = r >> 4;
-                    const int tc = c >> 4;
-                    if (tr < tc) h_tile_nz |= (1u << mw_off_idx(tr, tc));
+                    if constexpr (kLdsHL) {{
+                        H_w[lds64_tri_idx(r, c)] += prod;
+                    }} else {{
+                        H_w[static_cast<size_t>(r) * s1_H + c] += prod;
+                        const int tr = r >> 4;
+                        const int tc = c >> 4;
+                        if (tr < tc) h_tile_nz |= (1u << mw_off_idx(tr, tc));
+                    }}
                 }}
             }}
         }}
@@ -9709,8 +10911,11 @@ __device__ __forceinline__ void mw_accum_outer_upper(
 
 }}  // namespace
 
-extern "C" __launch_bounds__(32, 8) __global__ void {kernel_name}(PersistentSolveArgs args) {{
+extern "C" __launch_bounds__(32, {min_blocks}) __global__ void {kernel_name}(PersistentSolveArgs args) {{
     __shared__ wp::uint32 lds_sb[5];
+    __shared__ float lds_H[kLdsHL ? kTriNv : 1];
+    __shared__ float lds_L[(kLdsHL && !kLdsRegChol) ? kTriNv : 1];
+    __shared__ float lds_inv_d[(kLdsHL && !kLdsRegChol) ? kNv : 1];
 
     int w;
     int n_fb = 0;
@@ -9737,22 +10942,36 @@ extern "C" __launch_bounds__(32, 8) __global__ void {kernel_name}(PersistentSolv
     wp::tile_shared_storage_t::init();
     float* lds_vec = reinterpret_cast<float*>(wp::tile_shared_storage_t::alloc(0));
     float* lds_jv = lds_vec + kNv;
-    float* lds_force = lds_jv + kRcCap;
-    unsigned short* lds_qids = reinterpret_cast<unsigned short*>(lds_force + kRcCap);
+    float* lds_force = kLdsRegChol ? lds_jv : (lds_jv + kRcCap);
+    unsigned short* lds_qids = reinterpret_cast<unsigned short*>(kLdsRegChol ? (lds_jv + kRcCap) : (lds_force + kRcCap));
     float r_ja[kRcSlots];
+    float r_d[kRcSlots];
+    float r_fl[kRcSlots];
+    float r_jv[kRcSlots];
     wp::uint32 r_st = 0u;
     auto get_r_st = [&](int s) -> int {{ return static_cast<int>((r_st >> (s << 1)) & 3u); }};
     auto set_r_st = [&](int s, int v) {{ r_st = (r_st & ~(3u << (s << 1))) | (static_cast<wp::uint32>(v & 3) << (s << 1)); }};
+    auto set_r_ja = [&](int slot_s, float v) {{
+        #pragma unroll
+        for (int _s = 0; _s < kRcSlots; ++_s) {{
+            if (_s == slot_s) r_ja[_s] = v;
+        }}
+    }};
     if (lane < 5) lds_sb[lane] = 0u;
     wp::uint32 h_nz_mask = 0u;
     bool h_nz_valid = false;
+    wp::uint32 u128_nz_mask = 0x0fffffffu;
+    bool u128_valid = false;
+    wp::uint32 cur_d0 = 0xffffffffu, cur_d1 = 0xffffffffu, cur_d2 = 0xffffffffu, cur_d3 = 0xffffffffu;
     const unsigned int lower_mask = (1u << lane) - 1u;
 
     const int r0 = lane;
     const int r1 = lane + 32;
     const int r2 = lane + 64;
-    const bool has1 = (r1 < kNv);
-    const bool has2 = (r2 < kNv);
+    const int r3 = lane + 96;
+    const bool has1 = (kNv > 32) && (r1 < kNv);
+    const bool has2 = (kNv > 64) && (r2 < kNv);
+    const bool has3 = (kNv > 96) && (r3 < kNv);
 
     const size_t uw = static_cast<size_t>(w);
     const int ne = args.ne_in[w];
@@ -9761,9 +10980,19 @@ extern "C" __launch_bounds__(32, 8) __global__ void {kernel_name}(PersistentSolv
     const int nefc = (nefc_raw < args.njmax) ? nefc_raw : args.njmax;
     const bool use_rc = kAlwaysRc || (nefc <= kRcCap);
 
-    float ma0 = 0.0f, ma1 = 0.0f, ma2 = 0.0f;
-    float mv0 = 0.0f, mv1 = 0.0f, mv2 = 0.0f;
-    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+    float ma0 = 0.0f, ma1 = 0.0f, ma2 = 0.0f, ma3 = 0.0f;
+    float mv0 = 0.0f, mv1 = 0.0f, mv2 = 0.0f, mv3 = 0.0f;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    float qa0 = 0.0f, qa1 = 0.0f;
+    float qs0 = 0.0f, qs1 = 0.0f;
+    float qf0_reg = 0.0f, qf1_reg = 0.0f;
+    bool qf_dirty = false;
+    float cur_g0 = 0.0f, cur_g1 = 0.0f;
+    {{
+        const float* __restrict__ qs_w0 = args.qfrc_smooth + uw * static_cast<size_t>(args.s0_qfrc_smooth);
+        qs0 = qs_w0[r0];
+        if (has1) qs1 = qs_w0[r1];
+    }}
 
     int niter = 0;
     float search_dot = 0.0f;
@@ -9773,12 +11002,13 @@ extern "C" __launch_bounds__(32, 8) __global__ void {kernel_name}(PersistentSolv
     bool search_unchanged = false;
     bool jv_dirty = false;
 
-    auto mul_m_from_lds_vec = [&](float& out0, float& out1, float& out2) {{
+    auto mul_m_from_lds_vec = [&](float& out0, float& out1, float& out2, float& out3) {{
         const float* __restrict__ M_w = args.M_in + uw * static_cast<size_t>(args.s0_M);
         {{
             const int st = args.M_mulm_rowadr[r0];
             const int en = args.M_mulm_rowadr[r0 + 1];
             float acc = 0.0f;
+            #pragma clang loop unroll_count(4)
             for (int k = st; k < en; ++k) {{
                 const wp::uint64 ent = args.M_mulm_entry[k];
                 acc = fmaf(M_w[static_cast<int>(ent >> 32ull)], lds_vec[static_cast<int>(ent)], acc);
@@ -9789,21 +11019,36 @@ extern "C" __launch_bounds__(32, 8) __global__ void {kernel_name}(PersistentSolv
             const int st = args.M_mulm_rowadr[r1];
             const int en = args.M_mulm_rowadr[r1 + 1];
             float acc = 0.0f;
+            #pragma clang loop unroll_count(4)
             for (int k = st; k < en; ++k) {{
                 const wp::uint64 ent = args.M_mulm_entry[k];
                 acc = fmaf(M_w[static_cast<int>(ent >> 32ull)], lds_vec[static_cast<int>(ent)], acc);
             }}
             out1 = acc;
         }}
-        if (has2) {{
-            const int st = args.M_mulm_rowadr[r2];
-            const int en = args.M_mulm_rowadr[r2 + 1];
-            float acc = 0.0f;
-            for (int k = st; k < en; ++k) {{
-                const wp::uint64 ent = args.M_mulm_entry[k];
-                acc = fmaf(M_w[static_cast<int>(ent >> 32ull)], lds_vec[static_cast<int>(ent)], acc);
+        if constexpr (kNv > 64) {{
+            if (has2) {{
+                const int st = args.M_mulm_rowadr[r2];
+                const int en = args.M_mulm_rowadr[r2 + 1];
+                float acc = 0.0f;
+                for (int k = st; k < en; ++k) {{
+                    const wp::uint64 ent = args.M_mulm_entry[k];
+                    acc = fmaf(M_w[static_cast<int>(ent >> 32ull)], lds_vec[static_cast<int>(ent)], acc);
+                }}
+                out2 = acc;
             }}
-            out2 = acc;
+        }}
+        if constexpr (kNv > 96) {{
+            if (has3) {{
+                const int st = args.M_mulm_rowadr[r3];
+                const int en = args.M_mulm_rowadr[r3 + 1];
+                float acc = 0.0f;
+                for (int k = st; k < en; ++k) {{
+                    const wp::uint64 ent = args.M_mulm_entry[k];
+                    acc = fmaf(M_w[static_cast<int>(ent >> 32ull)], lds_vec[static_cast<int>(ent)], acc);
+                }}
+                out3 = acc;
+            }}
         }}
     }};
 
@@ -9817,19 +11062,27 @@ extern "C" __launch_bounds__(32, 8) __global__ void {kernel_name}(PersistentSolv
 
         {{
             const float* __restrict__ qacc_w = args.qacc + uw * static_cast<size_t>(args.s0_qacc);
-            lds_vec[r0] = qacc_w[r0];
-            if (has1) lds_vec[r1] = qacc_w[r1];
+            qa0 = qacc_w[r0];
+            lds_vec[r0] = qa0;
+            if (has1) {{ qa1 = qacc_w[r1]; lds_vec[r1] = qa1; }}
             if (has2) lds_vec[r2] = qacc_w[r2];
+            if (has3) lds_vec[r3] = qacc_w[r3];
             lds_jv[r0] = 0.0f;
             if (has1) lds_jv[r1] = 0.0f;
             if (has2) lds_jv[r2] = 0.0f;
+            if (has3) lds_jv[r3] = 0.0f;
         }}
         mw_wave_barrier();
 
-        float* __restrict__ H_w = args.H + uw * static_cast<size_t>(args.s0_H);
+        float* __restrict__ H_w = kLdsHL ? lds_H : (args.H + uw * static_cast<size_t>(args.s0_H));
         const size_t s1_H = static_cast<size_t>(args.s1_H);
         const int mat_n = args.h_shape1;
         if (!is_done) {{
+            if constexpr (kLdsHL) {{
+                for (int i = lane; i < kTriNv; i += 32) {{
+                    lds_H[i] = 0.0f;
+                }}
+            }} else {{
             const int ntiles = mat_n >> 4;
             if (((reinterpret_cast<unsigned long long>(H_w) & 15ull) == 0ull) && ((s1_H & 3u) == 0u)) {{
                 const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -9854,6 +11107,7 @@ extern "C" __launch_bounds__(32, 8) __global__ void {kernel_name}(PersistentSolv
                     }}
                 }}
             }}
+            }}
         }}
         h_nz_valid = true;
         wp::uint32 init_tile_nz = 0u;
@@ -9865,13 +11119,82 @@ extern "C" __launch_bounds__(32, 8) __global__ void {kernel_name}(PersistentSolv
             const float* __restrict__ J_w = args.efc_J + uw * static_cast<size_t>(args.s0_J);
             const float* __restrict__ D_w = args.efc_D + uw * static_cast<size_t>(args.s0_D);
             const float* __restrict__ fl_w = args.efc_frictionloss + uw * static_cast<size_t>(args.s0_floss);
+            if (use_rc) {{
+                #pragma unroll
+                for (int s = 0; s < kRcSlots; ++s) {{
+                    const int efcid = (s << 5) + lane;
+                    if (efcid < nefc) {{
+                        r_d[s] = D_w[efcid];
+                        r_fl[s] = (nf > 0 && efcid < ne + nf) ? fl_w[efcid] : 0.0f;
+                    }} else {{
+                        r_d[s] = 0.0f;
+                        r_fl[s] = 0.0f;
+                    }}
+                }}
+            }}
             const float* __restrict__ aref_w = args.efc_aref + uw * static_cast<size_t>(args.s0_aref);
             float* __restrict__ Jaref_w = args.Jaref + uw * static_cast<size_t>(args.s0_Jaref);
             float* __restrict__ force_w = args.efc_force + uw * static_cast<size_t>(args.s0_efc_force);
             wp::int32* __restrict__ state_w = args.efc_state + uw * static_cast<size_t>(args.s0_efc_state);
 
             for (int efcid = 0; efcid < nefc; ) {{
+                // 32-row-parallel fast path for consecutive rnnz == 1 rows (e.g. DOF friction/limits)
                 const int rnnz0 = rownnz_w[efcid];
+                if (rnnz0 == 1) {{
+                    const int chunk = (nefc - efcid < 32) ? (nefc - efcid) : 32;
+                    const int my_e32 = efcid + lane;
+                    const int my_r32 = (lane < chunk) ? rownnz_w[my_e32] : 1;
+                    const unsigned int non1_mask = static_cast<unsigned int>(__ballot(my_r32 != 1));
+                    const int lead1 = (non1_mask == 0u) ? chunk : (__ffs(non1_mask) - 1);
+                    if (lead1 >= 4 && (!use_rc || (efcid & 31) == 0)) {{
+                        if (lane < lead1) {{
+                            const int sid = rowadr_w[my_e32];
+                            const int c_v = colind_w[sid];
+                            const float j_v = J_w[sid];
+                            const float ja = j_v * lds_vec[c_v] - aref_w[my_e32];
+                            if (is_done) {{
+                                Jaref_w[my_e32] = ja;
+                            }} else {{
+                                const float d = D_w[my_e32];
+                                float f_val = 0.0f;
+                                int st = kStSat;
+                                if (my_e32 < ne) {{
+                                    f_val = -d * ja; st = kStQuad;
+                                }} else if (nf > 0 && my_e32 < ne + nf) {{
+                                    const float fl = fl_w[my_e32];
+                                    const float rf = mw_safe_div(fl, d);
+                                    if (ja <= -rf) {{ f_val = fl; st = kStLneg; }}
+                                    else if (ja >= rf) {{ f_val = -fl; st = kStLpos; }}
+                                    else {{ f_val = -d * ja; st = kStQuad; }}
+                                }} else {{
+                                    if (ja < 0.0f) {{ f_val = -d * ja; st = kStQuad; }}
+                                }}
+                                if (use_rc) {{
+                                    const int slot_s = efcid >> 5;
+                                    set_r_ja(slot_s, ja);
+                                    set_r_st(slot_s, st);
+                                }} else {{
+                                    Jaref_w[my_e32] = ja;
+                                    force_w[my_e32] = f_val;
+                                    state_w[my_e32] = st;
+                                }}
+                                if (f_val != 0.0f) {{
+                                    ::atomicAdd(&lds_jv[c_v], j_v * f_val);
+                                }}
+                                if (st == kStQuad && d != 0.0f) {{
+                                    const float prod = (d * j_v) * j_v;
+                                    if constexpr (kLdsHL) {{
+                                        ::atomicAdd(&H_w[lds64_tri_idx(c_v, c_v)], prod);
+                                    }} else {{
+                                        ::atomicAdd(&H_w[static_cast<size_t>(c_v) * s1_H + c_v], prod);
+                                    }}
+                                }}
+                            }}
+                        }}
+                        efcid += lead1;
+                        continue;
+                    }}
+                }}
                 const int rnnz1 = (efcid + 1 < nefc) ? rownnz_w[efcid + 1] : 99;
                 if (rnnz0 <= 16 && rnnz1 <= 16) {{
                     const int half = lane >> 4;
@@ -9917,12 +11240,12 @@ extern "C" __launch_bounds__(32, 8) __global__ void {kernel_name}(PersistentSolv
                         if (use_rc) {{
                             if ((efcid & 31) == lane) {{
                                 const int slot_s = efcid >> 5;
-                                r_ja[slot_s] = ja0_b;
+                                set_r_ja(slot_s, ja0_b);
                                 set_r_st(slot_s, st0_b);
                             }}
                             if (((efcid + 1) & 31) == lane) {{
                                 const int slot_s = (efcid + 1) >> 5;
-                                r_ja[slot_s] = ja1_b;
+                                set_r_ja(slot_s, ja1_b);
                                 set_r_st(slot_s, st1_b);
                             }}
                         }} else if (sub == 0) {{
@@ -10048,7 +11371,11 @@ extern "C" __launch_bounds__(32, 8) __global__ void {kernel_name}(PersistentSolv
                                     const int cb = colind_w[sb];
                                     const int r = (ca <= cb) ? ca : cb;
                                     const int c = (ca <= cb) ? cb : ca;
-                                    ::atomicAdd(&H_w[static_cast<size_t>(r) * s1_H + c], dja * J_w[sb]);
+                                    if constexpr (kLdsHL) {{
+                                        ::atomicAdd(&H_w[lds64_tri_idx(r, c)], dja * J_w[sb]);
+                                    }} else {{
+                                        ::atomicAdd(&H_w[static_cast<size_t>(r) * s1_H + c], dja * J_w[sb]);
+                                    }}
                                 }}
                             }}
                         }}
@@ -10065,17 +11392,23 @@ extern "C" __launch_bounds__(32, 8) __global__ void {kernel_name}(PersistentSolv
             {{
                 const int st = args.M_mulm_rowadr[r0];
                 const int en = args.M_mulm_rowadr[r0 + 1];
+                const int base_r0 = kLdsHL ? (r0 * kNv - ((r0 * (r0 - 1)) >> 1) - r0) : 0;
                 float acc = 0.0f;
+                #pragma clang loop unroll_count(4)
                 for (int k = st; k < en; ++k) {{
                     const wp::uint64 ent = args.M_mulm_entry[k];
                     const int col = static_cast<int>(ent);
                     const float mv = M_w[static_cast<int>(ent >> 32ull)];
                     acc = fmaf(mv, lds_vec[col], acc);
                     if (col >= r0) {{
-                        H_w[static_cast<size_t>(r0) * s1_H + col] += mv;
-                        const int tr = r0 >> 4;
-                        const int tc = col >> 4;
-                        if (tr < tc && mv != 0.0f) init_tile_nz |= (1u << mw_off_idx(tr, tc));
+                        if constexpr (kLdsHL) {{
+                            H_w[base_r0 + col] += mv;
+                        }} else {{
+                            H_w[static_cast<size_t>(r0) * s1_H + col] += mv;
+                            const int tr = r0 >> 4;
+                            const int tc = col >> 4;
+                            if (tr < tc && mv != 0.0f) init_tile_nz |= (1u << mw_off_idx(tr, tc));
+                        }}
                     }}
                 }}
                 ma0 = acc;
@@ -10083,38 +11416,66 @@ extern "C" __launch_bounds__(32, 8) __global__ void {kernel_name}(PersistentSolv
             if (has1) {{
                 const int st = args.M_mulm_rowadr[r1];
                 const int en = args.M_mulm_rowadr[r1 + 1];
+                const int base_r1 = kLdsHL ? (r1 * kNv - ((r1 * (r1 - 1)) >> 1) - r1) : 0;
                 float acc = 0.0f;
+                #pragma clang loop unroll_count(4)
                 for (int k = st; k < en; ++k) {{
                     const wp::uint64 ent = args.M_mulm_entry[k];
                     const int col = static_cast<int>(ent);
                     const float mv = M_w[static_cast<int>(ent >> 32ull)];
                     acc = fmaf(mv, lds_vec[col], acc);
                     if (col >= r1) {{
-                        H_w[static_cast<size_t>(r1) * s1_H + col] += mv;
-                        const int tr = r1 >> 4;
-                        const int tc = col >> 4;
-                        if (tr < tc && mv != 0.0f) init_tile_nz |= (1u << mw_off_idx(tr, tc));
+                        if constexpr (kLdsHL) {{
+                            H_w[base_r1 + col] += mv;
+                        }} else {{
+                            H_w[static_cast<size_t>(r1) * s1_H + col] += mv;
+                            const int tr = r1 >> 4;
+                            const int tc = col >> 4;
+                            if (tr < tc && mv != 0.0f) init_tile_nz |= (1u << mw_off_idx(tr, tc));
+                        }}
                     }}
                 }}
                 ma1 = acc;
             }}
-            if (has2) {{
-                const int st = args.M_mulm_rowadr[r2];
-                const int en = args.M_mulm_rowadr[r2 + 1];
-                float acc = 0.0f;
-                for (int k = st; k < en; ++k) {{
-                    const wp::uint64 ent = args.M_mulm_entry[k];
-                    const int col = static_cast<int>(ent);
-                    const float mv = M_w[static_cast<int>(ent >> 32ull)];
-                    acc = fmaf(mv, lds_vec[col], acc);
-                    if (col >= r2) {{
-                        H_w[static_cast<size_t>(r2) * s1_H + col] += mv;
-                        const int tr = r2 >> 4;
-                        const int tc = col >> 4;
-                        if (tr < tc && mv != 0.0f) init_tile_nz |= (1u << mw_off_idx(tr, tc));
+            if constexpr (kNv > 64) {{
+                if (has2) {{
+                    const int st = args.M_mulm_rowadr[r2];
+                    const int en = args.M_mulm_rowadr[r2 + 1];
+                    float acc = 0.0f;
+                    for (int k = st; k < en; ++k) {{
+                        const wp::uint64 ent = args.M_mulm_entry[k];
+                        const int col = static_cast<int>(ent);
+                        const float mv = M_w[static_cast<int>(ent >> 32ull)];
+                        acc = fmaf(mv, lds_vec[col], acc);
+                        if (col >= r2) {{
+                            H_w[static_cast<size_t>(r2) * s1_H + col] += mv;
+                            const int tr = r2 >> 4;
+                            const int tc = col >> 4;
+                            if (tr < tc && mv != 0.0f) init_tile_nz |= (1u << mw_off_idx(tr, tc));
+                        }}
                     }}
+                    ma2 = acc;
                 }}
-                ma2 = acc;
+            }}
+            if constexpr (kNv > 96) {{
+                if (has3) {{
+                    const int st = args.M_mulm_rowadr[r3];
+                    const int en = args.M_mulm_rowadr[r3 + 1];
+                    float acc = 0.0f;
+                    for (int k = st; k < en; ++k) {{
+                        const wp::uint64 ent = args.M_mulm_entry[k];
+                        const int col = static_cast<int>(ent);
+                        const float mv = M_w[static_cast<int>(ent >> 32ull)];
+                        acc = fmaf(mv, lds_vec[col], acc);
+                        if (col >= r3) {{
+                            H_w[static_cast<size_t>(r3) * s1_H + col] += mv;
+                            const int tr = r3 >> 4;
+                            const int tc = col >> 4;
+                            if (tr < tc && mv != 0.0f) init_tile_nz |= (1u << mw_off_idx(tr, tc));
+                        }}
+                    }}
+                    ma3 = acc;
+                }}
             }}
         }}
         {{
@@ -10124,14 +11485,33 @@ extern "C" __launch_bounds__(32, 8) __global__ void {kernel_name}(PersistentSolv
             const float qf0 = lds_jv[r0];
             const float qf1 = has1 ? lds_jv[r1] : 0.0f;
             const float qf2 = has2 ? lds_jv[r2] : 0.0f;
+            const float qf3 = has3 ? lds_jv[r3] : 0.0f;
             const float g0 = (ma0 - qs_w[r0]) - qf0;
             const float g1 = has1 ? ((ma1 - qs_w[r1]) - qf1) : 0.0f;
             const float g2 = has2 ? ((ma2 - qs_w[r2]) - qf2) : 0.0f;
-            qf_w[r0] = qf0; grad_w[r0] = g0;
-            if (has1) {{ qf_w[r1] = qf1; grad_w[r1] = g1; }}
-            if (has2) {{ qf_w[r2] = qf2; grad_w[r2] = g2; }}
-            if (r2 >= kNv && r2 < mat_n) grad_w[r2] = 0.0f;
-            grad_dot = mw_wave_sum_f32(g0 * g0 + g1 * g1 + g2 * g2);
+            const float g3 = has3 ? ((ma3 - qs_w[r3]) - qf3) : 0.0f;
+            if constexpr (kFuseInit && kNv <= 64) {{
+                qf0_reg = qf0;
+                qf1_reg = qf1;
+                qf_dirty = true;
+            }} else {{
+                qf_w[r0] = qf0;
+                if (has1) qf_w[r1] = qf1;
+                if (has2) qf_w[r2] = qf2;
+                if (has3) qf_w[r3] = qf3;
+            }}
+            if constexpr (kLdsHL || kRegRhs64) {{
+                cur_g0 = g0;
+                cur_g1 = g1;
+            }} else {{
+                grad_w[r0] = g0;
+                if (has1) grad_w[r1] = g1;
+                if (has2) grad_w[r2] = g2;
+                if (has3) grad_w[r3] = g3;
+                if (r2 >= kNv && r2 < mat_n) grad_w[r2] = 0.0f;
+                if (r3 >= kNv && r3 < mat_n) grad_w[r3] = 0.0f;
+            }}
+            grad_dot = mw_wave_sum_f32(g0 * g0 + g1 * g1 + g2 * g2 + g3 * g3);
         }}
         h_nz_mask = mw_wave_or_u32(init_tile_nz);
         if (lane == 0) {{
@@ -10167,18 +11547,32 @@ extern "C" __launch_bounds__(32, 8) __global__ void {kernel_name}(PersistentSolv
             lds_vec[r0] = s0;
             if (has1) {{ s1 = search_w[r1]; ma1 = Ma_w[r1]; mv1 = search_unchanged ? mv_w[r1] : 0.0f; lds_vec[r1] = s1; }}
             if (has2) {{ s2 = search_w[r2]; ma2 = Ma_w[r2]; mv2 = search_unchanged ? mv_w[r2] : 0.0f; lds_vec[r2] = s2; }}
+            if (has3) {{ s3 = search_w[r3]; ma3 = Ma_w[r3]; mv3 = search_unchanged ? mv_w[r3] : 0.0f; lds_vec[r3] = s3; }}
+            if constexpr (kLdsHL || kRegRhs64) {{
+                const float* __restrict__ grad_w = args.grad + uw * static_cast<size_t>(args.s0_grad);
+                cur_g0 = grad_w[r0];
+                cur_g1 = has1 ? grad_w[r1] : 0.0f;
+            }}
         }}
         if (use_rc) {{
             const float* __restrict__ Jaref_w = args.Jaref + uw * static_cast<size_t>(args.s0_Jaref);
             const float* __restrict__ jv_w = args.jv + uw * static_cast<size_t>(args.s0_jv);
             const wp::int32* __restrict__ state_w = args.efc_state + uw * static_cast<size_t>(args.s0_efc_state);
+            const float* __restrict__ D_w0 = args.efc_D + uw * static_cast<size_t>(args.s0_D);
+            const float* __restrict__ fl_w0 = args.efc_frictionloss + uw * static_cast<size_t>(args.s0_floss);
             #pragma unroll
             for (int s = 0; s < kRcSlots; ++s) {{
                 const int efcid = (s << 5) + lane;
                 if (efcid < nefc) {{
                     r_ja[s] = Jaref_w[efcid];
+                    r_d[s] = D_w0[efcid];
+                    r_fl[s] = (nf > 0 && efcid < ne + nf) ? fl_w0[efcid] : 0.0f;
                     set_r_st(s, state_w[efcid]);
-                    if (search_unchanged) lds_jv[efcid] = jv_w[efcid];
+                    if (search_unchanged) r_jv[s] = jv_w[efcid];
+                }} else {{
+                    r_d[s] = 0.0f;
+                    r_fl[s] = 0.0f;
+                    r_jv[s] = 0.0f;
                 }}
             }}
         }}
@@ -10205,16 +11599,121 @@ extern "C" __launch_bounds__(32, 8) __global__ void {kernel_name}(PersistentSolv
         if (!init_pass) {{
         // Stage 1 + 2a: mv = M @ search and jv = J @ search
         if (need_mul_m) {{
-            mul_m_from_lds_vec(mv0, mv1, mv2);
+            mul_m_from_lds_vec(mv0, mv1, mv2, mv3);
             const wp::int32* __restrict__ rownnz_w = args.efc_J_rownnz + uw * static_cast<size_t>(args.s0_rownnz);
             const wp::int32* __restrict__ rowadr_w = args.efc_J_rowadr + uw * static_cast<size_t>(args.s0_rowadr);
             const wp::int32* __restrict__ colind_w = args.efc_J_colind + uw * static_cast<size_t>(args.s0_colind);
             const float* __restrict__ J_w = args.efc_J + uw * static_cast<size_t>(args.s0_J);
             float* __restrict__ jv_w = args.jv + uw * static_cast<size_t>(args.s0_jv);
             for (int efcid = 0; efcid < nefc; ) {{
-                const int rnnz0 = rownnz_w[efcid];
-                const int rnnz1 = (efcid + 1 < nefc) ? rownnz_w[efcid + 1] : 99;
-                if (rnnz0 <= 16 && rnnz1 <= 16) {{
+                const int chunk = (nefc - efcid < 32) ? (nefc - efcid) : 32;
+                const int my_e32 = efcid + lane;
+                const int my_r32 = (lane < chunk) ? rownnz_w[my_e32] : 0;
+                const int my_a32 = (lane < chunk) ? rowadr_w[my_e32] : 0;
+                const unsigned int non1_mask = static_cast<unsigned int>(__ballot(lane < chunk && my_r32 != 1));
+                const int lead1 = (non1_mask == 0u) ? chunk : (__ffs(non1_mask) - 1);
+                if (lead1 >= 4) {{
+                    if (lane < lead1) {{
+                        const float dp = J_w[my_a32] * lds_vec[colind_w[my_a32]];
+                        if (use_rc) lds_jv[my_e32] = dp;
+                        else if constexpr (!kAlwaysRc) jv_w[my_e32] = dp;
+                    }}
+                    efcid += lead1;
+                    continue;
+                }}
+                if (__ballot(my_r32 > 16) == 0ULL) {{
+                    const int half = lane >> 4;
+                    const int sub = lane & 15;
+                    int i = 0;
+                    for (; i + 3 < chunk; i += 4) {{
+                        const int n0 = __builtin_amdgcn_readlane(my_r32, i);
+                        const int n1 = __builtin_amdgcn_readlane(my_r32, i + 1);
+                        const int a0 = __builtin_amdgcn_readlane(my_a32, i);
+                        const int a1 = __builtin_amdgcn_readlane(my_a32, i + 1);
+                        const int n2 = __builtin_amdgcn_readlane(my_r32, i + 2);
+                        const int n3 = __builtin_amdgcn_readlane(my_r32, i + 3);
+                        const int a2 = __builtin_amdgcn_readlane(my_a32, i + 2);
+                        const int a3 = __builtin_amdgcn_readlane(my_a32, i + 3);
+                        const int my_nA = half ? n1 : n0;
+                        const int my_aA = half ? a1 : a0;
+                        const int my_nB = half ? n3 : n2;
+                        const int my_aB = half ? a3 : a2;
+                        int cA = 0, cB = 0;
+                        float jA = 0.0f, jB = 0.0f;
+                        if (sub < my_nA) {{
+                            const int sid = my_aA + sub;
+                            cA = colind_w[sid];
+                            jA = J_w[sid];
+                        }}
+                        if (sub < my_nB) {{
+                            const int sid = my_aB + sub;
+                            cB = colind_w[sid];
+                            jB = J_w[sid];
+                        }}
+                        float dpA = (sub < my_nA) ? (jA * lds_vec[cA]) : 0.0f;
+                        float dpB = (sub < my_nB) ? (jB * lds_vec[cB]) : 0.0f;
+                        dpA += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, dpA), 0xb1, 0xf, 0xf, true));
+                        dpB += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, dpB), 0xb1, 0xf, 0xf, true));
+                        dpA += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, dpA), 0x4e, 0xf, 0xf, true));
+                        dpB += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, dpB), 0x4e, 0xf, 0xf, true));
+                        dpA += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, dpA), 0x164, 0xf, 0xf, true));
+                        dpB += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, dpB), 0x164, 0xf, 0xf, true));
+                        dpA += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, dpA), 0x168, 0xf, 0xf, true));
+                        dpB += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, dpB), 0x168, 0xf, 0xf, true));
+                        if (sub == 0) {{
+                            const int eA = efcid + i + half;
+                            const int eB = efcid + i + 2 + half;
+                            if (use_rc) {{ lds_jv[eA] = dpA; lds_jv[eB] = dpB; }}
+                            else if constexpr (!kAlwaysRc) {{ jv_w[eA] = dpA; jv_w[eB] = dpB; }}
+                        }}
+                    }}
+                    for (; i < chunk; i += 2) {{
+                        const int n0 = __builtin_amdgcn_readlane(my_r32, i);
+                        const int n1 = (i + 1 < chunk) ? __builtin_amdgcn_readlane(my_r32, i + 1) : 0;
+                        const int a0 = __builtin_amdgcn_readlane(my_a32, i);
+                        const int a1 = (i + 1 < chunk) ? __builtin_amdgcn_readlane(my_a32, i + 1) : 0;
+                        const int my_n = half ? n1 : n0;
+                        const int my_a = half ? a1 : a0;
+                        float dp = 0.0f;
+                        if (sub < my_n) {{
+                            const int sid = my_a + sub;
+                            dp = J_w[sid] * lds_vec[colind_w[sid]];
+                        }}
+                        dp += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, dp), 0xb1, 0xf, 0xf, true));
+                        dp += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, dp), 0x4e, 0xf, 0xf, true));
+                        dp += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, dp), 0x164, 0xf, 0xf, true));
+                        dp += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, dp), 0x168, 0xf, 0xf, true));
+                        if (sub == 0 && (i + half) < chunk) {{
+                            const int my_efc = efcid + i + half;
+                            if (use_rc) lds_jv[my_efc] = dp;
+                            else if constexpr (!kAlwaysRc) jv_w[my_efc] = dp;
+                        }}
+                    }}
+                    efcid += chunk;
+                    continue;
+                }}
+                const int rnnz0 = __builtin_amdgcn_readlane(my_r32, 0);
+                const int rnnz1 = (chunk > 1) ? __builtin_amdgcn_readlane(my_r32, 1) : 99;
+                if (efcid + 3 < nefc && rnnz0 <= 8 && rnnz1 <= 8 && rownnz_w[efcid + 2] <= 8 && rownnz_w[efcid + 3] <= 8) {{
+                    const int qtr = lane >> 3;
+                    const int sub = lane & 7;
+                    const int my_efc = efcid + qtr;
+                    const int rnnz = rownnz_w[my_efc];
+                    const int radr = rowadr_w[my_efc];
+                    float dp = 0.0f;
+                    if (sub < rnnz) {{
+                        const int sid = radr + sub;
+                        dp = J_w[sid] * lds_vec[colind_w[sid]];
+                    }}
+                    dp += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, dp), 0xb1, 0xf, 0xf, true));
+                    dp += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, dp), 0x4e, 0xf, 0xf, true));
+                    dp += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, dp), 0x164, 0xf, 0xf, true));
+                    if (sub == 0) {{
+                        if (use_rc) lds_jv[my_efc] = dp;
+                        else if constexpr (!kAlwaysRc) jv_w[my_efc] = dp;
+                    }}
+                    efcid += 4;
+                }} else if (rnnz0 <= 16 && rnnz1 <= 16) {{
                     const int half = lane >> 4;
                     const int sub = lane & 15;
                     const int my_efc = efcid + half;
@@ -10251,6 +11750,13 @@ extern "C" __launch_bounds__(32, 8) __global__ void {kernel_name}(PersistentSolv
             }}
             jv_dirty = true;
             mw_wave_barrier();
+            if (use_rc) {{
+                #pragma unroll
+                for (int s = 0; s < kRcSlots; ++s) {{
+                    const int efcid = (s << 5) + lane;
+                    r_jv[s] = (efcid < nefc) ? lds_jv[efcid] : 0.0f;
+                }}
+            }}
         }}
 
         // Stage 2b: Pyramidal iterative linesearch
@@ -10260,8 +11766,8 @@ extern "C" __launch_bounds__(32, 8) __global__ void {kernel_name}(PersistentSolv
         float lg0, lg1;
         {{
             const float* __restrict__ qs_w = args.qfrc_smooth + uw * static_cast<size_t>(args.s0_qfrc_smooth);
-            lg0 = s0 * (ma0 - qs_w[r0]) + (has1 ? s1 * (ma1 - qs_w[r1]) : 0.0f) + (has2 ? s2 * (ma2 - qs_w[r2]) : 0.0f);
-            lg1 = 0.5f * (s0 * mv0 + (has1 ? s1 * mv1 : 0.0f) + (has2 ? s2 * mv2 : 0.0f));
+            lg0 = s0 * (ma0 - qs0) + (has1 ? s1 * (ma1 - qs1) : 0.0f) + (has2 ? s2 * (ma2 - qs_w[r2]) : 0.0f) + (has3 ? s3 * (ma3 - qs_w[r3]) : 0.0f);
+            lg1 = 0.5f * (s0 * mv0 + (has1 ? s1 * mv1 : 0.0f) + (has2 ? s2 * mv2 : 0.0f) + (has3 ? s3 * mv3 : 0.0f));
         }}
 
         Vec3f local_p0(0.0f, 0.0f, 0.0f);
@@ -10270,15 +11776,15 @@ extern "C" __launch_bounds__(32, 8) __global__ void {kernel_name}(PersistentSolv
             for (int s = 0; s < kRcSlots; ++s) {{
                 const int efcid = (s << 5) + lane;
                 if (efcid >= nefc) break;
-                const float d_v = D_w[efcid];
+                const float d_v = r_d[s];
                 const float ja_v = r_ja[s];
-                const float jv_v = lds_jv[efcid];
+                const float jv_v = r_jv[s];
                 if (efcid < ne) {{
                     const float jvD = jv_v * d_v;
                     lg0 = fmaf(jvD, ja_v, lg0);
                     lg1 = fmaf(0.5f * jv_v, jvD, lg1);
                 }} else {{
-                    const float fl = (nf > 0 && efcid < ne + nf) ? fl_w[efcid] : 0.0f;
+                    const float fl = r_fl[s];
                     local_p0 += mw_eval_efc_alpha0(efcid, ne, nf, d_v, fl, ja_v, jv_v);
                 }}
             }}
@@ -10325,10 +11831,10 @@ extern "C" __launch_bounds__(32, 8) __global__ void {kernel_name}(PersistentSolv
                     const int efcid = (s << 5) + lane;
                     if (efcid >= nefc) break;
                     if (efcid < ne) continue;
-                    const float d_v = D_w[efcid];
+                    const float d_v = r_d[s];
                     const float ja_v = r_ja[s];
-                    const float jv_v = lds_jv[efcid];
-                    const float fl = (nf > 0 && efcid < ne + nf) ? fl_w[efcid] : 0.0f;
+                    const float jv_v = r_jv[s];
+                    const float fl = r_fl[s];
                     local_lo += mw_eval_efc_1alpha(efcid, lo_alpha_in, ne, nf, d_v, fl, ja_v, jv_v);
                 }}
             }} else {{
@@ -10371,10 +11877,10 @@ extern "C" __launch_bounds__(32, 8) __global__ void {kernel_name}(PersistentSolv
                         const int efcid = (s << 5) + lane;
                         if (efcid >= nefc) break;
                         if (efcid < ne) continue;
-                        const float d_v = D_w[efcid];
+                        const float d_v = r_d[s];
                         const float ja_v = r_ja[s];
-                        const float jv_v = lds_jv[efcid];
-                        const float fl = (nf > 0 && efcid < ne + nf) ? fl_w[efcid] : 0.0f;
+                        const float jv_v = r_jv[s];
+                        const float fl = r_fl[s];
                         mw_eval_efc_3alphas(
                             efcid, lo_next_alpha, hi_next_alpha, mid_alpha, ne, nf,
                             d_v, fl, ja_v, jv_v, loc_lo, loc_hi, loc_mid);
@@ -10447,15 +11953,20 @@ extern "C" __launch_bounds__(32, 8) __global__ void {kernel_name}(PersistentSolv
             }}
         }}
 
-        {{
+        if constexpr (kFuseInit && kNv <= 64) {{
+            qa0 = fmaf(alpha, s0, qa0);
+            if (has1) qa1 = fmaf(alpha, s1, qa1);
+        }} else {{
             float* __restrict__ qacc_w = args.qacc + uw * static_cast<size_t>(args.s0_qacc);
             qacc_w[r0] += alpha * s0;
             if (has1) qacc_w[r1] += alpha * s1;
             if (has2) qacc_w[r2] += alpha * s2;
+            if (has3) qacc_w[r3] += alpha * s3;
         }}
         ma0 = fmaf(alpha, mv0, ma0);
         ma1 = fmaf(alpha, mv1, ma1);
         ma2 = fmaf(alpha, mv2, ma2);
+        ma3 = fmaf(alpha, mv3, ma3);
 
         ls_exhausted = (fabsf(alpha) < noise_floor);
         if (!ls_converged && lane == 0) {{
@@ -10478,9 +11989,9 @@ extern "C" __launch_bounds__(32, 8) __global__ void {kernel_name}(PersistentSolv
                     float ja_v, d_v;
                     int old_st;
                     if (use_rc) {{
-                        ja_v = fmaf(alpha, lds_jv[efcid], r_ja[s]);
+                        ja_v = fmaf(alpha, r_jv[s], r_ja[s]);
                         r_ja[s] = ja_v;
-                        d_v = D_w[efcid];
+                        d_v = r_d[s];
                         old_st = get_r_st(s);
                     }} else {{
                         ja_v = fmaf(alpha, jv_w[efcid], Jaref_w[efcid]);
@@ -10488,18 +11999,19 @@ extern "C" __launch_bounds__(32, 8) __global__ void {kernel_name}(PersistentSolv
                         d_v = D_w[efcid];
                         old_st = state_w[efcid];
                     }}
+                    float fl_loc = 0.0f;
                     if (efcid < ne) {{
                         st = kStQuad;
                     }} else if (nf > 0 && efcid < ne + nf) {{
-                        const float fl = fl_w[efcid];
-                        const float rf = mw_safe_div(fl, d_v);
+                        fl_loc = use_rc ? r_fl[s] : fl_w[efcid];
+                        const float rf = mw_safe_div(fl_loc, d_v);
                         if (ja_v <= -rf) st = kStLneg;
                         else if (ja_v >= rf) st = kStLpos;
                         else st = kStQuad;
                     }} else {{
                         if (ja_v < 0.0f) st = kStQuad;
                     }}
-                    const float f_val = mw_compute_force(fl_w, efcid, st, d_v, ja_v);
+                    const float f_val = (st == kStQuad) ? (-d_v * ja_v) : ((st == kStSat) ? 0.0f : ((st == kStLneg) ? fl_loc : -fl_loc));
                     if (use_rc) {{
                         set_r_st(s, st);
                         lds_force[efcid] = f_val;
@@ -10537,6 +12049,7 @@ extern "C" __launch_bounds__(32, 8) __global__ void {kernel_name}(PersistentSolv
             lds_vec[r0] = 0.0f;
             if (has1) lds_vec[r1] = 0.0f;
             if (has2) lds_vec[r2] = 0.0f;
+            if (has3) lds_vec[r3] = 0.0f;
             mw_wave_barrier();
 
             {{
@@ -10548,9 +12061,57 @@ extern "C" __launch_bounds__(32, 8) __global__ void {kernel_name}(PersistentSolv
                 const wp::int32* __restrict__ state_w = args.efc_state + uw * static_cast<size_t>(args.s0_efc_state);
 
                 for (int efcid = 0; efcid < nefc; ) {{
+                    const int chunk = (nefc - efcid < 32) ? (nefc - efcid) : 32;
+                    const int my_e32 = efcid + lane;
+                    const float my_f32 = (lane < chunk) ? (use_rc ? lds_force[my_e32] : force_w[my_e32]) : 0.0f;
+                    unsigned int nz_f = static_cast<unsigned int>(__ballot(my_f32 != 0.0f));
+                    if (nz_f == 0u) {{
+                        efcid += chunk;
+                        continue;
+                    }}
+                    const int my_r32 = (lane < chunk) ? rownnz_w[my_e32] : 0;
+                    const int my_a32 = (lane < chunk) ? rowadr_w[my_e32] : 0;
+                    const unsigned int non1_mask = static_cast<unsigned int>(__ballot(lane < chunk && my_r32 != 1));
+                    const int lead1 = (non1_mask == 0u) ? chunk : (__ffs(non1_mask) - 1);
+                    if (lead1 >= 4) {{
+                        if (lane < lead1 && my_f32 != 0.0f) {{
+                            ::atomicAdd(&lds_vec[colind_w[my_a32]], J_w[my_a32] * my_f32);
+                        }}
+                        efcid += lead1;
+                        continue;
+                    }}
+                    if (__ballot((my_f32 != 0.0f) && (my_r32 > 16)) == 0ULL) {{
+                        const int half = lane >> 4;
+                        const int sub = lane & 15;
+                        while (nz_f != 0u) {{
+                            const int i0 = __ffs(nz_f) - 1;
+                            nz_f &= (nz_f - 1u);
+                            const int n0 = __builtin_amdgcn_readlane(my_r32, i0);
+                            const int a0 = __builtin_amdgcn_readlane(my_a32, i0);
+                            const float f0_b = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, my_f32), i0));
+                            int n1 = 0, a1 = 0;
+                            float f1_b = 0.0f;
+                            if (nz_f != 0u) {{
+                                const int i1 = __ffs(nz_f) - 1;
+                                nz_f &= (nz_f - 1u);
+                                n1 = __builtin_amdgcn_readlane(my_r32, i1);
+                                a1 = __builtin_amdgcn_readlane(my_a32, i1);
+                                f1_b = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, my_f32), i1));
+                            }}
+                            const int my_n = half ? n1 : n0;
+                            const int my_a = half ? a1 : a0;
+                            const float my_f = half ? f1_b : f0_b;
+                            if (sub < my_n) {{
+                                const int sid = my_a + sub;
+                                ::atomicAdd(&lds_vec[colind_w[sid]], J_w[sid] * my_f);
+                            }}
+                        }}
+                        efcid += chunk;
+                        continue;
+                    }}
                     const float f0 = use_rc ? lds_force[efcid] : force_w[efcid];
                     if (f0 == 0.0f) {{ ++efcid; continue; }}
-                    const int rnnz0 = rownnz_w[efcid];
+                    const int rnnz0 = __builtin_amdgcn_readlane(my_r32, 0);
                     if (efcid + 1 < nefc && rnnz0 <= 16) {{
                         const float f1 = use_rc ? lds_force[efcid + 1] : force_w[efcid + 1];
                         const int rnnz1 = (f1 != 0.0f) ? rownnz_w[efcid + 1] : 99;
@@ -10584,12 +12145,54 @@ extern "C" __launch_bounds__(32, 8) __global__ void {kernel_name}(PersistentSolv
                 }}
                 mw_wave_barrier();
 
+                // Compute qfrc_constraint + grad + grad_dot BEFORE Stage 4 so conv_pre_s4 can skip h_incremental too!
+                {{
+                    const float* __restrict__ qs_w = args.qfrc_smooth + uw * static_cast<size_t>(args.s0_qfrc_smooth);
+                    float* __restrict__ qf_w = args.qfrc_constraint + uw * static_cast<size_t>(args.s0_qfrc_constraint);
+                    float* __restrict__ grad_w = args.grad + uw * static_cast<size_t>(args.s0_grad);
+                    const float qf0 = lds_vec[r0];
+                    const float qf1 = has1 ? lds_vec[r1] : 0.0f;
+                    const float qf2 = has2 ? lds_vec[r2] : 0.0f;
+                    const float qf3 = has3 ? lds_vec[r3] : 0.0f;
+                    const float g0 = (ma0 - qs0) - qf0;
+                    const float g1 = has1 ? ((ma1 - qs1) - qf1) : 0.0f;
+                    const float g2 = has2 ? ((ma2 - qs_w[r2]) - qf2) : 0.0f;
+                    const float g3 = has3 ? ((ma3 - qs_w[r3]) - qf3) : 0.0f;
+                    if constexpr (kFuseInit && kNv <= 64) {{
+                        qf0_reg = qf0;
+                        qf1_reg = qf1;
+                        qf_dirty = true;
+                    }} else {{
+                        qf_w[r0] = qf0;
+                        if (has1) qf_w[r1] = qf1;
+                        if (has2) qf_w[r2] = qf2;
+                        if (has3) qf_w[r3] = qf3;
+                    }}
+                    if constexpr (kLdsHL || kRegRhs64) {{
+                        cur_g0 = g0;
+                        cur_g1 = g1;
+                    }} else {{
+                        grad_w[r0] = g0;
+                        if (has1) grad_w[r1] = g1;
+                        if (has2) grad_w[r2] = g2;
+                        if (has3) grad_w[r3] = g3;
+                        if (r2 >= kNv && r2 < args.h_shape1) grad_w[r2] = 0.0f;
+                        if (r3 >= kNv && r3 < args.h_shape1) grad_w[r3] = 0.0f;
+                    }}
+                    grad_dot = mw_wave_sum_f32(g0 * g0 + g1 * g1 + g2 * g2 + g3 * g3);
+                }}
+
                 // Stage 4: h_incremental into upper triangle of H_w (only qcnt rows!) + dirty-row sideband
-                if (qcnt > 0) {{
-                    float* __restrict__ H_w = args.H + uw * static_cast<size_t>(args.s0_H);
+                const bool skip_s4 = kLdsHL && (!init_pass) && (
+                    (niter + 1 >= args.opt_iterations)
+                    || (alpha == 0.0f)
+                    || (scale * imp > 0.0f && scale * imp < tol)
+                    || (scale * sqrtf(grad_dot) < tol));
+                if (qcnt > 0 && !skip_s4) {{
+                    float* __restrict__ H_w = kLdsHL ? lds_H : (args.H + uw * static_cast<size_t>(args.s0_H));
                     const size_t s1_H = static_cast<size_t>(args.s1_H);
                     const wp::int32* __restrict__ qids_w = args.quad_changed_ids + uw * static_cast<size_t>(args.s0_qids);
-                    wp::uint32 d0 = 0u, d1 = 0u, d2 = 0u;
+                    wp::uint32 d0 = 0u, d1 = 0u, d2 = 0u, d3 = 0u;
                     wp::uint32 inc_tile_nz = 0u;
                     for (int qidx = 0; qidx < qcnt; ++qidx) {{
                         int efcid;
@@ -10606,21 +12209,45 @@ extern "C" __launch_bounds__(32, 8) __global__ void {kernel_name}(PersistentSolv
                         if (d == 0.0f) continue;
                         const int rnnz = rownnz_w[efcid];
                         const int radr = rowadr_w[efcid];
-                        if (rnnz <= 32) {{
+                        if (rnnz == 1) {{
+                            if (lane == 0) {{
+                                const int c0 = colind_w[radr];
+                                const float j0 = J_w[radr];
+                                const float prod = (d * j0) * j0;
+                                if constexpr (kLdsHL) {{
+                                    H_w[lds64_tri_idx(c0, c0)] += prod;
+                                }} else {{
+                                    H_w[static_cast<size_t>(c0) * s1_H + c0] += prod;
+                                    if constexpr (kNv > 96) {{
+                                        if (static_cast<unsigned int>(c0) < 128) d0 |= 1u << (c0 >> 4);
+                                    }} else {{
+                                        if (c0 < 32) d0 |= (1u << c0);
+                                        else if (c0 < 64) d1 |= (1u << (c0 - 32));
+                                        else if (c0 < 96) d2 |= (1u << (c0 - 64));
+                                        else if (c0 < 128) d3 |= (1u << (c0 - 96));
+                                    }}
+                                }}
+                            }}
+                        }} else if (rnnz <= 32) {{
                             int c_lane = 0;
                             float j_lane = 0.0f;
                             if (lane < rnnz) {{
                                 const int sid = radr + lane;
                                 c_lane = colind_w[sid];
                                 j_lane = J_w[sid];
-                                if (c_lane < 32) d0 |= (1u << c_lane);
-                                else if (c_lane < 64) d1 |= (1u << (c_lane - 32));
-                                else if (c_lane < 96) d2 |= (1u << (c_lane - 64));
+                                if constexpr (kNv > 96) {{
+                                    if (static_cast<unsigned int>(c_lane) < 128) d0 |= 1u << (c_lane >> 4);
+                                }} else {{
+                                    if (c_lane < 32) d0 |= (1u << c_lane);
+                                    else if (c_lane < 64) d1 |= (1u << (c_lane - 32));
+                                    else if (c_lane < 96) d2 |= (1u << (c_lane - 64));
+                                    else if (c_lane < 128) d3 |= (1u << (c_lane - 96));
+                                }}
                             }}
                             mw_accum_outer_upper(H_w, s1_H, lane, rnnz, c_lane, j_lane, d, inc_tile_nz);
                         }} else {{
                             h_nz_valid = false;
-                            d0 = 0xffffffffu; d1 = 0xffffffffu; d2 = 0xffffffffu;
+                            d0 = 0xffffffffu; d1 = 0xffffffffu; d2 = 0xffffffffu; d3 = 0xffffffffu;
                             for (int a = 0; a < rnnz; ++a) {{
                                 const int sa = radr + a;
                                 const int ca = colind_w[sa];
@@ -10631,47 +12258,44 @@ extern "C" __launch_bounds__(32, 8) __global__ void {kernel_name}(PersistentSolv
                                     const int cb = colind_w[sb];
                                     const int r = (ca <= cb) ? ca : cb;
                                     const int c = (ca <= cb) ? cb : ca;
-                                    ::atomicAdd(&H_w[static_cast<size_t>(r) * s1_H + c], dja * J_w[sb]);
+                                    if constexpr (kLdsHL) {{
+                                        ::atomicAdd(&H_w[lds64_tri_idx(r, c)], dja * J_w[sb]);
+                                    }} else {{
+                                        ::atomicAdd(&H_w[static_cast<size_t>(r) * s1_H + c], dja * J_w[sb]);
+                                    }}
                                 }}
                             }}
                         }}
                     }}
-                    d0 = mw_wave_or_u32(d0);
-                    d1 = mw_wave_or_u32(d1);
-                    d2 = mw_wave_or_u32(d2);
-                    h_nz_mask |= mw_wave_or_u32(inc_tile_nz);
-                    if (lane == 0) {{
-                        const wp::uint32 hnz_w = h_nz_valid ? (h_nz_mask | (1u << 15)) : 0u;
-                        lds_sb[4] = hnz_w;
-                        if (lds_sb[0] & (1u << 29)) {{
-                            lds_sb[0] |= (1u << 30);
-                            lds_sb[1] = d0;
-                            lds_sb[2] = d1;
-                            lds_sb[3] = d2;
-                        }} else {{
-                            lds_sb[1] = hnz_w;
-                            lds_sb[2] = 0u;
-                            lds_sb[3] = 0u;
+                    if constexpr (!kLdsHL) {{
+                        d0 = mw_wave_or_u32(d0);
+                        if constexpr (kNv <= 96) {{
+                            d1 = mw_wave_or_u32(d1);
+                            if constexpr (kNv > 64) d2 = mw_wave_or_u32(d2);
+                        }}
+                        if constexpr (kUseDirectBchol) {{
+                            cur_d0 = d0;
+                            if constexpr (kNv <= 96) cur_d1 = d1;
+                        }}
+                        h_nz_mask |= mw_wave_or_u32(inc_tile_nz);
+                        if constexpr (!kUseDirectBchol) {{
+                            if (lane == 0) {{
+                                const wp::uint32 hnz_w = h_nz_valid ? (h_nz_mask | (1u << 15)) : 0u;
+                                lds_sb[4] = hnz_w;
+                                if (lds_sb[0] & (1u << 29)) {{
+                                    lds_sb[0] |= (1u << 30);
+                                    lds_sb[1] = d0;
+                                    lds_sb[2] = d1;
+                                    lds_sb[3] = d2;
+                                }} else {{
+                                    lds_sb[1] = hnz_w;
+                                    lds_sb[2] = 0u;
+                                    lds_sb[3] = 0u;
+                                }}
+                            }}
                         }}
                     }}
                 }}
-            }}
-
-            {{
-                const float* __restrict__ qs_w = args.qfrc_smooth + uw * static_cast<size_t>(args.s0_qfrc_smooth);
-                float* __restrict__ qf_w = args.qfrc_constraint + uw * static_cast<size_t>(args.s0_qfrc_constraint);
-                float* __restrict__ grad_w = args.grad + uw * static_cast<size_t>(args.s0_grad);
-                const float qf0 = lds_vec[r0];
-                const float qf1 = has1 ? lds_vec[r1] : 0.0f;
-                const float qf2 = has2 ? lds_vec[r2] : 0.0f;
-                const float g0 = (ma0 - qs_w[r0]) - qf0;
-                const float g1 = has1 ? ((ma1 - qs_w[r1]) - qf1) : 0.0f;
-                const float g2 = has2 ? ((ma2 - qs_w[r2]) - qf2) : 0.0f;
-                qf_w[r0] = qf0; grad_w[r0] = g0;
-                if (has1) {{ qf_w[r1] = qf1; grad_w[r1] = g1; }}
-                if (has2) {{ qf_w[r2] = qf2; grad_w[r2] = g2; }}
-                if (r2 >= kNv && r2 < args.h_shape1) grad_w[r2] = 0.0f;
-                grad_dot = mw_wave_sum_f32(g0 * g0 + g1 * g1 + g2 * g2);
             }}
             mw_wave_barrier();
         }}
@@ -10680,26 +12304,60 @@ extern "C" __launch_bounds__(32, 8) __global__ void {kernel_name}(PersistentSolv
             qcnt = 1;
         }}
 
-        if (!search_unchanged) {{
-            {{
+        const bool conv_pre_s5 = (!init_pass) && (
+            (niter + 1 >= args.opt_iterations)
+            || (alpha == 0.0f)
+            || (scale * imp > 0.0f && scale * imp < tol)
+            || (scale * sqrtf(grad_dot) < tol));
+        if (!search_unchanged && !conv_pre_s5) {{
+            if constexpr (kLdsRegChol) {{
+                const wp::vec_t<4, float> sums = lds56_reg_chol_solve(
+                    lds_H, cur_g0, cur_g1, lane);
+                search_dot = sums[0];
+                ndec = sums[1];
+                s0 = sums[2];
+                s1 = sums[3];
+            }} else if constexpr (kLdsHL) {{
+                const wp::vec_t<2, float> sums = lds64_chol_factorize_solve(
+                    lds_H, lds_L, lds_inv_d, cur_g0, cur_g1, s0, s1, lane, (qcnt > 0));
+                search_dot = sums[0];
+                ndec = sums[1];
+            }} else {{
                 float* __restrict__ H_w = args.H + uw * static_cast<size_t>(args.s0_H);
                 float* __restrict__ U_w = args.Hfactor + uw * static_cast<size_t>(args.s0_Hfactor);
                 float* __restrict__ grad_w = args.grad + uw * static_cast<size_t>(args.s0_grad);
                 float* __restrict__ search_w = args.search + uw * static_cast<size_t>(args.s0_search);
                 wp::vec_t<2, float> sums;
-                if (qcnt > 0) {{
-                    sums = mw_bchol_mode1(
-                        H_w, U_w, grad_w, search_w, lds_sb, args.h_shape1, args.h_shape2, args.s1_H, args.s1_Hfactor);
+                if constexpr (kUseDirectBchol) {{
+                    if (qcnt > 0) {{
+                        sums = mw_bchol128_factorize_solve(
+                            H_w, U_w, grad_w, search_w, args.h_shape1, args.s1_H, args.s1_Hfactor,
+                            h_nz_mask, h_nz_valid, u128_nz_mask, u128_valid, cur_d0, cur_d1, cur_d2, cur_d3,
+                            cur_g0, cur_g1, s0, s1);
+                    }} else {{
+                        sums = mw_bchol128_solve(
+                            U_w, grad_w, search_w, args.h_shape1, args.s1_Hfactor,
+                            u128_valid ? u128_nz_mask : 0x0fffffffu,
+                            cur_g0, cur_g1, s0, s1);
+                    }}
                 }} else {{
-                    const wp::uint32 knz = (lds_sb[0] & (1u << 29)) ? (lds_sb[0] & 0x7fffu) : 0x7fffu;
-                    sums = mw_bchol_mode2(
-                        U_w, grad_w, search_w, args.h_shape1, args.h_shape2, args.s1_Hfactor, knz);
+                    if (qcnt > 0) {{
+                        sums = mw_bchol_mode1(
+                            H_w, U_w, grad_w, search_w, lds_sb, args.h_shape1, args.h_shape2, args.s1_H, args.s1_Hfactor);
+                    }} else {{
+                        const wp::uint32 knz = (lds_sb[0] & (1u << 29)) ? (lds_sb[0] & 0x7fffu) : 0x7fffu;
+                        sums = mw_bchol_mode2(
+                            U_w, grad_w, search_w, args.h_shape1, args.h_shape2, args.s1_Hfactor, knz);
+                    }}
                 }}
                 search_dot = sums[0];
                 ndec = sums[1];
-                s0 = search_w[r0];
-                s1 = has1 ? search_w[r1] : 0.0f;
-                s2 = has2 ? search_w[r2] : 0.0f;
+                if constexpr (!kRegRhs64) {{
+                    s0 = search_w[r0];
+                    s1 = has1 ? search_w[r1] : 0.0f;
+                    if constexpr (kNv > 64) s2 = has2 ? search_w[r2] : 0.0f;
+                    if constexpr (kNv > 96) s3 = has3 ? search_w[r3] : 0.0f;
+                }}
             }}
             need_mul_m = true;
         }}
@@ -10718,11 +12376,28 @@ extern "C" __launch_bounds__(32, 8) __global__ void {kernel_name}(PersistentSolv
             || (model_imp < tol);
 
         if (conv || niter >= args.opt_iterations) {{
+            if constexpr (kFuseInit && kNv <= 64) {{
+                float* __restrict__ qacc_w = args.qacc + uw * static_cast<size_t>(args.s0_qacc);
+                qacc_w[r0] = qa0;
+                if (has1) qacc_w[r1] = qa1;
+                if (qf_dirty) {{
+                    float* __restrict__ qf_w = args.qfrc_constraint + uw * static_cast<size_t>(args.s0_qfrc_constraint);
+                    qf_w[r0] = qf0_reg;
+                    if (has1) qf_w[r1] = qf1_reg;
+                }}
+            }}
             float* __restrict__ Ma_w = args.Ma + uw * static_cast<size_t>(args.s0_Ma);
             float* __restrict__ mv_w = args.mv + uw * static_cast<size_t>(args.s0_mv);
             Ma_w[r0] = ma0; mv_w[r0] = mv0;
             if (has1) {{ Ma_w[r1] = ma1; mv_w[r1] = mv1; }}
             if (has2) {{ Ma_w[r2] = ma2; mv_w[r2] = mv2; }}
+            if (has3) {{ Ma_w[r3] = ma3; mv_w[r3] = mv3; }}
+            if constexpr (kLdsHL || kRegRhs64) {{
+                float* __restrict__ grad_w = args.grad + uw * static_cast<size_t>(args.s0_grad);
+                float* __restrict__ search_w = args.search + uw * static_cast<size_t>(args.s0_search);
+                grad_w[r0] = cur_g0; search_w[r0] = s0;
+                if (has1) {{ grad_w[r1] = cur_g1; search_w[r1] = s1; }}
+            }}
             if (use_rc) {{
                 float* __restrict__ force_w = args.efc_force + uw * static_cast<size_t>(args.s0_efc_force);
                 wp::int32* __restrict__ state_w = args.efc_state + uw * static_cast<size_t>(args.s0_efc_state);
@@ -10734,9 +12409,9 @@ extern "C" __launch_bounds__(32, 8) __global__ void {kernel_name}(PersistentSolv
                     const int st = get_r_st(s);
                     Jaref_w[efcid] = ja_v;
                     if constexpr (!kFuseInit) {{
-                        if (jv_dirty && search_unchanged) jv_w[efcid] = lds_jv[efcid];
+                        if (jv_dirty && search_unchanged) jv_w[efcid] = r_jv[s];
                     }}
-                    force_w[efcid] = mw_compute_force(fl_w, efcid, st, D_w[efcid], ja_v);
+                    force_w[efcid] = (st == kStQuad) ? (-r_d[s] * ja_v) : ((st == kStSat) ? 0.0f : ((st == kStLneg) ? r_fl[s] : -r_fl[s]));
                     state_w[efcid] = st;
                 }}
             }}
@@ -10768,6 +12443,7 @@ extern "C" __launch_bounds__(32, 8) __global__ void {kernel_name}(PersistentSolv
             lds_vec[r0] = s0;
             if (has1) lds_vec[r1] = s1;
             if (has2) lds_vec[r2] = s2;
+            if (has3) lds_vec[r3] = s3;
             mw_wave_barrier();
         }}
     }}
@@ -10790,6 +12466,7 @@ def get_or_compile_persistent_sparse_pyramidal_mw(
     always_rc: bool = False,
     fuse_init: bool = False,
     fallback_queue: bool = False,
+    lds_hl: bool = False,
 ) -> int | None:
     """Compile (or load from disk/memory cache) the multi-wave sparse pyramidal persistent solver."""
     if max(int(st_sat), int(st_quad), int(st_lneg), int(st_lpos)) > 3:
@@ -10808,6 +12485,7 @@ def get_or_compile_persistent_sparse_pyramidal_mw(
         bool(always_rc),
         bool(fuse_init),
         bool(fallback_queue),
+        bool(lds_hl),
     )
     cached = _MW_SPARSE_PYR_CACHE.get(key)
     if cached is not None:
@@ -10824,6 +12502,7 @@ def get_or_compile_persistent_sparse_pyramidal_mw(
         always_rc=always_rc,
         fuse_init=fuse_init,
         fallback_queue=fallback_queue,
+        lds_hl=lds_hl,
     )
 
     import warp as wp  # noqa: PLC0415
@@ -10914,7 +12593,8 @@ def _emit_persistent_sparse_pyramidal_blkdiag_cu(
     e1 = blk_ends[1] if n_blocks > 1 else nv_const
     e2 = blk_ends[2] if n_blocks > 2 else nv_const
 
-    src = f"""#define WP_NO_BFLOAT16
+    chol_config = "#define WP_HIP_FUSE_CHOL_ROWS\n" if blk_max <= 48 else ""
+    src = f"""{chol_config}#define WP_NO_BFLOAT16
 #define WP_TILE_BLOCK_DIM 32
 #define WP_NO_CRT
 #include "builtin.h"
@@ -11326,6 +13006,7 @@ extern "C" __launch_bounds__(32, 13) __global__ void {kernel_name}(PersistentSol
             const int st = args.M_mulm_rowadr[r0];
             const int en = args.M_mulm_rowadr[r0 + 1];
             float acc = 0.0f;
+            #pragma clang loop unroll_count(4)
             for (int k = st; k < en; ++k) {{
                 const wp::uint64 ent = args.M_mulm_entry[k];
                 acc = fmaf(M_w[static_cast<int>(ent >> 32ull)], lds_vec[static_cast<int>(ent)], acc);
@@ -11336,6 +13017,7 @@ extern "C" __launch_bounds__(32, 13) __global__ void {kernel_name}(PersistentSol
             const int st = args.M_mulm_rowadr[r1];
             const int en = args.M_mulm_rowadr[r1 + 1];
             float acc = 0.0f;
+            #pragma clang loop unroll_count(4)
             for (int k = st; k < en; ++k) {{
                 const wp::uint64 ent = args.M_mulm_entry[k];
                 acc = fmaf(M_w[static_cast<int>(ent >> 32ull)], lds_vec[static_cast<int>(ent)], acc);
@@ -11535,7 +13217,7 @@ extern "C" __launch_bounds__(32, 13) __global__ void {kernel_name}(PersistentSol
                             lds_vec[c_lane] += j_lane * f_val;
                         }}
                         if (st == kStQuad && d != 0.0f && rnnz > 0) {{
-                            const int b0 = bd_blk_of(__shfl(c_lane, 0, 32));
+                            const int b0 = bd_blk_of(__builtin_amdgcn_readlane(c_lane, 0));
                             bd_accum_outer_lds(lds_H_blk + kBlkTriOff[b0], kBlkStart[b0], lane, rnnz, c_lane, j_lane, d);
                         }}
                     }}
@@ -12149,7 +13831,7 @@ extern "C" __launch_bounds__(32, 13) __global__ void {kernel_name}(PersistentSol
                                     c_lane = colind_w[sid];
                                     j_lane = J_w[sid];
                                 }}
-                                const int b0 = bd_blk_of(__shfl(c_lane, 0, 32));
+                                const int b0 = bd_blk_of(__builtin_amdgcn_readlane(c_lane, 0));
                                 bd_accum_outer_lds(lds_H_blk + kBlkTriOff[b0], kBlkStart[b0], lane, rnnz, c_lane, j_lane, d);
                             }}
                         }}
@@ -12170,7 +13852,7 @@ extern "C" __launch_bounds__(32, 13) __global__ void {kernel_name}(PersistentSol
                                 c_lane = colind_w[sid];
                                 j_lane = J_w[sid];
                             }}
-                            const int b0 = bd_blk_of(__shfl(c_lane, 0, 32));
+                            const int b0 = bd_blk_of(__builtin_amdgcn_readlane(c_lane, 0));
                             bd_accum_outer_lds(lds_H_blk + kBlkTriOff[b0], kBlkStart[b0], lane, rnnz, c_lane, j_lane, d);
                         }}
                     }}
@@ -12197,7 +13879,12 @@ extern "C" __launch_bounds__(32, 13) __global__ void {kernel_name}(PersistentSol
         }}
 
         // Stage 5: Register-only block-diagonal Cholesky solve over kNBlocks
-        if (!search_unchanged) {{
+        const bool conv_pre_s5 = (!init_pass) && (
+            (niter + 1 >= args.opt_iterations)
+            || (alpha == 0.0f)
+            || (scale * imp > 0.0f && scale * imp < tol)
+            || (scale * sqrtf(grad_dot) < tol));
+        if (!search_unchanged && !conv_pre_s5) {{
             float ss_acc = 0.0f;
             float gs_acc = 0.0f;
             #pragma nounroll

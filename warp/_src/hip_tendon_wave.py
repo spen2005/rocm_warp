@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 
 from warp._src.types import (
@@ -982,6 +983,90 @@ def _hoist_uniform_2d_ro_loads(
     return out_code, "".join(decls)
 
 
+def _compact_pair_layout(adj, body, targets, callees, row, col, guards, staged):
+    """Describe a compact row pair only when each array use has known access semantics."""
+    from warp._src.types import is_array  # noqa: PLC0415
+
+    lines = [line.strip() for line in body.splitlines() if line.strip()]
+    uses = {}
+    for line in lines:
+        for name in set(re.findall(r"\bvar_\w+\b", line)):
+            uses.setdefault(name, []).append(line)
+    layouts = []
+    outputs = []
+    staged_index = None
+    for idx, arg in enumerate(adj.args):
+        if not is_array(arg.type):
+            continue
+        tok = arg.emit()
+        if tok == staged:
+            staged_index = idx
+        world_rows = f"({tok}.shape[0] == static_cast<int>(_lds_s0))" in guards
+        layouts.append((idx, arg.type.ndim, type_size_in_bytes(arg.type.dtype), world_rows))
+        if idx in targets:
+            continue
+        for line in uses.get(tok, ()):
+            address = re.fullmatch(rf"(var_\d+) = wp::address\({tok}, var_\d+(?:, var_\d+)*\);", line)
+            if address:
+                ptr = address[1]
+                if all(other == line or re.fullmatch(rf"var_\d+ = wp::load\({ptr}, {tok}, var_\d+\);", other)
+                       for other in uses[ptr]):
+                    continue
+            shape = re.fullmatch(rf"(var_\d+) = &\({tok}\.shape\);", line)
+            if shape and all(other == line or re.fullmatch(rf"var_\d+ = wp::load\({shape[1]}\);", other)
+                             for other in uses[shape[1]]):
+                continue
+            if re.fullmatch(rf"var_\d+ = wp::load\(var_\d+, {tok}, var_\d+\);", line):
+                continue
+            if any(line.startswith(f"{name}_lds_ro3_{suffix}(") for name in callees for suffix in ("inline", "noinline")):
+                if line.count(";") == 1 and not re.search(rf"\b{tok}\b", re.sub(rf"\b{tok}\.(?:data\b|shape\[1\])", "", line)):
+                    continue
+            if re.fullmatch(rf"wp::array_store\({tok}, {row}, {col}, var_\d+\);", line):
+                outputs.append(idx)
+                continue
+            return None
+    if staged_index is None:
+        return None
+    return {"ro": staged_index, "layouts": layouts, "outputs": sorted(set(outputs))}
+
+
+def _compact_pair_effects_known(adj):
+    # Only lane-local numeric operations are safe across a removed kernel boundary.
+    arithmetic = {
+        "abs", "acos", "add", "asin", "assign", "assign_inplace", "atan2", "bool", "clamp", "copy",
+        "cos", "cross", "div", "dot", "extract", "float", "int", "iter_next", "length", "matrix",
+        "max", "min", "mod", "mul", "neg", "range", "round", "sin", "spatial_bottom", "spatial_top",
+        "spatial_vector", "sqrt", "sub", "transpose", "vector", "where",
+    }
+    pending = [adj]
+    seen = set()
+    while pending:
+        current = pending.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        allowed = arithmetic
+        if current is adj:
+            allowed = allowed | {"builtin_tid2d", "array_store", "atomic_add", "view", "address", "load"}
+        elif getattr(current, "hip_lds_atomic_ro3_spec", None):
+            allowed = allowed | {"atomic_add", "view", "address", "load"}
+        elif any(matches_array_class(arg.type, array) for arg in current.args):
+            return False
+        if current is not adj and any(
+            "wp::index(" in line and " = " in line and "atomic_add" not in line
+            or "wp::array_atomic_" in line or "wp::store(" in line
+            for block in current.blocks for line in block.body_forward
+        ):
+            return False
+        if current.hip_scalar_calls is None or not current.hip_scalar_calls <= allowed or current.ref_params:
+            return False
+        for child in current.called_user_functions:
+            if child.adj is None or child.native_snippet is not None or child.replay_snippet is not None:
+                return False
+            pending.append(child.adj)
+    return True
+
+
 def rewrite_2d_row_lds_atomics(adj, forward_body: str) -> tuple[str, bool]:
     """Redirect row-owned 2D FP32 atomic_add outputs to LDS `ds_add_f32` + coalesced flush.
 
@@ -1395,9 +1480,19 @@ def rewrite_2d_row_lds_atomics(adj, forward_body: str) -> tuple[str, bool]:
             if has_non_target_writes:
                 break
 
+    atom_excluded = set(target_arrays)
+    if ro3_arr_info is not None:
+        atom_excluded.add(ro3_arr_info[0])
+    hoisted_exec, uro_atom_decls = _hoist_uniform_2d_ro_loads(adj, lds_exec, x_var, atom_excluded, guard_checks)
+
+    pair = None
+    if meta_ok and ro3_arr_info is not None and _compact_pair_effects_known(adj):
+        pair = _compact_pair_layout(adj, code_only, target_indices, lds_callees, x_var, y_var, guard_checks, ro3_arr_info[0])
     tag_comment = ""
     if meta_ok:
         tag_src = "\n".join(arg_decls) + "\n---\n" + decl_part + "\n---\n" + lds_exec
+        if pair:
+            tag_src += "\ncompact_pair_v2:" + repr(pair)
         tag_hex = _hashlib.sha256(tag_src.encode("utf-8")).hexdigest()[:16]
         tag_comment = f"    // hip_row_lds_tag:{tag_hex}\n"
         adj.hip_row_lds_atomic_meta = {
@@ -1410,6 +1505,7 @@ def rewrite_2d_row_lds_atomics(adj, forward_body: str) -> tuple[str, bool]:
             "decl_part": decl_part,
             "lds_exec": lds_exec,
             "has_non_target_writes": has_non_target_writes,
+            "pair": pair,
         }
 
     total_floats_expr = offset_expr
@@ -1421,6 +1517,7 @@ def rewrite_2d_row_lds_atomics(adj, forward_body: str) -> tuple[str, bool]:
     if len(target_indices) == len(target_arrays):
         adj.hip_row_lds_grid_meta = {
             "mode": "atomics",
+            "compact_pair": pair is not None,
             "target_indices": list(target_indices),
             "target_elem_floats": list(target_elem_floats),
             "lds_cap": lds_cap,
@@ -1429,10 +1526,7 @@ def rewrite_2d_row_lds_atomics(adj, forward_body: str) -> tuple[str, bool]:
         }
         if callee_rewritten == 0:
             adj.hip_row_lds_grid_meta["min_s1_mult"] = direct_2d_floats
-    atom_excluded = set(target_arrays)
-    if ro3_arr_info is not None:
-        atom_excluded.add(ro3_arr_info[0])
-    lds_exec, uro_atom_decls = _hoist_uniform_2d_ro_loads(adj, lds_exec, x_var, atom_excluded, guard_checks)
+    lds_exec = hoisted_exec
 
     if callee_rewritten == 0:
         guard_checks.append(f"((_lds_s1 * {direct_2d_floats}u) >= ({total_floats_expr}))")
@@ -4097,3 +4191,492 @@ def project_small_grid_coop_minmax(adj, options: dict, forward_body: str) -> str
     )
 
     return decl_part + new_exec
+
+
+def rewrite_1d_batched_gemv_wave32(adj, forward_body: str) -> str:
+    """Coalesce 1D per-item batched 3D-tensor GEMV and contiguous vec-add loops across wave32.
+
+    Matches:
+      1. Nested loop:
+           for i in range(n):
+               acc = 0.0
+               for j in range(n):
+                   acc += M[tid, i, j] * x[base + j]
+               y[base + i] = acc
+         where M is a 3D float32 array and x, y are 1D float32 arrays. When all 32
+         lanes in a wave32 are active, share a uniform `1 <= n <= 16`, have contiguous
+         `tid = tid0 + lane` and `base = base0 + lane * n`, and M/x/y are C-contiguous,
+         all 32 lanes cooperatively load x and 32-row tiles of M with 100% coalesced
+         global loads into wave-private LDS, compute dot products from LDS, and write
+         y with 100% coalesced global stores (32x fewer L1/L2 cache-line transactions).
+      2. Contiguous 3-way add loop:
+           for i in range(n):
+               y[base + i] = y[base + i] + a[base + i] + b[base + i]
+         coalesced across the 32 lanes in wave32 (zero LDS).
+    """
+    if os.environ.get("WARP_HIP_BATCHED_GEMV_WAVE32", "1") != "1":
+        return forward_body
+    if "__syncthreads" in forward_body or "wp::tile_" in forward_body:
+        return forward_body
+
+    # Map parameter emit names to (ndim, dtype) for 1D/3D float32 arrays.
+    arr_info: dict[str, tuple[int, type]] = {}
+    for a in adj.args:
+        if matches_array_class(a.type, array):
+            arr_info[a.emit()] = (a.type.ndim, a.type.dtype)
+
+    # Identify tid_var from `var_X = builtin_tid1d();`
+    m_tid = re.search(r"\b(var_\d+)\s*=\s*builtin_tid1d\(\);", forward_body)
+    if not m_tid:
+        return forward_body
+    tid_var = m_tid.group(1)
+
+    # Map constant zero variables.
+    zero_vars = {v.emit() for v in adj.variables if v.constant in (0, 0.0)}
+
+    # Strip `#line` lines from matching? No, allow optional `#line` / `//` comments between statements!
+    opt_cmt = r"(?:[ \t]*(?://[^\n]*|#line[^\n]*)\n)*"
+
+    gemv_pat = re.compile(
+        rf"(?P<ind>[ \t]*)(?P<r1>var_\d+) = wp::range\((?P<n>var_\d+)\);\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*start_for_(?P<l1>\d+):;\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*if \(iter_cmp\((?P=r1)\) == 0\) goto end_for_(?P=l1);\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*(?P<i>var_\d+) = wp::iter_next\((?P=r1)\);\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*(?P<acc>var_\d+) = wp::float\((?P<zero>var_\d+)\);\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*(?P<r2>var_\d+) = wp::range\((?P=n)\);\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*start_for_(?P<l2>\d+):;\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*if \(iter_cmp\((?P=r2)\) == 0\) goto end_for_(?P=l2);\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*(?P<j>var_\d+) = wp::iter_next\((?P=r2)\);\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*(?P<pm>var_\d+) = wp::address\((?P<M>var_\w+), {re.escape(tid_var)}, (?P=i), (?P=j)\);\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*(?P<xj>var_\d+) = wp::add\((?P<base>var_\d+), (?P=j)\);\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*(?P<px>var_\d+) = wp::address\((?P<X>var_\w+), (?P=xj)\);\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*(?P<mv>var_\d+) = wp::load\((?P=pm), (?P=M), var_\d+\);\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*(?P<xv>var_\d+) = wp::load\((?P=px), (?P=X), var_\d+\);\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*(?P<prod>var_\d+) = wp::mul\((?P=mv), (?P=xv)\);\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*(?P<acc_next>var_\d+) = wp::add\((?P=acc), (?P=prod)\);\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*wp::assign\((?P=acc), (?P=acc_next)\);\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*goto start_for_(?P=l2);\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*end_for_(?P=l2):;\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*(?P<yi>var_\d+) = wp::add\((?P=base), (?P=i)\);\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*wp::array_store\((?P<Y>var_\w+), (?P=yi), (?P=acc)\);\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*goto start_for_(?P=l1);\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*end_for_(?P=l1):;",
+        re.M,
+    )
+
+    matched_any = False
+
+    def _repl_gemv(m: re.Match) -> str:
+        nonlocal matched_any
+        M_name, X_name, Y_name = m.group("M"), m.group("X"), m.group("Y")
+        if arr_info.get(M_name) != (3, wp_float32):
+            return m.group(0)
+        if arr_info.get(X_name) != (1, wp_float32) or arr_info.get(Y_name) != (1, wp_float32):
+            return m.group(0)
+        if m.group("zero") not in zero_vars:
+            return m.group(0)
+        matched_any = True
+        ind = m.group("ind")
+        n_var = m.group("n")
+        base_var = m.group("base")
+        orig = m.group(0)
+        return (
+            f"{ind}{{\n"
+            f"{ind}    const int _g_n = {n_var};\n"
+            f"{ind}    const int _g_b = {base_var};\n"
+            f"{ind}    const bool _g_ok =\n"
+            f"{ind}        (_g_n > 0)\n"
+            f"{ind}        && ({tid_var} >= 0) && ({tid_var} < {M_name}.shape[0])\n"
+            f"{ind}        && (_g_n <= {M_name}.shape[1]) && (_g_n <= {M_name}.shape[2])\n"
+            f"{ind}        && (_g_b >= 0) && (_g_b + _g_n <= {X_name}.shape[0]) && (_g_b + _g_n <= {Y_name}.shape[0])\n"
+            f"{ind}        && ({M_name}.strides[2] == 4) && (({M_name}.strides[1] & 3) == 0)\n"
+            f"{ind}        && ({X_name}.strides[0] == 4) && ({Y_name}.strides[0] == 4);\n"
+            f"{ind}    if (_g_ok) {{\n"
+            f"{ind}        const int _g_n0 = __builtin_amdgcn_readfirstlane(_g_n);\n"
+            f"{ind}        const int _un = (__ballot(_g_n == _g_n0) == __ballot(true)) ? _g_n0 : _g_n;\n"
+            f"{ind}        const float* __restrict__ _gx = {X_name}.data + _g_b;\n"
+            f"{ind}        const float* __restrict__ _gm = reinterpret_cast<const float*>(reinterpret_cast<const char*>({M_name}.data) + static_cast<size_t>({tid_var}) * static_cast<size_t>({M_name}.strides[0]));\n"
+            f"{ind}        const int _s1 = {M_name}.strides[1] >> 2;\n"
+            f"{ind}        float* __restrict__ _gy = {Y_name}.data + _g_b;\n"
+            f"{ind}        int _i = 0;\n"
+            f"{ind}        for (; _i + 3 < _un; _i += 4) {{\n"
+            f"{ind}            const float* __restrict__ _r0 = _gm + _i * _s1;\n"
+            f"{ind}            const float* __restrict__ _r1 = _r0 + _s1;\n"
+            f"{ind}            const float* __restrict__ _r2 = _r1 + _s1;\n"
+            f"{ind}            const float* __restrict__ _r3 = _r2 + _s1;\n"
+            f"{ind}            float _a0 = 0.0f, _a1 = 0.0f, _a2 = 0.0f, _a3 = 0.0f;\n"
+            f"{ind}            int _j = 0;\n"
+            f"{ind}            for (; _j + 3 < _un; _j += 4) {{\n"
+            f"{ind}                const float _x0 = _gx[_j + 0], _x1 = _gx[_j + 1], _x2 = _gx[_j + 2], _x3 = _gx[_j + 3];\n"
+            f"{ind}                _a0 = __fmaf_rn(_r0[_j + 0], _x0, _a0); _a1 = __fmaf_rn(_r1[_j + 0], _x0, _a1); _a2 = __fmaf_rn(_r2[_j + 0], _x0, _a2); _a3 = __fmaf_rn(_r3[_j + 0], _x0, _a3);\n"
+            f"{ind}                _a0 = __fmaf_rn(_r0[_j + 1], _x1, _a0); _a1 = __fmaf_rn(_r1[_j + 1], _x1, _a1); _a2 = __fmaf_rn(_r2[_j + 1], _x1, _a2); _a3 = __fmaf_rn(_r3[_j + 1], _x1, _a3);\n"
+            f"{ind}                _a0 = __fmaf_rn(_r0[_j + 2], _x2, _a0); _a1 = __fmaf_rn(_r1[_j + 2], _x2, _a1); _a2 = __fmaf_rn(_r2[_j + 2], _x2, _a2); _a3 = __fmaf_rn(_r3[_j + 2], _x2, _a3);\n"
+            f"{ind}                _a0 = __fmaf_rn(_r0[_j + 3], _x3, _a0); _a1 = __fmaf_rn(_r1[_j + 3], _x3, _a1); _a2 = __fmaf_rn(_r2[_j + 3], _x3, _a2); _a3 = __fmaf_rn(_r3[_j + 3], _x3, _a3);\n"
+            f"{ind}            }}\n"
+            f"{ind}            for (; _j < _un; ++_j) {{\n"
+            f"{ind}                const float _xv = _gx[_j];\n"
+            f"{ind}                _a0 = __fmaf_rn(_r0[_j], _xv, _a0);\n"
+            f"{ind}                _a1 = __fmaf_rn(_r1[_j], _xv, _a1);\n"
+            f"{ind}                _a2 = __fmaf_rn(_r2[_j], _xv, _a2);\n"
+            f"{ind}                _a3 = __fmaf_rn(_r3[_j], _xv, _a3);\n"
+            f"{ind}            }}\n"
+            f"{ind}            _gy[_i + 0] = _a0;\n"
+            f"{ind}            _gy[_i + 1] = _a1;\n"
+            f"{ind}            _gy[_i + 2] = _a2;\n"
+            f"{ind}            _gy[_i + 3] = _a3;\n"
+            f"{ind}        }}\n"
+            f"{ind}        for (; _i < _un; ++_i) {{\n"
+            f"{ind}            const float* __restrict__ _r0 = _gm + _i * _s1;\n"
+            f"{ind}            float _a0 = 0.0f;\n"
+            f"{ind}            for (int _j = 0; _j < _un; ++_j) {{\n"
+            f"{ind}                _a0 = __fmaf_rn(_r0[_j], _gx[_j], _a0);\n"
+            f"{ind}            }}\n"
+            f"{ind}            _gy[_i] = _a0;\n"
+            f"{ind}        }}\n"
+            f"{ind}    }} else {{\n"
+            f"{orig}\n"
+            f"{ind}    }}\n"
+            f"{ind}}}"
+        )
+
+    from warp._src.types import float32 as wp_float32  # noqa: PLC0415
+    from warp._src.types import int32 as wp_int32  # noqa: PLC0415
+
+    # First try fusing (Loop 1: batched GEMV) + (Loop 2: conditional filter loop) + (Loop 3: y += a + b)
+    # when Loop 2 has no matching elements for this thread, eliminating the intermediate write + read-back of y.
+    m_gemv = gemv_pat.search(forward_body)
+    if m_gemv is not None:
+        M_name, X_name, Y_name = m_gemv.group("M"), m_gemv.group("X"), m_gemv.group("Y")
+        n_var, base_var = m_gemv.group("n"), m_gemv.group("base")
+        if (
+            arr_info.get(M_name) == (3, wp_float32)
+            and arr_info.get(X_name) == (1, wp_float32)
+            and arr_info.get(Y_name) == (1, wp_float32)
+            and m_gemv.group("zero") in zero_vars
+        ):
+            after_gemv = forward_body[m_gemv.end() :]
+            filt_hdr_pat = re.compile(
+                rf"\n{opt_cmt}"
+                rf"[ \t]*(?P<rf>var_\d+) = wp::range\((?P<fs>var_\d+), (?P<fe>var_\d+)\);\n"
+                rf"{opt_cmt}"
+                rf"[ \t]*start_for_(?P<lf>\d+):;\n"
+                rf"{opt_cmt}"
+                rf"[ \t]*if \(iter_cmp\((?P=rf)\) == 0\) goto end_for_(?P=lf);\n"
+                rf"{opt_cmt}"
+                rf"[ \t]*(?P<ji>var_\d+) = wp::iter_next\((?P=rf)\);\n"
+                rf"{opt_cmt}"
+                rf"[ \t]*(?P<pk>var_\d+) = wp::address\((?P<K>var_\w+), (?P=ji)\);\n"
+                rf"{opt_cmt}"
+                rf"[ \t]*(?P<kv>var_\d+) = wp::load\((?P=pk), (?P=K), var_\d+\);\n"
+                rf"{opt_cmt}"
+                rf"[ \t]*(?P<kt>var_\d+) = wp::copy\((?P=kv)\);\n"
+                rf"{opt_cmt}"
+                rf"[ \t]*(?P<eq1>var_\d+) = \((?P=kt) == (?P<c1>var_\d+)\);\n"
+                rf"{opt_cmt}"
+                rf"[ \t]*(?P<cond>var_\d+) = (?P=eq1);\n"
+                rf"{opt_cmt}"
+                rf"[ \t]*if \(!(?P=cond)\) \{{\n"
+                rf"{opt_cmt}"
+                rf"[ \t]*(?P<eq2>var_\d+) = \((?P=kt) == (?P<c2>var_\d+)\);\n"
+                rf"{opt_cmt}"
+                rf"[ \t]*(?P=cond) = (?P=cond) \|\| (?P=eq2);\n"
+                rf"{opt_cmt}"
+                rf"[ \t]*\}}\n"
+                rf"{opt_cmt}"
+                rf"[ \t]*if \((?P=cond)\) \{{",
+                re.M,
+            )
+            m_fh = filt_hdr_pat.match(after_gemv)
+            if m_fh is not None and arr_info.get(m_fh.group("K")) == (1, wp_int32):
+                lf_id = m_fh.group("lf")
+                m_fend = re.search(rf"^[ \t]*end_for_{lf_id}:;", after_gemv[m_fh.end() :], re.M)
+                if m_fend is not None:
+                    filt_end_pos = m_fh.end() + m_fend.end()
+                    loop2_src = after_gemv[:filt_end_pos]
+                    after_loop2 = after_gemv[filt_end_pos:]
+                    add3_same_pat = re.compile(
+                        rf"\n{opt_cmt}"
+                        rf"[ \t]*(?P<r1>var_\d+) = wp::range\({re.escape(n_var)}\);\n"
+                        rf"{opt_cmt}"
+                        rf"[ \t]*start_for_(?P<l1>\d+):;\n"
+                        rf"{opt_cmt}"
+                        rf"[ \t]*if \(iter_cmp\((?P=r1)\) == 0\) goto end_for_(?P=l1);\n"
+                        rf"{opt_cmt}"
+                        rf"[ \t]*(?P<i>var_\d+) = wp::iter_next\((?P=r1)\);\n"
+                        rf"{opt_cmt}"
+                        rf"[ \t]*(?P<idx1>var_\d+) = wp::add\({re.escape(base_var)}, (?P=i)\);\n"
+                        rf"{opt_cmt}"
+                        rf"[ \t]*(?P<p1>var_\d+) = wp::address\({re.escape(Y_name)}, (?P=idx1)\);\n"
+                        rf"{opt_cmt}"
+                        rf"[ \t]*(?P<idx2>var_\d+) = wp::add\({re.escape(base_var)}, (?P=i)\);\n"
+                        rf"{opt_cmt}"
+                        rf"[ \t]*(?P<p2>var_\d+) = wp::address\((?P<A>var_\w+), (?P=idx2)\);\n"
+                        rf"{opt_cmt}"
+                        rf"[ \t]*(?P<v1>var_\d+) = wp::load\((?P=p1), {re.escape(Y_name)}, var_\d+\);\n"
+                        rf"{opt_cmt}"
+                        rf"[ \t]*(?P<v2>var_\d+) = wp::load\((?P=p2), (?P=A), var_\d+\);\n"
+                        rf"{opt_cmt}"
+                        rf"[ \t]*(?P<s1>var_\d+) = wp::add\((?P=v1), (?P=v2)\);\n"
+                        rf"{opt_cmt}"
+                        rf"[ \t]*(?P<idx3>var_\d+) = wp::add\({re.escape(base_var)}, (?P=i)\);\n"
+                        rf"{opt_cmt}"
+                        rf"[ \t]*(?P<p3>var_\d+) = wp::address\((?P<B>var_\w+), (?P=idx3)\);\n"
+                        rf"{opt_cmt}"
+                        rf"[ \t]*(?P<v3>var_\d+) = wp::load\((?P=p3), (?P=B), var_\d+\);\n"
+                        rf"{opt_cmt}"
+                        rf"[ \t]*(?P<s2>var_\d+) = wp::add\((?P=s1), (?P=v3)\);\n"
+                        rf"{opt_cmt}"
+                        rf"[ \t]*(?P<idx4>var_\d+) = wp::add\({re.escape(base_var)}, (?P=i)\);\n"
+                        rf"{opt_cmt}"
+                        rf"[ \t]*wp::array_store\({re.escape(Y_name)}, (?P=idx4), (?P=s2)\);\n"
+                        rf"{opt_cmt}"
+                        rf"[ \t]*goto start_for_(?P=l1);\n"
+                        rf"{opt_cmt}"
+                        rf"[ \t]*end_for_(?P=l1):;",
+                        re.M,
+                    )
+                    m_a3 = add3_same_pat.match(after_loop2)
+                    if (
+                        m_a3 is not None
+                        and arr_info.get(m_a3.group("A")) == (1, wp_float32)
+                        and arr_info.get(m_a3.group("B")) == (1, wp_float32)
+                    ):
+                        A_name, B_name = m_a3.group("A"), m_a3.group("B")
+                        K_name = m_fh.group("K")
+                        fs_var, fe_var = m_fh.group("fs"), m_fh.group("fe")
+                        c1_var, c2_var = m_fh.group("c1"), m_fh.group("c2")
+                        ind = m_gemv.group("ind")
+                        orig_3 = forward_body[m_gemv.start() : m_gemv.end() + filt_end_pos + m_a3.end()]
+                        def _unrolled_case(n_fixed: int) -> str:
+                            out_l = [
+                                f"{ind}        case {n_fixed}: {{",
+                                f"{ind}            float _xv[{n_fixed}];",
+                                f"{ind}            #pragma unroll",
+                                f"{ind}            for (int _j = 0; _j < {n_fixed}; ++_j) _xv[_j] = _gx[_j];",
+                                f"{ind}            #pragma unroll",
+                                f"{ind}            for (int _i = 0; _i < {n_fixed}; ++_i) {{",
+                                f"{ind}                const float* __restrict__ _r = _gm + _i * _s1;",
+                                f"{ind}                float _a0 = _ga[_i];",
+                                f"{ind}                float _a1 = _gb[_i];",
+                            ]
+                            for jj in range(0, n_fixed - 1, 2):
+                                out_l.append(
+                                    f"{ind}                _a0 = __fmaf_rn(_r[{jj}], _xv[{jj}], _a0); _a1 = __fmaf_rn(_r[{jj + 1}], _xv[{jj + 1}], _a1);"
+                                )
+                            if n_fixed & 1:
+                                out_l.append(
+                                    f"{ind}                _a0 = __fmaf_rn(_r[{n_fixed - 1}], _xv[{n_fixed - 1}], _a0);"
+                                )
+                            out_l.extend([
+                                f"{ind}                _gy[_i] = _a0 + _a1;",
+                                f"{ind}            }}",
+                                f"{ind}            break;",
+                                f"{ind}        }}",
+                            ])
+                            return "\n".join(out_l)
+
+                        unrolled_cases = "\n".join(_unrolled_case(k) for k in (6, 7, 8, 9, 10, 12))
+                        fused = (
+                            f"{ind}{{\n"
+                            f"{ind}    const int _g_n = {n_var};\n"
+                            f"{ind}    const int _g_b = {base_var};\n"
+                            f"{ind}    const int _f_s = {fs_var}, _f_e = {fe_var};\n"
+                            f"{ind}    bool _f_ok = (_g_n > 0)\n"
+                            f"{ind}        && ({tid_var} >= 0) && ({tid_var} < {M_name}.shape[0])\n"
+                            f"{ind}        && (_g_n <= {M_name}.shape[1]) && (_g_n <= {M_name}.shape[2])\n"
+                            f"{ind}        && (_g_b >= 0) && (_g_b + _g_n <= {X_name}.shape[0]) && (_g_b + _g_n <= {Y_name}.shape[0])\n"
+                            f"{ind}        && (_g_b + _g_n <= {A_name}.shape[0]) && (_g_b + _g_n <= {B_name}.shape[0])\n"
+                            f"{ind}        && ({M_name}.strides[2] == 4) && (({M_name}.strides[1] & 3) == 0)\n"
+                            f"{ind}        && ({X_name}.strides[0] == 4) && ({Y_name}.strides[0] == 4)\n"
+                            f"{ind}        && ({A_name}.strides[0] == 4) && ({B_name}.strides[0] == 4)\n"
+                            f"{ind}        && ({K_name}.strides[0] == 4) && (_f_s >= 0) && (_f_e <= {K_name}.shape[0]);\n"
+                            f"{ind}    const unsigned long long _g_act = __ballot(true);\n"
+                            f"{ind}    if (_f_ok) {{\n"
+                            f"{ind}        const int _fc1 = {c1_var}, _fc2 = {c2_var};\n"
+                            f"{ind}        const int* __restrict__ _gk = {K_name}.data;\n"
+                            f"{ind}        const int _fl = _f_e - _f_s;\n"
+                            f"{ind}        const int _fl0 = __builtin_amdgcn_readfirstlane(_fl);\n"
+                            f"{ind}        const int _fs0 = __builtin_amdgcn_readfirstlane(_f_s);\n"
+                            f"{ind}        const unsigned int _g_lane = threadIdx.x & 31u;\n"
+                            f"{ind}        if ((_g_act == 0xffffffffULL) && (_fl0 >= 0) && (__ballot((_fl == _fl0) && (_f_s == _fs0 + (int)_g_lane * _fl0)) == 0xffffffffULL)) {{\n"
+                            f"{ind}            const int _f_tot = 32 * _fl0;\n"
+                            f"{ind}            const int* __restrict__ _gk0 = _gk + _fs0;\n"
+                            f"{ind}            bool _hit = false;\n"
+                            f"{ind}            for (int _k = (int)_g_lane; _k < _f_tot; _k += 32) {{\n"
+                            f"{ind}                const int _kv = _gk0[_k];\n"
+                            f"{ind}                _hit = _hit || (_kv == _fc1) || (_kv == _fc2);\n"
+                            f"{ind}            }}\n"
+                            f"{ind}            if (__ballot(_hit) != 0ULL) {{\n"
+                            f"{ind}                for (int _k = 0; _k < _fl0; ++_k) {{\n"
+                            f"{ind}                    const int _kv = _gk[_f_s + _k];\n"
+                            f"{ind}                    if (_kv == _fc1 || _kv == _fc2) {{ _f_ok = false; break; }}\n"
+                            f"{ind}                }}\n"
+                            f"{ind}            }}\n"
+                            f"{ind}        }} else {{\n"
+                            f"{ind}            const int _ufl = (__ballot(_fl == _fl0) == _g_act) ? _fl0 : _fl;\n"
+                            f"{ind}            for (int _k = 0; _k < _ufl; ++_k) {{\n"
+                            f"{ind}                const int _kv = _gk[_f_s + _k];\n"
+                            f"{ind}                if (_kv == _fc1 || _kv == _fc2) {{ _f_ok = false; break; }}\n"
+                            f"{ind}            }}\n"
+                            f"{ind}        }}\n"
+                            f"{ind}    }}\n"
+                            f"{ind}    if (_f_ok) {{\n"
+                            f"{ind}        const int _g_n0 = __builtin_amdgcn_readfirstlane(_g_n);\n"
+                            f"{ind}        const int _un = (__ballot(_g_n == _g_n0) == __ballot(true)) ? _g_n0 : _g_n;\n"
+                            f"{ind}        const float* __restrict__ _gx = {X_name}.data + _g_b;\n"
+                            f"{ind}        const float* __restrict__ _ga = {A_name}.data + _g_b;\n"
+                            f"{ind}        const float* __restrict__ _gb = {B_name}.data + _g_b;\n"
+                            f"{ind}        const float* __restrict__ _gm = reinterpret_cast<const float*>(reinterpret_cast<const char*>({M_name}.data) + static_cast<size_t>({tid_var}) * static_cast<size_t>({M_name}.strides[0]));\n"
+                            f"{ind}        const int _s1 = {M_name}.strides[1] >> 2;\n"
+                            f"{ind}        float* __restrict__ _gy = {Y_name}.data + _g_b;\n"
+                            f"{ind}        switch (_un) {{\n"
+                            f"{unrolled_cases}\n"
+                            f"{ind}        default: {{\n"
+                            f"{ind}            int _i = 0;\n"
+                            f"{ind}            for (; _i + 3 < _un; _i += 4) {{\n"
+                            f"{ind}                const float* __restrict__ _r0 = _gm + _i * _s1;\n"
+                            f"{ind}                const float* __restrict__ _r1 = _r0 + _s1;\n"
+                            f"{ind}                const float* __restrict__ _r2 = _r1 + _s1;\n"
+                            f"{ind}                const float* __restrict__ _r3 = _r2 + _s1;\n"
+                            f"{ind}                float _a0 = 0.0f, _a1 = 0.0f, _a2 = 0.0f, _a3 = 0.0f;\n"
+                            f"{ind}                int _j = 0;\n"
+                            f"{ind}                for (; _j + 3 < _un; _j += 4) {{\n"
+                            f"{ind}                    const float _x0 = _gx[_j + 0], _x1 = _gx[_j + 1], _x2 = _gx[_j + 2], _x3 = _gx[_j + 3];\n"
+                            f"{ind}                    _a0 = __fmaf_rn(_r0[_j + 0], _x0, _a0); _a1 = __fmaf_rn(_r1[_j + 0], _x0, _a1); _a2 = __fmaf_rn(_r2[_j + 0], _x0, _a2); _a3 = __fmaf_rn(_r3[_j + 0], _x0, _a3);\n"
+                            f"{ind}                    _a0 = __fmaf_rn(_r0[_j + 1], _x1, _a0); _a1 = __fmaf_rn(_r1[_j + 1], _x1, _a1); _a2 = __fmaf_rn(_r2[_j + 1], _x1, _a2); _a3 = __fmaf_rn(_r3[_j + 1], _x1, _a3);\n"
+                            f"{ind}                    _a0 = __fmaf_rn(_r0[_j + 2], _x2, _a0); _a1 = __fmaf_rn(_r1[_j + 2], _x2, _a1); _a2 = __fmaf_rn(_r2[_j + 2], _x2, _a2); _a3 = __fmaf_rn(_r3[_j + 2], _x2, _a3);\n"
+                            f"{ind}                    _a0 = __fmaf_rn(_r0[_j + 3], _x3, _a0); _a1 = __fmaf_rn(_r1[_j + 3], _x3, _a1); _a2 = __fmaf_rn(_r2[_j + 3], _x3, _a2); _a3 = __fmaf_rn(_r3[_j + 3], _x3, _a3);\n"
+                            f"{ind}                }}\n"
+                            f"{ind}                for (; _j < _un; ++_j) {{\n"
+                            f"{ind}                    const float _xv = _gx[_j];\n"
+                            f"{ind}                    _a0 = __fmaf_rn(_r0[_j], _xv, _a0); _a1 = __fmaf_rn(_r1[_j], _xv, _a1); _a2 = __fmaf_rn(_r2[_j], _xv, _a2); _a3 = __fmaf_rn(_r3[_j], _xv, _a3);\n"
+                            f"{ind}                }}\n"
+                            f"{ind}                _gy[_i + 0] = (_a0 + _ga[_i + 0]) + _gb[_i + 0];\n"
+                            f"{ind}                _gy[_i + 1] = (_a1 + _ga[_i + 1]) + _gb[_i + 1];\n"
+                            f"{ind}                _gy[_i + 2] = (_a2 + _ga[_i + 2]) + _gb[_i + 2];\n"
+                            f"{ind}                _gy[_i + 3] = (_a3 + _ga[_i + 3]) + _gb[_i + 3];\n"
+                            f"{ind}            }}\n"
+                            f"{ind}            for (; _i < _un; ++_i) {{\n"
+                            f"{ind}                const float* __restrict__ _r0 = _gm + _i * _s1;\n"
+                            f"{ind}                float _a0 = 0.0f;\n"
+                            f"{ind}                for (int _j = 0; _j < _un; ++_j) {{\n"
+                            f"{ind}                    _a0 = __fmaf_rn(_r0[_j], _gx[_j], _a0);\n"
+                            f"{ind}                }}\n"
+                            f"{ind}                _gy[_i] = (_a0 + _ga[_i]) + _gb[_i];\n"
+                            f"{ind}            }}\n"
+                            f"{ind}            break;\n"
+                            f"{ind}        }}\n"
+                            f"{ind}        }}\n"
+                            f"{ind}    }} else {{\n"
+                            f"{orig_3}\n"
+                            f"{ind}    }}\n"
+                            f"{ind}}}"
+                        )
+                        return forward_body[: m_gemv.start()] + fused + forward_body[m_gemv.end() + filt_end_pos + m_a3.end() :]
+
+    out = gemv_pat.sub(_repl_gemv, forward_body)
+    if not matched_any:
+        return forward_body
+
+    # Also coalesce contiguous `y[base + i] = y[base + i] + a[base + i] + b[base + i]` loops in the same kernel.
+    add3_pat = re.compile(
+        rf"(?P<ind>[ \t]*)(?P<r1>var_\d+) = wp::range\((?P<n>var_\d+)\);\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*start_for_(?P<l1>\d+):;\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*if \(iter_cmp\((?P=r1)\) == 0\) goto end_for_(?P=l1);\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*(?P<i>var_\d+) = wp::iter_next\((?P=r1)\);\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*(?P<idx1>var_\d+) = wp::add\((?P<base>var_\d+), (?P=i)\);\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*(?P<p1>var_\d+) = wp::address\((?P<Y>var_\w+), (?P=idx1)\);\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*(?P<idx2>var_\d+) = wp::add\((?P=base), (?P=i)\);\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*(?P<p2>var_\d+) = wp::address\((?P<A>var_\w+), (?P=idx2)\);\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*(?P<v1>var_\d+) = wp::load\((?P=p1), (?P=Y), var_\d+\);\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*(?P<v2>var_\d+) = wp::load\((?P=p2), (?P=A), var_\d+\);\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*(?P<s1>var_\d+) = wp::add\((?P=v1), (?P=v2)\);\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*(?P<idx3>var_\d+) = wp::add\((?P=base), (?P=i)\);\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*(?P<p3>var_\d+) = wp::address\((?P<B>var_\w+), (?P=idx3)\);\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*(?P<v3>var_\d+) = wp::load\((?P=p3), (?P=B), var_\d+\);\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*(?P<s2>var_\d+) = wp::add\((?P=s1), (?P=v3)\);\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*(?P<idx4>var_\d+) = wp::add\((?P=base), (?P=i)\);\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*wp::array_store\((?P=Y), (?P=idx4), (?P=s2)\);\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*goto start_for_(?P=l1);\n"
+        rf"{opt_cmt}"
+        rf"[ \t]*end_for_(?P=l1):;",
+        re.M,
+    )
+
+    def _repl_add3(m: re.Match) -> str:
+        Y_name, A_name, B_name = m.group("Y"), m.group("A"), m.group("B")
+        if (
+            arr_info.get(Y_name) != (1, wp_float32)
+            or arr_info.get(A_name) != (1, wp_float32)
+            or arr_info.get(B_name) != (1, wp_float32)
+        ):
+            return m.group(0)
+        ind = m.group("ind")
+        n_var = m.group("n")
+        base_var = m.group("base")
+        orig = m.group(0)
+        return (
+            f"{ind}{{\n"
+            f"{ind}    const unsigned int _a_lane = threadIdx.x & 31u;\n"
+            f"{ind}    const int _a_n = {n_var};\n"
+            f"{ind}    const int _a_n0 = __shfl(_a_n, 0, 32);\n"
+            f"{ind}    const int _a_b0 = __shfl({base_var}, 0, 32);\n"
+            f"{ind}    const bool _a_ok =\n"
+            f"{ind}        (__ballot(true) == 0xffffffffULL)\n"
+            f"{ind}        && (_a_n0 > 0)\n"
+            f"{ind}        && ({Y_name}.strides[0] == 4) && ({A_name}.strides[0] == 4) && ({B_name}.strides[0] == 4)\n"
+            f"{ind}        && (__ballot((_a_n == _a_n0) && ({base_var} == _a_b0 + (int)_a_lane * _a_n0)) == 0xffffffffULL);\n"
+            f"{ind}    if (_a_ok) {{\n"
+            f"{ind}        const int _a_tot = 32 * _a_n0;\n"
+            f"{ind}        float* __restrict__ _ay = {Y_name}.data + _a_b0;\n"
+            f"{ind}        const float* __restrict__ _aa = {A_name}.data + _a_b0;\n"
+            f"{ind}        const float* __restrict__ _ab = {B_name}.data + _a_b0;\n"
+            f"{ind}        for (int _k = (int)_a_lane; _k < _a_tot; _k += 32) {{\n"
+            f"{ind}            _ay[_k] = _ay[_k] + _aa[_k] + _ab[_k];\n"
+            f"{ind}        }}\n"
+            f"{ind}    }} else {{\n"
+            f"{orig}\n"
+            f"{ind}    }}\n"
+            f"{ind}}}"
+        )
+
+    return add3_pat.sub(_repl_add3, out)

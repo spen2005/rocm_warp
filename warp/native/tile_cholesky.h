@@ -125,6 +125,42 @@ inline CUDA_CALLABLE void scalar_cholesky_impl(TileA& A, TileOut& Out)
             wave32_sync();
             return;
         }
+    } else if constexpr (is_same<T, float>::value && WP_TILE_BLOCK_DIM > 32 && n >= 2 && n <= 32) {
+        if (__builtin_amdgcn_wavefrontsize() == 32 && blockDim.x >= 32 && blockDim.y == 1 && blockDim.z == 1) {
+            WP_TILE_SYNC();
+            if (WP_TILE_THREAD_IDX < 32) {
+                const int lane = WP_TILE_THREAD_IDX;
+                auto readlane = [](float value, int source) {
+                    return __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, value), source));
+                };
+                float factors[n];
+#pragma unroll
+                for (int j = 0; j < n; ++j) {
+                    float value = (lane >= j && lane < n) ? A.data(idx(lane, j)) : 0.0f;
+#pragma unroll
+                    for (int k = 0; k < j; ++k) {
+                        const float pivot_factor = readlane(factors[k], j);
+                        value -= factors[k] * pivot_factor;
+                    }
+                    const float diag = wp::sqrt(readlane(value, j));
+                    const float inv_diag = 1.0f / diag;
+                    factors[j] = (lane == j) ? diag : value * inv_diag;
+                }
+                __builtin_amdgcn_wave_barrier();
+                asm volatile("" ::: "memory");
+                if (lane < n) {
+#pragma unroll
+                    for (int j = 0; j < n; ++j) {
+                        if (lane >= j)
+                            Out.data(idx(lane, j)) = factors[j];
+                        else if constexpr (ZeroOpposite)
+                            Out.data(idx(lane, j)) = 0.0f;
+                    }
+                }
+            }
+            WP_TILE_SYNC();
+            return;
+        }
     } else if constexpr (is_same<T, float>::value && WP_TILE_BLOCK_DIM == 32 && n >= 33 && n <= 48) {
         if (__builtin_amdgcn_wavefrontsize() == 32 && blockDim.x == 32 && blockDim.y == 1 && blockDim.z == 1) {
             constexpr int r = n - 32;
@@ -251,6 +287,11 @@ inline CUDA_CALLABLE void scalar_cholesky_impl(TileA& A, TileOut& Out)
     }
 #endif
 #endif
+
+    // Ensure prior per-thread shared-tile writes are visible to all warps before
+    // any thread reads A.data(j, j) (mirrors the leading WP_TILE_SYNC() in the
+    // MathDx path).
+    WP_TILE_SYNC();
 
     for (int j = 0; j < n; ++j) {
         T inv_s;
@@ -760,6 +801,40 @@ inline CUDA_CALLABLE void hip_cholesky_solve_rows(float (&factors)[27], TileY& Y
 #endif
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+// DPP row_share requires a constant column number.
+template <int J> struct hip_chol_index {
+    static constexpr int value = J;
+};
+
+template <int Count, int J = 0, typename F>
+__device__ __forceinline__ void hip_chol_columns(F f)
+{
+    if constexpr (J < Count) {
+        f(hip_chol_index<J>{});
+        hip_chol_columns<Count, J + 1>(f);
+    }
+}
+
+template <int J, int Rows>
+__device__ __forceinline__ float hip_chol_update(float value, const float (&factors)[Rows])
+{
+#pragma unroll
+    for (int k = 0; k < J; ++k) {
+        const float x = factors[k];
+#if defined(WP_HIP_FUSE_CHOL_ROWS)
+        // Only lanes >= J and < Rows consume the result. When those lanes
+        // share a 16-lane row, the FMA can broadcast its own second operand.
+        if constexpr (Rows <= 16 || J >= 16) {
+            asm("v_fmac_f32_dpp %0, -%1, %1 row_share:%2" : "+v"(value) : "v"(x), "n"(J & 15));
+            continue;
+        }
+#endif
+        const int pivot = __builtin_amdgcn_readlane(__builtin_bit_cast(int, x), J);
+        value -= x * __builtin_bit_cast(float, pivot);
+    }
+    return value;
+}
+
 template <int N, bool Upper, typename LoadTri, typename StoreL>
 inline __device__ void hip_wave32_cholesky_solve_reg_core(
     float& val0, float& val1, LoadTri load_tri, StoreL store_l)
@@ -782,13 +857,10 @@ inline __device__ void hip_wave32_cholesky_solve_reg_core(
     if constexpr (N <= 32) {
         float factors[N];
         float my_solve_inv_diag = 1.0f;
-#pragma unroll
-        for (int j = 0; j < N; ++j) {
+        hip_chol_columns<N>([&](auto tag) {
+            constexpr int j = decltype(tag)::value;
             float value = (lane >= j && lane < N) ? load_tri(lane, j) : 0.0f;
-#pragma unroll
-            for (int k = 0; k < j; ++k) {
-                value -= factors[k] * readlane(factors[k], j);
-            }
+            value = hip_chol_update<j>(value, factors);
             const float diag_sq = readlane(value, j);
             const float inv_diag = (diag_sq > 0.0f) ? rsqrtf(diag_sq) : 0.0f;
             const float diag = diag_sq * inv_diag;
@@ -802,7 +874,7 @@ inline __device__ void hip_wave32_cholesky_solve_reg_core(
             if (lane > j && lane < N)
                 val0 -= factors[j] * pivot;
             __builtin_amdgcn_sched_barrier(0);
-        }
+        });
         store_l(factors, nullptr, nullptr);
         if (lane == N - 1)
             val0 *= my_solve_inv_diag;
@@ -830,13 +902,10 @@ inline __device__ void hip_wave32_cholesky_solve_reg_core(
         float factors[32];
         float my_inv_diag0 = 0.0f;
         float my_solve_inv_diag0 = 1.0f;
-#pragma unroll
-        for (int j = 0; j < 32; ++j) {
+        hip_chol_columns<32>([&](auto tag) {
+            constexpr int j = decltype(tag)::value;
             float value = (lane >= j) ? load_tri(lane, j) : 0.0f;
-#pragma unroll
-            for (int k = 0; k < j; ++k) {
-                value -= factors[k] * readlane(factors[k], j);
-            }
+            value = hip_chol_update<j>(value, factors);
             const float diag_sq = readlane(value, j);
             const float inv_diag = (diag_sq > 0.0f) ? rsqrtf(diag_sq) : 0.0f;
             const float diag = diag_sq * inv_diag;
@@ -852,7 +921,7 @@ inline __device__ void hip_wave32_cholesky_solve_reg_core(
             if (lane > j)
                 val0 -= factors[j] * pivot;
             __builtin_amdgcn_sched_barrier(0);
-        }
+        });
 
         float u01[r];
 #pragma unroll
@@ -895,13 +964,10 @@ inline __device__ void hip_wave32_cholesky_solve_reg_core(
         }
 
         float my_solve_inv_diag1 = 1.0f;
-#pragma unroll
-        for (int j = 0; j < r; ++j) {
+        hip_chol_columns<r>([&](auto tag) {
+            constexpr int j = decltype(tag)::value;
             float value = (lane >= j && lane < r) ? tail[j] : 0.0f;
-#pragma unroll
-            for (int k = 0; k < j; ++k) {
-                value -= tail[k] * readlane(tail[k], j);
-            }
+            value = hip_chol_update<j>(value, tail);
             const float diag_sq = readlane(value, j);
             const float inv_diag = (diag_sq > 0.0f) ? rsqrtf(diag_sq) : 0.0f;
             const float diag = diag_sq * inv_diag;
@@ -914,19 +980,27 @@ inline __device__ void hip_wave32_cholesky_solve_reg_core(
             const float pivot = readlane(val1, j);
             if (lane > j && lane < r)
                 val1 -= tail[j] * pivot;
-        }
+        });
 
         store_l(factors, u01, tail);
 
+        if (lane == r - 1)
+            val1 *= my_solve_inv_diag1;
 #pragma unroll
-        for (int i = r - 1; i >= 0; --i) {
-            float s = readlane(val1, i);
-#pragma unroll
-            for (int j = i + 1; j < r; ++j) {
-                s -= readlane(tail[i], j) * readlane(val1, j);
+        for (int i = r - 2; i >= 0; --i) {
+            float dot;
+            if (i == r - 2) {
+                dot = readlane(tail[i] * val1, r - 1);
+            } else {
+                float v = (lane > i && lane < r) ? (tail[i] * val1) : 0.0f;
+                v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xb1, 0xf, 0xf, true));
+                v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x4e, 0xf, 0xf, true));
+                v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x164, 0xf, 0xf, true));
+                v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x168, 0xf, 0xf, true));
+                dot = readlane(v, 0);
             }
             if (lane == i)
-                val1 = s * my_solve_inv_diag1;
+                val1 = (val1 - dot) * my_solve_inv_diag1;
         }
 
 #pragma unroll

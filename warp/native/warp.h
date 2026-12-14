@@ -75,6 +75,7 @@ WP_API void* wp_alloc_device_default(void* context, size_t s, const char* tag = 
 WP_API void*
 wp_alloc_device_async(void* context, size_t s, void* stream = WP_CURRENT_STREAM, const char* tag = nullptr);
 WP_API void* wp_alloc_graph_resident_array(void* context, size_t s);
+WP_API void* wp_alloc_graph_resident_array_ex(void* context, size_t s, uint64_t* resident_capture_id);
 WP_API void* wp_alloc_device_managed(void* context, size_t s, const char* tag = nullptr);
 
 WP_API void wp_free_host(void* ptr);
@@ -847,6 +848,7 @@ WP_API int wp_hip_graph_kernel_node_set_info(
     void** kernel_params
 );
 WP_API void* wp_hip_graph_get_conditional_parent(void* body_graph);
+WP_API int wp_hip_graph_matches_loop_wait(void* body_graph, void* seed, void* wait, void* predicate);
 WP_API void* wp_hip_graph_get_conditional_node(void* body_graph);
 WP_API void* wp_hip_graph_alloc_sideband(void* parent_graph, size_t nbytes);
 WP_API void* wp_hip_graph_alloc_host_params(void* parent_graph, size_t nbytes);

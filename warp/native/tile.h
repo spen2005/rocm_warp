@@ -6441,11 +6441,20 @@ inline CUDA_CALLABLE TileC& tile_diag_add(TileA& a, TileB& b, TileC& c)
     static_assert(ShapeC::dim(0) == ShapeA::dim(0), "Expected ShapeC::dim(0) == ShapeA::dim(0)");
     static_assert(ShapeC::dim(0) == ShapeC::dim(1), "Expected ShapeC::dim(0) == ShapeC::dim(1)");
 
-    c = a;
-
-    for (int t = WP_TILE_THREAD_IDX; t < ShapeA::dim(0); t += WP_TILE_BLOCK_DIM) {
-        c.data(tile_coord(t, t)) += b.data(tile_coord(t));
+    constexpr int n = ShapeA::dim(0);
+    constexpr int total = n * n;
+    if (c.initialized)
+        WP_TILE_SYNC();
+    WP_PRAGMA_UNROLL
+    for (int i = WP_TILE_THREAD_IDX; i < total; i += WP_TILE_BLOCK_DIM) {
+        const int row = i / n;
+        const int col = i % n;
+        auto val = a.data(tile_coord(row, col));
+        if (row == col)
+            val += b.data(tile_coord(row));
+        c.data(tile_coord(row, col)) = val;
     }
+    c.initialized = true;
 
     WP_TILE_SYNC();
 

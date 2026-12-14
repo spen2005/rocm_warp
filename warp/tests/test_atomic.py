@@ -210,6 +210,29 @@ def test_atomic_add_half_neighbors(test, device):
             np.testing.assert_array_equal(old.numpy(), updates)
 
 
+def test_spatial_atomic_rounding(test, device):
+    @wp.kernel(module="unique", enable_backward=False)
+    def update(x: wp.array[wp.spatial_vector], y: wp.array2d[wp.spatial_vector], old: wp.array2d[wp.spatial_vector]):
+        i = wp.tid()
+        one = wp.spatial_vector(1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+        old[i, 0] = wp.atomic_add(x, 0, one)
+        old[i, 1] = wp.atomic_sub(x, 1, one)
+        old[i, 2] = wp.atomic_add(y, 0, 0, one)
+        old[i, 3] = wp.atomic_sub(y, 1, 0, one)
+
+    # Unit increments round away independently. Summing a wave first would
+    # change both the stored result and the values returned to later lanes.
+    values = np.full((2, 6), 2**24, dtype=np.float32)
+    values[1] *= -1
+    x = wp.array(values, dtype=wp.spatial_vector, device=device)
+    y = wp.array(values[:, None, :], dtype=wp.spatial_vector, device=device)
+    old = wp.empty((32, 4), dtype=wp.spatial_vector, device=device)
+    wp.launch(update, dim=32, inputs=[x, y, old], device=device)
+    np.testing.assert_array_equal(x.numpy(), values)
+    np.testing.assert_array_equal(y.numpy(), values[:, None, :])
+    np.testing.assert_array_equal(old.numpy(), np.tile(values, (32, 2, 1)))
+
+
 def test_hip_uniform_atomic_rounding(test, device, dtype):
     from warp._src import context
 
@@ -908,6 +931,7 @@ for dtype in (wp.float32, wp.float64):
         dtype=dtype,
     )
 
+add_function_test(TestAtomic, "test_spatial_atomic_rounding", test_spatial_atomic_rounding, devices=devices)
 add_function_test(TestAtomic, "test_atomic_vec2", test_atomic_vec2, devices=devices)
 add_function_test(TestAtomic, "test_atomic_vec3", test_atomic_vec3, devices=devices)
 add_function_test(TestAtomic, "test_atomic_vec4", test_atomic_vec4, devices=devices)

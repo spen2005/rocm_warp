@@ -118,6 +118,41 @@ template <typename T> bool scan_device_temp_storage_size(void* context, int n, s
     return true;
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+template <typename T, int BLOCK_SIZE = 256>
+__global__ void single_block_scan_kernel(
+    const T* __restrict__ values_in,
+    T* __restrict__ values_out,
+    int n,
+    bool inclusive
+)
+{
+    using BlockScan = hipcub::BlockScan<T, BLOCK_SIZE>;
+    __shared__ typename BlockScan::TempStorage temp_storage;
+
+    T carry = T(0);
+    const int tid = threadIdx.x;
+    for (int base = 0; base < n; base += BLOCK_SIZE) {
+        const int idx = base + tid;
+        const T val = (idx < n) ? values_in[idx] : T(0);
+        T scanned;
+        T block_aggregate;
+        if (inclusive) {
+            BlockScan(temp_storage).InclusiveSum(val, scanned, block_aggregate);
+        } else {
+            BlockScan(temp_storage).ExclusiveSum(val, scanned, block_aggregate);
+        }
+        if (idx < n) {
+            values_out[idx] = carry + scanned;
+        }
+        carry = carry + block_aggregate;
+        if (base + BLOCK_SIZE < n) {
+            __syncthreads();
+        }
+    }
+}
+#endif
+
 template <typename T>
 bool scan_device(
     const T* values_in,
@@ -141,6 +176,30 @@ bool scan_device(
     ContextGuard guard(wp_cuda_context_get_current());
 
     cudaStream_t stream = static_cast<cudaStream_t>(wp_cuda_stream_get_current());
+
+#if defined(__HIP_PLATFORM_AMD__)
+    // Single-workgroup LDS scan fast path for small contiguous 1D arrays (n <= 16384):
+    // 1 kernel launch and zero temporary memory allocation.
+    if (n <= 16384 && type_length == 1 && in_stride == 1 && out_stride == 1) {
+        if (temp_storage != nullptr) {
+            // Preserve caller temp_storage size validation when explicitly supplied.
+            size_t scan_temp_size = 0;
+            if (!scan_query_temp_size<T>(n, inclusive, stream, scan_temp_size))
+                return false;
+            if (temp_storage_bytes < scan_temp_size) {
+                wp::set_error_string(
+                    "Warp error: array_scan() temporary storage is too small: %zu bytes required, %zu bytes provided",
+                    scan_temp_size, temp_storage_bytes
+                );
+                return false;
+            }
+        }
+        if (n <= 0)
+            return true;
+        single_block_scan_kernel<T, 256><<<1, 256, 0, stream>>>(values_in, values_out, n, inclusive);
+        return check_cuda(cudaGetLastError());
+    }
+#endif
 
     // Stop if CUB cannot size its temporary storage; otherwise the scan could
     // continue without valid temporary storage.

@@ -202,7 +202,440 @@ def _last_block_reset_snippet(pad: str) -> list[str]:
     ]
 
 
-def _build_pattern1_fast_func(fn, lines_cache: dict, pure_cache: dict) -> tuple[str, str] | None:
+def _numeric_record_field(var):
+    """Return a numeric object's size in 32-bit words, accepting no pointers or arrays."""
+    ty = var.ctype()
+    if ty in ("bool", "wp::float32", "wp::int32"):
+        return 1
+    vec = re.fullmatch(r"wp::vec_t<(\d+), wp::(?:float32|int32)>", ty)
+    if vec:
+        return int(vec[1])
+    mat = re.fullmatch(r"wp::mat_t<(\d+), (\d+), wp::(?:float32|int32)>", ty)
+    return int(mat[1]) * int(mat[2]) if mat else 0
+
+
+# Recognize complete generated statements. Calls have flat SSA operands, and pointer
+# temporaries may only be created by a typed address expression and consumed by load.
+_RECORD_VALUE_OPS = frozenset(
+    "abs add copy cross cw_mul div dot extract float int iter_next length max mul neg normalize range sign slice_t sqrt sub transpose unot where".split()
+)
+_RECORD_UPDATES = frozenset(("assign", "assign_inplace", "add_inplace"))
+_RECORD_VAR = r"var_\w+"
+_RECORD_CALL = re.compile(
+    rf"((?:wp::)?[A-Za-z_]\w*(?:<[0-9]+>|<\d+, (?:\d+, )?wp::(?:float32|int32)>)?)"
+    rf"\((({_RECORD_VAR})(?:, {_RECORD_VAR})*)?\)"
+)
+_RECORD_LABEL = r"(?:start|end)_(?:for|while)_\d+"
+_RECORD_FLOW = re.compile(
+    rf"(?:{_RECORD_LABEL}:;|goto {_RECORD_LABEL};|"
+    rf"if \(iter_cmp\(({_RECORD_VAR})\) == 0\) goto {_RECORD_LABEL};|"
+    rf"if \(\(({_RECORD_VAR})\) == false\) goto {_RECORD_LABEL};|if \(!?({_RECORD_VAR})\) \{{)"
+)
+
+
+def _checkpoint_pure_producer(fn):
+    def supported_type(t):
+        types = warp._src.types
+        if types.is_native_type(t):
+            return False
+        if types.is_reference(t):
+            return not types.is_reference(t.value_type) and supported_type(t.value_type)
+        if types.is_array(t):
+            return (
+                types.matches_array_class(t, types.array)
+                and not types.is_reference(t.dtype)
+                and supported_type(t.dtype)
+            )
+        if isinstance(t, warp._src.codegen.Struct):
+            return all(not types.is_reference(v.type) and supported_type(v.type) for v in t.vars.values())
+        ctype = warp._src.codegen.Var.type_to_ctype(t)
+        return ctype in ("bool", "wp::int32", "wp::float32", "wp::range_t", "wp::slice_t") or bool(
+            re.fullmatch(r"wp::(?:vec_t<\d+, |mat_t<\d+, \d+, )wp::(?:int32|float32)>", ctype)
+        )
+
+    pending = [fn]
+    seen = set()
+    while pending:
+        sub = pending.pop()
+        if sub in seen:
+            continue
+        seen.add(sub)
+        adj = sub.adj
+        if (
+            sub.native_snippet is not None
+            or sub.replay_snippet is not None
+            or not adj
+            or len(adj.blocks) != 1
+            or adj.ref_params
+            or any("*" in v.ctype() or "&" in v.ctype() for v in [*adj.args, *(adj.return_var or ())])
+        ):
+            return False
+        local = {v.emit(): v for v in [*adj.args, *adj.variables]}
+        if any(not supported_type(v.type) for v in [*local.values(), *(adj.return_var or ())]):
+            return False
+        results = {f"ret_{i}": v for i, v in enumerate(adj.return_var or ())}
+        funcs = {child.native_func: child for child in adj.called_user_functions}
+        structs = {v.ctype() for v in local.values() if isinstance(v.type, warp._src.codegen.Struct)}
+        # The builder records external builtin contracts as None. Require this independent
+        # provenance check even when a custom builtin emits text identical to a Warp builtin.
+        if adj.hip_scalar_calls is None or not adj.hip_scalar_calls <= (
+            _RECORD_VALUE_OPS | _RECORD_UPDATES | structs | {"address", "load", "vector", "matrix", "slice", "bool"}
+        ):
+            return False
+        args = {v.emit() for v in adj.args}
+        pointers = {k for k, v in local.items() if "*" in v.ctype() or "&" in v.ctype()}
+        defined_pointers = set()
+        for line in adj.blocks[0].body_forward:
+            code = line.strip()
+            if "\n" in code or "\r" in code or code.endswith(("\\", "??/")):
+                return False
+            if not code or code.startswith("//") or re.fullmatch(r'#line [0-9]+(?: "[^"\n]*")?', code):
+                continue
+            if code in ("else {", "}", "return;"):
+                continue
+            flow = _RECORD_FLOW.fullmatch(code)
+            if flow:
+                if any(v not in local or v in pointers for v in flow.groups() if v is not None):
+                    return False
+                continue
+            ret = re.fullmatch(rf"return ({_RECORD_VAR});", code)
+            if ret:
+                if ret[1] not in local or ret[1] in pointers:
+                    return False
+                continue
+            field = re.fullmatch(rf"({_RECORD_VAR})\.(\w+) = ({_RECORD_VAR});", code)
+            if field:
+                instance = local.get(field[1])
+                if not instance or not isinstance(instance.type, warp._src.codegen.Struct):
+                    return False
+                dst = instance.type.vars.get(field[2])
+                src = local.get(field[3])
+                if not dst or not src or not _numeric_record_field(dst) or dst.ctype() != src.ctype():
+                    return False
+                continue
+            stmt = re.fullmatch(rf"(?:(ret_\d+|{_RECORD_VAR}) = )?([^;]+);", code)
+            if not stmt:
+                return False
+            dest, rhs = stmt.groups()
+            dv = local.get(dest) or results.get(dest)
+            if dest is not None and (not dv or (dest in local and dv.constant is not None)):
+                return False
+            if rhs in local:
+                if (
+                    not dv
+                    or rhs in pointers
+                    or dest in pointers
+                    or (
+                        dv.ctype() != local[rhs].ctype()
+                        and not {dv.ctype(), local[rhs].ctype()} <= {"bool", "wp::int32", "wp::float32"}
+                    )
+                ):
+                    return False
+                continue
+            if dest in results:
+                return False
+            address = re.fullmatch(rf"&\(\(({_RECORD_VAR})\)\.(\w+)\)", rhs)
+            if address:
+                base = local.get(address[1])
+                if (
+                    dest not in pointers
+                    or dest in defined_pointers
+                    or not base
+                    or not isinstance(base.type, warp._src.codegen.Struct)
+                    or address[2] not in base.type.vars
+                    or dv.ctype() != base.type.vars[address[2]].ctype() + "*"
+                ):
+                    return False
+                defined_pointers.add(dest)
+                continue
+            comparison = re.fullmatch(rf"\(({_RECORD_VAR}) (?:==|!=|>|<|>=|<=) ({_RECORD_VAR})\)", rhs)
+            logical = re.fullmatch(rf"({_RECORD_VAR}) (?:&&|\|\|) ({_RECORD_VAR})", rhs)
+            if comparison or logical:
+                if (
+                    not dv
+                    or dv.ctype() != "bool"
+                    or any(
+                        n not in local or not _numeric_record_field(local[n]) for n in (comparison or logical).groups()
+                    )
+                ):
+                    return False
+                continue
+            call = _RECORD_CALL.fullmatch(rhs)
+            if not call:
+                return False
+            name = call[1]
+            ops = call[2].split(", ") if call[2] else []
+            if any(v not in local for v in ops):
+                return False
+            if name == "wp::address":
+                if (
+                    dest not in pointers
+                    or dest in defined_pointers
+                    or len(ops) != 2
+                    or pointers.intersection(ops)
+                    or not warp._src.types.is_array(local[ops[0]].type)
+                    or local[ops[1]].ctype() != "wp::int32"
+                    or dv.ctype() != warp._src.codegen.Var.type_to_ctype(local[ops[0]].type.dtype) + "*"
+                ):
+                    return False
+                defined_pointers.add(dest)
+                continue
+            if name == "wp::load":
+                if (
+                    not dv
+                    or len(ops) not in (1, 3)
+                    or ops[0] not in defined_pointers
+                    or local[ops[0]].ctype() != dv.ctype() + "*"
+                    or pointers.intersection(ops[1:])
+                ):
+                    return False
+                continue
+            if dest in pointers or pointers.intersection(ops):
+                return False
+            if name in funcs:
+                callee = funcs[name].adj
+                if not callee or callee.ref_params:
+                    return False
+                params = list(callee.args)
+                outs = list(callee.return_var or ())
+                if len(outs) == 1:
+                    if not dv or dv.ctype() != outs[0].ctype():
+                        return False
+                elif dest is not None:
+                    return False
+                else:
+                    out_actuals = ops[len(params) :]
+                    if (
+                        len(set(out_actuals)) != len(out_actuals)
+                        or set(out_actuals) & (args | set(ops[: len(params)]))
+                        or any(local[o].constant is not None for o in out_actuals)
+                    ):
+                        return False
+                    params.extend(outs)
+                if len(ops) != len(params) or any(
+                    local[o].ctype() != p.ctype() for o, p in zip(ops, params, strict=True)
+                ):
+                    return False
+            elif name.startswith("wp::") and name[4:] in _RECORD_UPDATES:
+                if dest or not ops or not _numeric_record_field(local[ops[0]]) or local[ops[0]].constant is not None:
+                    return False
+            elif name.startswith("wp::") and (
+                name[4:] in _RECORD_VALUE_OPS or re.fullmatch(r"wp::extract<[0-9]+>", name)
+            ):
+                if not dv:
+                    return False
+            elif dv and name == dv.ctype() and (name in structs or _numeric_record_field(dv)):
+                pass
+            else:
+                return False
+        pending.extend(adj.called_user_functions)
+    return True
+
+
+def _returned_input_fields(sub, result_i):
+    """Prove the result is always a by-value input plus a finite set of direct field assignments."""
+    adj = sub.adj
+    lines = [l.strip() for l in adj.blocks[0].body_forward if l.strip() and not l.strip().startswith(("//", "#line"))]
+    result = f"ret_{result_i}"
+    arg_names = [a.emit() for a in adj.args]
+    returned = set()
+    for i, line in enumerate(lines):
+        if line == "return;":
+            n = len(adj.return_var)
+            seq = lines[i - n : i]
+            if len(seq) != n or not all(re.fullmatch(rf"ret_{j} = var_\w+;", x) for j, x in enumerate(seq)):
+                return None
+            returned.add(seq[result_i].split()[2][:-1])
+    if lines[-1] != "return;" or len(returned) != 1:
+        return None
+    base = returned.pop()
+    if base not in arg_names:
+        return None
+    formal = adj.args[arg_names.index(base)]
+    if not isinstance(formal.type, warp._src.codegen.Struct) or formal.ctype() != adj.return_var[result_i].ctype():
+        return None
+    fields = set()
+    readers = set()
+    by_name = {s.native_func: s for s in adj.called_user_functions}
+    for line in lines:
+        if not re.search(rf"\b{base}\b", line):
+            continue
+        write = re.fullmatch(rf"{base}\.(\w+) = var_\w+;", line)
+        if write:
+            fields.add(write[1])
+            continue
+        read = re.fullmatch(rf"(var_\d+) = &\(\({base}\)\.\w+\);", line)
+        if read:
+            readers.add(read[1])
+            continue
+        if line == f"{result} = {base};":
+            continue
+        call = re.fullmatch(r"(?:var_\d+ = )?(\w+)\((.*)\);", line)
+        if not call or call[1] not in by_name:
+            return None
+        operands = _split_call_args(call[2])
+        if base not in operands or any(base in s and s != base for s in operands):
+            return None
+        args = by_name[call[1]].adj.args
+        for ai, operand in enumerate(operands):
+            if operand == base and (ai >= len(args) or args[ai].ctype() != formal.ctype()):
+                return None
+    # A pointer to an input field must be used exclusively by value loads.
+    for ptr in readers:
+        refs = [line for line in lines if re.search(rf"\b{ptr}\b", line)]
+        if not all(
+            re.fullmatch(rf"(?:{ptr} = &\(\({base}\)\.\w+\)|var_\d+ = wp::load\({ptr}\));", line) for line in refs
+        ):
+            return None
+    if not fields.issubset(formal.type.vars):
+        return None
+    return arg_names.index(base), sorted(fields)
+
+
+def _cold_record(fadj, cold_start, cold_end, cond, lines_cache, pure_cache):
+    """Checkpoint a single heavy pure producer at top level immediately before the cold branch."""
+    calls = {s.native_func: s for s in fadj.called_user_functions}
+    lines = fadj.blocks[0].body_forward
+    variables = {v.emit(): v for v in fadj.variables}
+    candidates = []
+    depth = 0
+    for i, line in enumerate(lines[:cold_start]):
+        code = line.strip()
+        if not code or code.startswith(("//", "#line")):
+            continue
+        m = _VOID_CALL_RE.fullmatch(code)
+        if depth == 0 and m and m[1] in calls and _transitive_lines(calls[m[1]], lines_cache) >= 500:
+            candidates.append((i, calls[m[1]], _split_call_args(m[2])))
+        depth += code.count("{") - code.count("}")
+    if len(candidates) != 1:
+        return None
+    cut, sub, operands = candidates[0]
+    if not _is_func_pure(sub, pure_cache) or not _checkpoint_pure_producer(sub):
+        return None
+    if any(
+        "*" in a.ctype() or "&" in a.ctype() or warp._src.types.is_warp_function_annotation(a.type)
+        for a in sub.adj.args
+    ):
+        return None
+    n = len(sub.adj.args)
+    actuals = {v.emit(): v for v in [*fadj.args, *fadj.variables]}
+    if len(operands) < n or any(
+        name not in actuals or actuals[name].ctype() != formal.ctype()
+        for name, formal in zip(operands[:n], sub.adj.args, strict=True)
+    ):
+        return None
+    outputs = operands[n:]
+    if not outputs or len(outputs) != len(sub.adj.return_var or ()) or len(set(outputs)) != len(outputs):
+        return None
+    if set(outputs).intersection(operands[:n]) or not all(re.fullmatch(r"var_\w+", name) for name in operands):
+        return None
+    # Saving happens at the branch, so all producer outputs must still be unchanged there.
+    for line in lines[cut + 1 : cold_start]:
+        s = line.strip()
+        if not s or s.startswith(("//", "#line")):
+            continue
+        m = re.fullmatch(r"(var_\d+) = wp::(?:copy|int)\(var_\w+\);", s)
+        if not m or m[1] in outputs:
+            return None
+    prior_tokens = {t for l in lines[:cut] if not l.strip().startswith(("//", "#line")) for t in _VAR_TOK_RE.findall(l)}
+    if set(outputs) & prior_tokens:
+        return None
+    # The branch must preserve its predicate for the subsequent phi merges.
+    if any(
+        re.search(rf"\b{cond}\b", ln)
+        for ln in lines[cold_start + 1 : cold_end]
+        if not ln.strip().startswith(("//", "#line"))
+    ):
+        return None
+    assignments = [m[1] for ln in lines[cut + 1 : cold_start] if (m := _LHS_RE.match(ln.strip()))]
+    if assignments.count(cond) != 1:
+        return None
+    # For a recorded cold row, the false input to the immediate phi merges is dead.
+    # Supply a defined numeric zero for where()'s unused argument.
+    phi_indices = set()
+    j = _next_code_idx(lines, cold_end + 1)
+    while j is not None:
+        m = _WHERE_RE.fullmatch(lines[j].strip())
+        if not m or m[2] != cond:
+            break
+        if m[1] == cond:
+            return None
+        phi_indices.add(j)
+        j = _next_code_idx(lines, j + 1)
+    fields = []
+    reconstruct = []
+
+    def add_value(var, path):
+        size = _numeric_record_field(var)
+        if size:
+            fields.append((path, size, var.ctype() == "bool"))
+            return True
+        if not isinstance(var.type, warp._src.codegen.Struct):
+            return False
+        return all(add_value(v, f"{path}.{name}") for name, v in var.type.vars.items())
+
+    for i, name in enumerate(outputs):
+        dst = variables.get(name)
+        if dst is None or dst.ctype() != sub.adj.return_var[i].ctype():
+            return None
+        refs = {
+            j
+            for j in range(cut + 1, len(lines))
+            if not lines[j].strip().startswith(("//", "#line")) and re.search(rf"\b{name}\b", lines[j])
+        }
+        if not refs:
+            continue
+        if (
+            refs.issubset(phi_indices)
+            and _numeric_record_field(dst)
+            and all(
+                (m := _WHERE_RE.fullmatch(lines[j].strip())) and m[4] == name and name not in m.groups()[:3]
+                for j in refs
+            )
+        ):
+            reconstruct.append(f"{name} = {{}};")
+            continue
+        if (
+            dst.ctype() == "bool"
+            and len(refs) == 1
+            and lines[next(iter(refs))].strip() == f"{cond} = wp::copy({name});"
+        ):
+            reconstruct.append(f"{name} = true;")
+            continue
+        restore = _returned_input_fields(sub, i) if isinstance(dst.type, warp._src.codegen.Struct) else None
+        if restore:
+            arg_i, changed = restore
+            reconstruct.append(f"{name} = {operands[arg_i]};")
+            if not all(add_value(dst.type.vars[f], f"{name}.{f}") for f in changed):
+                return None
+        elif not add_value(dst, name):
+            return None
+    words = sum(n for _, n, _ in fields)
+    if not 1 <= words <= 128:
+        return None
+    save, load = [], []
+    offset = 0
+    for path, size, is_bool in fields:
+        index = f"wp_cp_slot + {offset} * wp_cp_stride"
+        if is_bool:
+            save.append(f"__builtin_memcpy(wp_cp_data + ({index}), &{path}, sizeof(bool));")
+            load.append(f"__builtin_memcpy(&{path}, wp_cp_data + ({index}), sizeof(bool));")
+        else:
+            test = (
+                f"static_assert(sizeof({path}) == {size} * sizeof(int) && __is_trivially_copyable(decltype({path})));"
+            )
+            save.append(test)
+            # Use memcpy to preserve bits across integer storage. Adjacent replay lanes
+            # access adjacent words in each component plane.
+            for j in range(size):
+                elt = f"wp_cp_data + (wp_cp_slot + {offset + j} * wp_cp_stride)"
+                save.append(f"__builtin_memcpy({elt}, reinterpret_cast<const char*>(&{path}) + {4 * j}, 4);")
+                load.append(f"__builtin_memcpy(reinterpret_cast<char*>(&{path}) + {4 * j}, {elt}, 4);")
+        offset += size
+    return cut, words, save, reconstruct + load
+
+
+def _build_pattern1_fast_func(fn, lines_cache: dict, pure_cache: dict) -> tuple[str, str, str, int] | None:
     """Build `F_fast(...) -> bool` for Pattern 1.
 
     Matches a void `@wp.func` whose body has:
@@ -350,7 +783,75 @@ def _build_pattern1_fast_func(fn, lines_cache: dict, pure_cache: dict) -> tuple[
         "    return true;",
         "}",
     ]
-    return fast_name, "\n".join(func_lines) + "\n"
+    record = _cold_record(fadj, cold_start, cold_end, cond_cold, lines_cache, pure_cache)
+    if not record:
+        return fast_name, "\n".join(func_lines) + "\n", "", 0
+    cut, words, save, load = record
+    record_args = [
+        "    int wp_cp_idx",
+        "    wp::array_t<wp::int32> var__wp_cold_q",
+        "    wp::array_t<wp::int32> var__wp_cold_meta",
+    ]
+    # Classify and enqueue at a single call site so the producer results remain in scope.
+    # A record is optional: excess rows retain the original index and replay the whole producer.
+    write = "            var__wp_cold_q.data[wp_cq_slot] = wp_cp_idx;"
+    enq = _wave_enqueue_snippet("", "true", "wp_cp_idx")
+    enq[enq.index(write) : enq.index(write) + 1] = [
+        "            if (wp_cp_cold && wp_cq_slot < wp_cp_stride) {",
+        "                const int wp_cp_slot = wp_cq_slot;",
+        "                int* wp_cp_data = var__wp_cold_meta.data + 4;",
+        *["                " + line for line in save],
+        "                var__wp_cold_q.data[wp_cq_slot] = ~wp_cp_idx;",
+        "            } else {",
+        "                var__wp_cold_q.data[wp_cq_slot] = wp_cp_idx;",
+        "            }",
+    ]
+    fast_src = "\n".join(
+        [
+            f"static __device__ __forceinline__ void {fast_name}(",
+            ",\n".join(formal_args + record_args) + ")",
+            "{",
+            *var_decls,
+            *prefix_lines,
+            f"    const bool wp_cp_cold = {cond_cold};",
+            "    if (!wp_cp_cold) {",
+            *where_rewrites,
+            *[line.replace("return false;", "return;") for line in exit_lines],
+            "    }",
+            f"    const int wp_cp_stride = (var__wp_cold_meta.shape[0] - 4) / {words};",
+            *enq,
+            "}",
+        ]
+    )
+    replay_src = "\n".join(
+        [
+            f"static __device__ __forceinline__ void {fast_name}_replay(",
+            ",\n".join([*formal_args, "    const int* wp_cp_data", "    int wp_cp_stride", "    int wp_cp_slot"]) + ")",
+            "{",
+            *var_decls,
+            *f_lines[:cut],
+            "    if (wp_cp_slot >= 0) {",
+            *["        " + line for line in load],
+            "    } else {",
+            "    " + f_lines[cut],
+            "    }",
+            *f_lines[cut + 1 :],
+            "}",
+        ]
+    )
+    return fast_name, fast_src + "\n", replay_src + "\n", words
+
+
+def _only_range_uses_tid(body, tid_var, tid_line, rng_line):
+    """Candidate compaction can change the physical thread running each iteration."""
+    for i, line in enumerate(body):
+        stmt = line.strip()
+        if i in (tid_line, rng_line) or not stmt or stmt.startswith(("//", "#line")):
+            continue
+        # Include multi-result calls and predicates computed before the loop.
+        if "builtin_tid" in stmt or tid_var in _VAR_TOK_RE.findall(stmt):
+            return False
+    return True
 
 
 def _project_pattern1_grid_stride(
@@ -406,8 +907,9 @@ def _project_pattern1_grid_stride(
     if rng_var is None or rng_line is None:
         return None
 
-    # Verify lim_var and stride_var are uniform (not tid-tainted) and no control flow before loop.
-    tid_tainted = {tid_var}
+    if tid_var in (lim_var, stride_var) or not _only_range_uses_tid(body, tid_var, tid_line, rng_line):
+        return None
+
     uniform_pre_lines: list[str] = []
     for i in range(tid_line + 1, rng_line):
         s = body[i].strip()
@@ -415,17 +917,7 @@ def _project_pattern1_grid_stride(
             continue
         if re.search(r"\b(?:return|if)\b", s) or any(tok in s for tok in _FORBIDDEN_SIDE_EFFECT):
             return None
-        ml = _LHS_RE.match(s)
-        if ml:
-            rhs = s[ml.end() :]
-            if any(tok in tid_tainted for tok in _VAR_TOK_RE.findall(rhs)):
-                tid_tainted.add(ml[1])
-            else:
-                uniform_pre_lines.append(body[i])
-        else:
-            uniform_pre_lines.append(body[i])
-    if lim_var in tid_tainted or stride_var in tid_tainted:
-        return None
+        uniform_pre_lines.append(body[i])
 
     idx_cmp = _next_code_idx(body, start_for + 1, end_for)
     if idx_cmp is None:
@@ -544,7 +1036,7 @@ def _project_pattern1_grid_stride(
     built = _build_pattern1_fast_func(target_fn, lines_cache, pure_cache)
     if built is None:
         return None
-    fast_fn_name, fast_fn_src = built
+    fast_fn_name, fast_fn_src, replay_src, record_words = built
 
     # Compute reload_lines from filter_lines needed by heavy_lines.
     heavy_uses: set[str] = set()
@@ -553,8 +1045,6 @@ def _project_pattern1_grid_stride(
         if s and not s.startswith(("//", "#line")):
             heavy_uses.update(_VAR_TOK_RE.findall(s))
     heavy_uses.discard(idx_var)
-    if any(tok in tid_tainted for tok in heavy_uses):
-        return None
 
     reload_lines: list[str] = []
     if filter_lines:
@@ -624,12 +1114,30 @@ def _project_pattern1_grid_stride(
     # Build Kernel A (`_cold_fast`).
     use_grid_stride_fast = stride_arg_idx is not None
     fast_stride_expr = "wp_fc_grid_stride" if use_grid_stride_fast else stride_var
+    if record_words:
+        fast_op = f"{fast_fn_name}({call_args_str}, {idx_var}, var__wp_cold_q, var__wp_cold_meta);"
+        enq = []
+    else:
+        fast_op = f"wp_cold_need = {fast_fn_name}({call_args_str});"
+        enq = _wave_enqueue_snippet("        ", "wp_cold_need", idx_var)
     if filter_clean and skip_var is not None:
+        grid = ["    const wp::int32 wp_fc_grid_stride = static_cast<wp::int32>(gridDim.x * blockDim.x);"]
+        if use_grid_stride_fast and record_words:
+            # A nearly full single pass leaves the filter queue no work to
+            # compact. Give each wave three or four chunks in that regime.
+            # Keep the full grid for smaller inputs and multi-pass workloads.
+            grid = [
+                "    const wp::int32 wp_fc_width = static_cast<wp::int32>(gridDim.x * blockDim.x);",
+                f"    const bool wp_fc_fold = {lim_var} > wp_fc_width / 2 && {lim_var} <= wp_fc_width;",
+                "    const unsigned wp_fc_blocks = wp_fc_fold ? (gridDim.x + 3u) / 4u : gridDim.x;",
+                "    if (blockIdx.x >= wp_fc_blocks) return;",
+                "    const wp::int32 wp_fc_grid_stride = static_cast<wp::int32>(wp_fc_blocks * blockDim.x);",
+            ]
         fast_loop = [
             f"    __shared__ wp::int32 wp_fc_q[{q_size}];",
             "    const unsigned int wp_fc_max = __popc(static_cast<unsigned int>(__ballot(true)));",
             "    unsigned int wp_fc_cnt = 0u;",
-            f"    const wp::int32 wp_fc_grid_stride = static_cast<wp::int32>(gridDim.x * blockDim.x);",
+            *grid,
             f"    wp::int32 wp_fc_base = __builtin_amdgcn_readfirstlane({tid_var});",
             f"    while ({stride_var} > 0) {{",
             f"        while (wp_fc_cnt < wp_fc_max && wp_fc_base < {lim_var}) {{",
@@ -656,14 +1164,14 @@ def _project_pattern1_grid_stride(
             "        const unsigned int wp_fc_take = (wp_fc_cnt >= wp_fc_max) ? wp_fc_max : wp_fc_cnt;",
             "        wp_fc_cnt -= wp_fc_take;",
             "        const unsigned int wp_fc_lane2 = threadIdx.x & 31u;",
-            "        bool wp_cold_need = false;",
+            *([] if record_words else ["        bool wp_cold_need = false;"]),
             "        if (wp_fc_lane2 < wp_fc_take) {",
             f"            {idx_var} = wp_fc_q[(threadIdx.x >> 5) * 64u + wp_fc_cnt + wp_fc_lane2];",
             *[f"            {ln.strip()}" for ln in reload_clean],
             *[f"            {ln.strip()}" for ln in heavy_prefix],
-            f"            wp_cold_need = {fast_fn_name}({call_args_str});",
+            f"            {fast_op}",
             "        }",
-            *_wave_enqueue_snippet("        ", "wp_cold_need", idx_var),
+            *enq,
             "    }",
         ]
     else:
@@ -671,8 +1179,9 @@ def _project_pattern1_grid_stride(
             "    const wp::int32 wp_fc_grid_stride = static_cast<wp::int32>(gridDim.x * blockDim.x);",
             f"    for ({idx_var} = {tid_var}; {stride_var} > 0 && {idx_var} < {lim_var}; {idx_var} += {fast_stride_expr}) {{",
             *[f"        {ln.strip()}" for ln in heavy_prefix],
-            f"        const bool wp_cold_need = {fast_fn_name}({call_args_str});",
-            *_wave_enqueue_snippet("        ", "wp_cold_need", idx_var),
+            *([] if record_words else ["        bool wp_cold_need;"]),
+            f"        {fast_op}",
+            *enq,
             "    }",
         ]
 
@@ -695,8 +1204,22 @@ def _project_pattern1_grid_stride(
         ]
     )
 
-    # Build Kernel B (`_cold_slow`) with static grid-stride (optimal for uniform per-item Pattern 1 work).
+    # Build Kernel B (`_cold_slow`) with a single unified call site and wave32 dynamic work-stealing
+    # to avoid double-inlining `target_fn` and eliminate heavy tail-wave stragglers.
     heavy_all_clean = [ln for ln in heavy_lines if not ln.lstrip().startswith("#line")]
+    ovf_filter_lines = (
+        [
+            *[f"                {ln.strip()}" for ln in filter_clean],
+            f"                wp_cs_run = !{skip_var};",
+        ]
+        if (filter_clean and skip_var is not None)
+        else []
+    )
+    if record_words:
+        heavy_all_clean = [
+            *heavy_prefix,
+            f"{fast_fn_name}_replay({call_args_str}, var__wp_cold_meta.data + 4, (var__wp_cold_meta.shape[0] - 4) / {record_words}, wp_cp_slot);",
+        ]
     kernel_b = "\n".join(
         [
             f'extern "C" __launch_bounds__(64) __global__ void {slow_name}(',
@@ -708,26 +1231,37 @@ def _project_pattern1_grid_stride(
             "    if (wp_cs_nq > var__wp_cold_q.shape[0]) wp_cs_nq = var__wp_cold_q.shape[0];",
             *var_decls,
             *[f"    {ln.strip()}" for ln in uniform_pre_clean],
-            "    const int wp_cs_tid = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);",
-            "    const int wp_cs_stride = static_cast<int>(gridDim.x * blockDim.x);",
-            "    if (wp_cs_ovf == 0) {",
-            "        for (int wp_cs_qi = wp_cs_tid; wp_cs_qi < wp_cs_nq; wp_cs_qi += wp_cs_stride) {",
-            f"            {idx_var} = var__wp_cold_q.data[wp_cs_qi];",
-            *[f"            {ln.strip()}" for ln in reload_clean],
-            *[f"            {ln.strip()}" for ln in heavy_all_clean],
+            "    const unsigned int wp_cs_lane = threadIdx.x & 31u;",
+            f"    const int wp_cs_lim = (wp_cs_ovf != 0) ? static_cast<int>({lim_var}) : wp_cs_nq;",
+            # Spread sparse, divergent replays across the available waves. Use a
+            # single queue-wide batch size so slots remain disjoint and exhaustive.
+            # Moderately filled queues still limit contention on the counter.
+            # Idle blocks still participate in the last-block reset.
+            "    const bool wp_cs_small = wp_cs_lim <= static_cast<long long>(gridDim.x) * blockDim.x / 2;",
+            "    const long long wp_cs_waves = static_cast<long long>(gridDim.x) * (blockDim.x >> 5);",
+            "    const int wp_cs_batch = wp_cs_lim <= wp_cs_waves ? 1 : (wp_cs_lim <= 2 * wp_cs_waves ? 2 : (wp_cs_lim <= 4 * wp_cs_waves ? 4 : 32));",
+            "    while (!wp_cs_small || wp_cs_batch < 32 || blockIdx.x < (gridDim.x + 3u) / 4u) {",
+            "        int wp_cs_base = 0;",
+            "        if (wp_cs_lane == 0u) {",
+            "            wp_cs_base = __hip_atomic_fetch_add(&var__wp_cold_meta.data[3], wp_cs_batch, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);",
             "        }",
-            "    } else {",
-            f"        for (int wp_cs_qi = wp_cs_tid; wp_cs_qi < {lim_var}; wp_cs_qi += wp_cs_stride) {{",
-            f"            {idx_var} = wp_cs_qi;",
-            *(
-                [
-                    *[f"            {ln.strip()}" for ln in filter_clean],
-                    f"            if ({skip_var}) continue;",
-                ]
-                if (filter_clean and skip_var is not None)
-                else []
-            ),
-            *[f"            {ln.strip()}" for ln in heavy_all_clean],
+            "        wp_cs_base = __builtin_amdgcn_readlane(wp_cs_base, 0);",
+            "        if (wp_cs_base >= wp_cs_lim) break;",
+            "        const int wp_cs_qi = wp_cs_base + static_cast<int>(wp_cs_lane);",
+            "        if (static_cast<int>(wp_cs_lane) < wp_cs_batch && wp_cs_qi < wp_cs_lim) {",
+            *(["            int wp_cp_slot = -1;"] if record_words else []),
+            "            bool wp_cs_run = true;",
+            "            if (wp_cs_ovf == 0) {",
+            f"                {idx_var} = var__wp_cold_q.data[wp_cs_qi];",
+            *([f"                if ({idx_var} < 0) {{ {idx_var} = ~{idx_var}; wp_cp_slot = wp_cs_qi; }}"] if record_words else []),
+            *[f"                {ln.strip()}" for ln in reload_clean],
+            "            } else {",
+            f"                {idx_var} = wp_cs_qi;",
+            *ovf_filter_lines,
+            "            }",
+            "            if (wp_cs_run) {",
+            *[f"                {ln.strip()}" for ln in heavy_all_clean],
+            "            }",
             "        }",
             "    }",
             *_last_block_reset_snippet("    "),
@@ -742,6 +1276,7 @@ def _project_pattern1_grid_stride(
 
     meta = {
         "pattern": 1,
+        "record_words": record_words,
         "fast_name": fast_name,
         "slow_name": slow_name,
         "fast_block_dim": fast_bd,
@@ -752,7 +1287,7 @@ def _project_pattern1_grid_stride(
         "stride_arg_idx": stride_arg_idx,
         "force_inline_funcs": force_inline_funcs,
     }
-    return f"{fast_fn_src}\n{kernel_a}\n\n{kernel_b}\n", meta
+    return f"{fast_fn_src}\n{replay_src}\n{kernel_a}\n\n{kernel_b}\n", meta
 
 
 def _build_pattern2_fast_func(fn, lines_cache: dict, pure_cache: dict) -> tuple[str, str, list[int]] | None:
@@ -785,13 +1320,14 @@ def _build_pattern2_fast_func(fn, lines_cache: dict, pure_cache: dict) -> tuple[
     heavy_tokens = tuple(
         f"{sub.native_func}(" for sub in fadj.called_user_functions if _transitive_lines(sub, lines_cache) >= 500
     )
-    if not heavy_tokens:
-        return None
 
-    # 1. Scan pure prefix up to top-level `if (fast_cond) { ... return; }`.
+    # 1. Scan pure prefix up to top-level `if (fast_cond) { ... return; }` followed by a heavy tail.
+    #    Tiny pure early-return guards (e.g. `if (!enabled) { return zero; }`) before the main
+    #    fast branch are permitted in the prefix and rewritten to `return false;`.
     depth = 0
     fast_start = fast_end = None
     fast_cond = None
+    fallback_fast: tuple[int, int, str] | None = None
     i = 0
     while i < len(f_lines):
         s = f_lines[i].strip()
@@ -808,23 +1344,48 @@ def _build_pattern2_fast_func(fn, lines_cache: dict, pure_cache: dict) -> tuple[
                 last_inner = end_i - 1
                 while last_inner > i and (not f_lines[last_inner].strip() or f_lines[last_inner].strip().startswith(("//", "#line"))):
                     last_inner -= 1
+                tail_code_lines = sum(
+                    1
+                    for ln in f_lines[end_i + 1 :]
+                    if ln.strip() and not ln.strip().startswith(("//", "#line"))
+                )
                 tail_text = "\n".join(f_lines[end_i + 1 :])
-                if (
-                    last_inner > i
-                    and f_lines[last_inner].strip() == "return;"
-                    and any(tok in tail_text for tok in heavy_tokens)
-                ):
-                    fast_start, fast_end, fast_cond = i, end_i, m_if[1]
-                    break
+                tail_is_heavy = (
+                    (bool(heavy_tokens) and any(tok in tail_text for tok in heavy_tokens))
+                    or tail_code_lines >= 500
+                )
+                if last_inner > i and f_lines[last_inner].strip() == "return;" and tail_is_heavy:
+                    inner_code_lines = sum(
+                        1
+                        for ln in f_lines[i + 1 : end_i]
+                        if ln.strip() and not ln.strip().startswith(("//", "#line"))
+                    )
+                    if inner_code_lines >= 40:
+                        fast_start, fast_end, fast_cond = i, end_i, m_if[1]
+                        break
+                    if fallback_fast is None:
+                        fallback_fast = (i, end_i, m_if[1])
+                    # Verify this small early-return guard is pure, then continue scanning prefix.
+                    guard_text = "\n".join(f_lines[i + 1 : end_i])
+                    if (
+                        any(tok in guard_text for tok in _FORBIDDEN_SIDE_EFFECT)
+                        or "goto " in guard_text
+                        or any(tok in guard_text for tok in impure_tokens)
+                    ):
+                        break
+                    i = end_i + 1
+                    continue
         if any(tok in s for tok in _FORBIDDEN_SIDE_EFFECT) or "goto " in s or s == "return;":
-            return None
+            break
         if any(tok in s for tok in impure_tokens):
-            return None
+            break
         depth += s.count("{") - s.count("}")
         if depth < 0:
             return None
         i += 1
 
+    if fast_start is None and fallback_fast is not None:
+        fast_start, fast_end, fast_cond = fallback_fast
     if fast_start is None or fast_end is None or fast_cond is None:
         return None
 
@@ -886,7 +1447,11 @@ def _build_pattern2_fast_func(fn, lines_cache: dict, pure_cache: dict) -> tuple[
     if var_decls is None:
         return None
 
-    prefix_lines = ["    " + ln for ln in f_lines[:fast_start] if not ln.lstrip().startswith("#line")]
+    prefix_lines = [
+        ("    " + ln.replace("return;", "return false;") if ln.strip() == "return;" else "    " + ln)
+        for ln in f_lines[:fast_start]
+        if not ln.lstrip().startswith("#line")
+    ]
     body_text = "\n".join(prefix_lines + rewritten_inner)
 
     # Filter formal input args to only those actually referenced by G_fast.
@@ -1393,6 +1958,273 @@ def _project_pattern2_loop_internal(
     return f"{fast_fn_src}\n{kernel_a}\n\n{kernel_b}\n", meta
 
 
+def _project_pattern2_direct(
+    adj,
+    options: dict,
+    forward_name: str,
+    forward_args: str,
+    forward_body: str,
+    lines_cache: dict,
+    pure_cache: dict,
+) -> tuple[str, dict] | None:
+    """Pattern 2 (direct 1D): 1D kernel with a loop calling a heavy `@wp.func`
+    whose body has a pure fast early-return branch before a heavy cold tail
+    (e.g. polymorphic joint/constraint evaluators).
+    """
+    orig_body = adj.blocks[0].body_forward
+    callee_by_name = {fn.native_func: fn for fn in adj.called_user_functions}
+
+    # Find tid_var in original body.
+    tid_var = None
+    for ln in orig_body:
+        mt = _TID_RE.fullmatch(ln.strip())
+        if mt:
+            tid_var = mt[1]
+            break
+    if tid_var is None:
+        return None
+
+    # Locate a single heavy `@wp.func` call `G(...)` inside a loop nest in orig_body.
+    target_fn = None
+    target_call_idx = None
+    loop_stack: list[tuple[str, int]] = []
+    target_outer_loop_id = None
+    target_outer_start = None
+    for i, ln in enumerate(orig_body):
+        s = ln.strip()
+        if not s or s.startswith(("//", "#line")):
+            continue
+        ms = _START_FOR_RE.fullmatch(s)
+        if ms:
+            loop_stack.append((ms[1], i))
+            continue
+        me = _END_FOR_RE.fullmatch(s)
+        if me:
+            if loop_stack and loop_stack[-1][0] == me[1]:
+                loop_stack.pop()
+            continue
+        if loop_stack:
+            mc = _VOID_CALL_RE.fullmatch(s)
+            if mc and mc[1] in callee_by_name:
+                cand = callee_by_name[mc[1]]
+                if _transitive_lines(cand, lines_cache) >= 1000:
+                    if target_fn is not None:
+                        return None
+                    target_fn = cand
+                    target_call_idx = i
+                    target_outer_loop_id, target_outer_start = loop_stack[0]
+
+    if target_fn is None or target_call_idx is None or target_outer_loop_id is None or target_outer_start is None:
+        return None
+
+    # Locate matching `end_for_<outer_id>:;` in orig_body.
+    outer_end_label = f"end_for_{target_outer_loop_id}:;"
+    target_outer_end = None
+    for i in range(target_call_idx + 1, len(orig_body)):
+        if orig_body[i].strip() == outer_end_label:
+            target_outer_end = i
+            break
+    if target_outer_end is None:
+        return None
+
+    impure_other_tokens = tuple(
+        f"{name}("
+        for name, fn in callee_by_name.items()
+        if fn is not target_fn and not _is_func_pure(fn, pure_cache)
+    )
+
+    # Verify NO global writes or impure calls inside the outer loop (other than target_fn).
+    for i in range(target_outer_start, target_outer_end + 1):
+        if i == target_call_idx:
+            continue
+        s = orig_body[i].strip()
+        if not s or s.startswith(("//", "#line")):
+            continue
+        if any(tok in s for tok in _FORBIDDEN_SIDE_EFFECT) or any(tok in s for tok in impure_other_tokens):
+            return None
+
+    # Verify NO global writes or impure calls BEFORE the outer loop on any path that can reach
+    # the outer loop (top-level `if (cond) { ... return; }` early-return blocks are safe because
+    # threads taking them return immediately and never reach the loop).
+    i = 0
+    depth = 0
+    while i < target_outer_start:
+        s = orig_body[i].strip()
+        if not s or s.startswith(("//", "#line")):
+            i += 1
+            continue
+        if depth == 0:
+            m_if = _IF_VAR_RE.fullmatch(s)
+            if m_if:
+                eb = _find_matching_brace(orig_body, i)
+                if eb is not None and eb < target_outer_start:
+                    last_in = eb - 1
+                    while last_in > i and (
+                        not orig_body[last_in].strip() or orig_body[last_in].strip().startswith(("//", "#line"))
+                    ):
+                        last_in -= 1
+                    if last_in > i and orig_body[last_in].strip() == "return;":
+                        i = eb + 1
+                        continue
+        if any(tok in s for tok in _FORBIDDEN_SIDE_EFFECT) or any(tok in s for tok in impure_other_tokens):
+            return None
+        depth += s.count("{") - s.count("}")
+        if depth < 0:
+            return None
+        i += 1
+
+    # Verify disjointness: no array written via `wp::array_store(arr, ...)` is also read in
+    # `forward_body` or passed to any callee (so fast threads completing in Kernel A cannot
+    # mutate inputs read by cold threads in Kernel B).
+    written_arrays = set(_ARRAY_STORE_RE.findall(forward_body))
+    if written_arrays:
+        callee_tokens = tuple(f"{name}(" for name in callee_by_name)
+        for wa in written_arrays:
+            wa_re = re.compile(rf"\b{re.escape(wa)}\b")
+            for ln in forward_body.splitlines():
+                s = ln.strip()
+                if not s or s.startswith(("//", "#line")):
+                    continue
+                if f"wp::array_store({wa}," in s:
+                    continue
+                if (
+                    f"wp::address({wa}," in s
+                    or f"wp::index({wa}," in s
+                    or re.search(rf"wp::load\([^;]*,\s*{re.escape(wa)}\b", s)
+                    or (any(tok in s for tok in callee_tokens) and wa_re.search(s))
+                ):
+                    return None
+
+    # Build G_fast(...) -> bool.
+    built = _build_pattern2_fast_func(target_fn, lines_cache, pure_cache)
+    if built is None:
+        return None
+    fast_fn_name, fast_fn_src, used_in_indices = built
+    num_in_args = len([a for a in target_fn.adj.args if not warp._src.types.is_warp_function_annotation(a.type)])
+    num_ret_args = len(target_fn.adj.return_var)
+
+    # Locate the single call to `target_fn.native_func(` in forward_body.
+    fb_lines = forward_body.splitlines()
+    call_pat = f"{target_fn.native_func}("
+    fb_call_indices = [idx for idx, ln in enumerate(fb_lines) if call_pat in ln]
+    if len(fb_call_indices) != 1:
+        return None
+    fb_call_idx = fb_call_indices[0]
+    mc_fb = _VOID_CALL_RE.fullmatch(fb_lines[fb_call_idx].strip())
+    if not mc_fb or mc_fb[1] != target_fn.native_func:
+        return None
+    call_args = _split_call_args(mc_fb[2])
+    if len(call_args) != num_in_args + num_ret_args:
+        return None
+    kept_args = [call_args[idx] for idx in used_in_indices] + call_args[num_in_args:]
+
+    # Build Kernel A (`_cold_fast`): rewrite target call to `if (G_fast(...)) { wp_hit_cold = true; goto wp_cf_done; }`
+    # and all top-level `return;` / `continue;` (outside loops) to `goto wp_cf_done;`.
+    fast_body_lines: list[str] = []
+    fb_loop_depth = 0
+    for idx_ln, ln in enumerate(fb_lines):
+        if ln.lstrip().startswith("#line"):
+            continue
+        s_ln = ln.strip()
+        if _START_FOR_RE.fullmatch(s_ln) or s_ln.startswith("start_while_"):
+            fb_loop_depth += 1
+        elif _END_FOR_RE.fullmatch(s_ln) or s_ln.startswith("end_while_"):
+            fb_loop_depth = max(0, fb_loop_depth - 1)
+        if idx_ln == fb_call_idx:
+            pad = ln[: len(ln) - len(ln.lstrip())]
+            fast_body_lines.append(
+                f"{pad}if ({fast_fn_name}({', '.join(kept_args)})) {{ wp_hit_cold = true; goto wp_cf_done; }}"
+            )
+        elif s_ln == "return;" or (fb_loop_depth == 0 and s_ln == "continue;"):
+            pad = ln[: len(ln) - len(ln.lstrip())]
+            fast_body_lines.append(f"{pad}goto wp_cf_done;")
+        else:
+            fast_body_lines.append(ln)
+
+    extra_args = (
+        f"{forward_args},\n"
+        f"    wp::array_t<wp::int32> var__wp_cold_q,\n"
+        f"    wp::array_t<wp::int32> var__wp_cold_meta"
+    )
+    fast_name = forward_name + "_cold_fast"
+    slow_name = forward_name + "_cold_slow"
+    fast_bd = int(os.environ.get("WARP_HIP_COLD_SPLIT_FAST_BD", "128"))
+    if fast_bd not in (32, 64, 128, 256):
+        fast_bd = 128
+
+    kernel_a = "\n".join(
+        [
+            f'extern "C" __launch_bounds__({fast_bd}) __global__ void {fast_name}(',
+            f"    {extra_args})",
+            "{",
+            "    const size_t _idx = static_cast<size_t>(blockIdx.z * gridDim.y + blockIdx.y) * static_cast<size_t>(gridDim.x * blockDim.x) + static_cast<size_t>(blockIdx.x * blockDim.x + threadIdx.x);",
+            "    if (_idx >= dim.size) return;",
+            "    bool wp_hit_cold = false;",
+            *fast_body_lines,
+            "wp_cf_done:;",
+            *_wave_enqueue_snippet("    ", "wp_hit_cold", "static_cast<wp::int32>(_idx)"),
+            "}",
+        ]
+    )
+
+    # Build Kernel B (`_cold_slow`) from original `forward_body`.
+    rewritten_slow_body: list[str] = []
+    sb_loop_depth = 0
+    for ln in fb_lines:
+        if ln.lstrip().startswith("#line"):
+            continue
+        s_ln = ln.strip()
+        if _START_FOR_RE.fullmatch(s_ln) or s_ln.startswith("start_while_"):
+            sb_loop_depth += 1
+        elif _END_FOR_RE.fullmatch(s_ln) or s_ln.startswith("end_while_"):
+            sb_loop_depth = max(0, sb_loop_depth - 1)
+        if s_ln == "return;" or (sb_loop_depth == 0 and s_ln == "continue;"):
+            pad = ln[: len(ln) - len(ln.lstrip())]
+            rewritten_slow_body.append(f"    {pad}goto wp_cs_next;")
+        else:
+            rewritten_slow_body.append(f"    {ln}")
+
+    kernel_b = "\n".join(
+        [
+            f'extern "C" __launch_bounds__(64) __global__ void {slow_name}(',
+            f"    {extra_args})",
+            "{",
+            "    int wp_cs_nq = __hip_atomic_load(&var__wp_cold_meta.data[0], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);",
+            "    if (wp_cs_nq <= 0) return;",
+            "    const int wp_cs_ovf = __hip_atomic_load(&var__wp_cold_meta.data[2], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);",
+            "    if (wp_cs_nq > var__wp_cold_q.shape[0]) wp_cs_nq = var__wp_cold_q.shape[0];",
+            "    const size_t wp_cs_tid = static_cast<size_t>(blockIdx.x * blockDim.x + threadIdx.x);",
+            "    const size_t wp_cs_stride = static_cast<size_t>(gridDim.x * blockDim.x);",
+            "    const size_t wp_cs_lim = (wp_cs_ovf != 0) ? dim.size : static_cast<size_t>(wp_cs_nq);",
+            "    for (size_t wp_cs_qi = wp_cs_tid; wp_cs_qi < wp_cs_lim; wp_cs_qi += wp_cs_stride) {",
+            "        const size_t _idx = (wp_cs_ovf != 0) ? wp_cs_qi : static_cast<size_t>(var__wp_cold_q.data[wp_cs_qi]);",
+            *rewritten_slow_body,
+            "    wp_cs_next:;",
+            "    }",
+            *_last_block_reset_snippet("    "),
+            "}",
+        ]
+    )
+
+    force_inline_funcs: list[str] = []
+    for sub in target_fn.adj.called_user_functions:
+        if _transitive_lines(sub, lines_cache) >= 200 and f"{sub.native_func}(" in fast_fn_src:
+            force_inline_funcs.append(sub.native_func)
+
+    meta = {
+        "pattern": 2,
+        "fast_name": fast_name,
+        "slow_name": slow_name,
+        "fast_block_dim": fast_bd,
+        "slow_block_dim": 64,
+        "num_args": len(adj.args),
+        "fast_writes_user_arrays": True,
+        "wg_filter_compact": False,
+        "force_inline_funcs": force_inline_funcs,
+    }
+    return f"{fast_fn_src}\n{kernel_a}\n\n{kernel_b}\n", meta
+
+
 _ARRAY_STORE_RE = re.compile(r"wp::array_store\((var_\w+),")
 _ARRAY_READ_RE = re.compile(r"wp::(?:address|load)\([^;]*\b(var_\w+)\b")
 
@@ -1588,6 +2420,41 @@ def _project_pattern3_early_return(
     return f"{kernel_a}\n\n{kernel_b}\n", meta
 
 
+def project_cold_branch_split_direct(
+    adj,
+    options: dict,
+    forward_name: str,
+    forward_args: str,
+    forward_body: str,
+) -> tuple[str, dict] | None:
+    """Emit Pattern 2 direct 1D cold-branch split siblings for grid-stride or non-grid-stride 1D kernels."""
+    if os.environ.get("WARP_HIP_COLD_SPLIT", "1") != "1":
+        return None
+    allowed = os.environ.get("WARP_HIP_COLD_SPLIT_PATTERNS", "1,2")
+    if "2" not in allowed:
+        return None
+    arch = str(options.get("output_arch", "")).partition(":")[0]
+    if (
+        arch != "gfx1201"
+        or (options.get("mode") or warp.config.mode or "release") != "release"
+        or options.get("verify_fp")
+        or warp.config.verify_fp
+        or options.get("verify_autograd_array_access")
+        or warp.config.verify_autograd_array_access
+        or adj.deterministic.enabled
+        or adj.emits_adjoint()
+        or adj.uses_grad_call
+        or adj.used_by_backward_kernel
+        or adj.force_adjoint_codegen
+        or adj.kernel_dim != 1
+        or adj.get_total_required_shared() > 0
+        or any(is_tile(v.type) or is_tile_stack(v.type) for v in adj.variables)
+        or not adj.blocks
+    ):
+        return None
+    return _project_pattern2_direct(adj, options, forward_name, forward_args, forward_body, {}, {})
+
+
 def project_cold_branch_split(
     adj,
     options: dict,
@@ -1600,9 +2467,10 @@ def project_cold_branch_split(
     if os.environ.get("WARP_HIP_COLD_SPLIT", "1") != "1":
         return None
     arch = str(options.get("output_arch", "")).partition(":")[0]
+    has_struct_arg = any(is_struct(a.type) for a in adj.args)
     if (
         arch != "gfx1201"
-        or options.get("mode", "release") != "release"
+        or (options.get("mode") or warp.config.mode or "release") != "release"
         or options.get("verify_fp")
         or warp.config.verify_fp
         or options.get("verify_autograd_array_access")
@@ -1615,7 +2483,6 @@ def project_cold_branch_split(
         or adj.kernel_dim not in (1, 2)
         or adj.get_total_required_shared() > 0
         or any(is_tile(v.type) or is_tile_stack(v.type) for v in adj.variables)
-        or any(is_struct(a.type) for a in adj.args)
         or not adj.blocks
     ):
         return None
@@ -1625,19 +2492,381 @@ def project_cold_branch_split(
     allowed = os.environ.get("WARP_HIP_COLD_SPLIT_PATTERNS", "1,2")
 
     if wgc_body is not None:
-        if adj.kernel_dim == 1 and "2" in allowed:
+        if adj.kernel_dim == 1 and "2" in allowed and not has_struct_arg:
             return _project_pattern2_loop_internal(
                 adj, options, forward_name, forward_args, forward_body, wgc_body, lines_cache, pure_cache
             )
         return None
-    if adj.kernel_dim == 1 and "1" in allowed:
+    if adj.kernel_dim == 1 and "1" in allowed and not has_struct_arg:
         res = _project_pattern1_grid_stride(
             adj, options, forward_name, forward_args, lines_cache, pure_cache
         )
         if res is not None:
             return res
-    if "3" in allowed:
+    if adj.kernel_dim == 1 and "2" in allowed:
+        res = _project_pattern2_direct(
+            adj, options, forward_name, forward_args, forward_body, lines_cache, pure_cache
+        )
+        if res is not None:
+            return res
+    if "3" in allowed and not has_struct_arg:
         return _project_pattern3_early_return(
             adj, options, forward_name, forward_args, forward_body, lines_cache, pure_cache
         )
     return None
+
+
+_CONST_DECL_RE = re.compile(r"^\s*const\s+.+?\b(var_\w+)\s*=\s*.+;\s*$")
+_LOCAL_DECL_RE = re.compile(r"^\s*(.+?)\s+(var_\w+)\s*;\s*$")
+_PARAM_NAME_RE = re.compile(r"\b(var_\w+|ret_\d+)\s*$")
+_GOTO_RE = re.compile(r"\bgoto\s+(\w+)\s*;")
+_LABEL_RE = re.compile(r"^\s*(\w+)\s*:\s*;?\s*$")
+
+
+def _isolated_projection(lines, source, result):
+    mentions = [line for line in lines if re.search(rf"\b(?:{source}|{result})\b", line)]
+    if len(mentions) != 1:
+        return False
+    match = re.fullmatch(rf"{source} = wp::mul\((var_\w+), (var_\w+)\);", mentions[0])
+    return bool(match and not {source, result}.intersection(match.groups()))
+
+
+def _aggregate_tail_returns(tail_name, params, args, lines):
+    """Replace complete tuples of simple output assignments with a single return."""
+    outputs = []
+    keep = []
+    for i, (param, arg) in enumerate(zip(params, args, strict=True)):
+        if not arg.startswith(("_tail_ret_", "&_tail_ret_")):
+            keep.append(i)
+            continue
+        match = re.fullmatch(r"(wp::(?:vec_t|mat_t)<[0-9, ]+wp::float32>)\s*&\s*(ret_\d+)", param)
+        if not match or match[2] != f"ret_{len(outputs)}":
+            return None
+        outputs.append(match.groups())
+    if len(outputs) < 2 or not lines:
+        return None
+
+    result_type = tail_name + "_result"
+    body = []
+    pending = []
+    for line in lines:
+        code = line.partition("//")[0].strip()
+        if not code:
+            body.append(line)
+            continue
+        if code == "return;":
+            if len(pending) != len(outputs):
+                return None
+            body.append(f"{line[:line.index('return')]}return {result_type}{{{', '.join(pending)}}};")
+            pending.clear()
+        elif re.search(r"\b(?:return|ret_\d+)\b", code):
+            match = re.fullmatch(r"ret_(\d+) = (var_\d+);", code)
+            if not match or int(match[1]) != len(pending):
+                return None
+            pending.append(match[2])
+        elif pending:
+            return None
+        else:
+            body.append(line)
+    if pending or code != "return;":
+        return None
+    decl = "struct " + result_type + " {\n" + "".join(f"    {t} {n};\n" for t, n in outputs) + "};\n"
+    assign = [f"    {n} = _tail_result.{n};" for _, n in outputs]
+    return result_type, decl, [params[i] for i in keep], [args[i] for i in keep], body, assign
+
+
+def maybe_outline_heavy_func_tail(
+    c_func_name: str,
+    return_type: str,
+    forward_args: list[str],
+    forward_body: str,
+    min_exec_lines: int = 800,
+    min_branch_lines: int = 80,
+    min_tail_lines: int = 600,
+    adj=None,
+) -> tuple[str, str] | None:
+    """Outline the cold tail after a heavy early-return branch of a large @wp.func.
+
+    On gfx1201, polymorphic dispatch helpers (e.g., multi-type joint/shape
+    evaluators with `if (kind == A) { ... return; } <huge tail for B, C, D>`)
+    get fully inlined into the calling kernel, merging all branches' live
+    ranges into 256 VGPRs + kilobytes of scratch spills. Outlining the tail
+    after the first heavy early-return branch into a `static WP_NOINLINE`
+    sibling keeps the early-return path completely inline (zero call overhead)
+    while preventing LLVM from allocating registers/stack for the tail on the
+    fast path.
+    """
+    if os.environ.get("WARP_HIP_OUTLINE_HEAVY_TAIL", "1") != "1":
+        return None
+    if "__syncthreads" in forward_body or "wp::tile_" in forward_body or "asm(" in forward_body:
+        return None
+
+    lines = forward_body.splitlines()
+    sep_indices = [i for i, ln in enumerate(lines) if ln.strip() == "//---------"]
+    if len(sep_indices) < 2:
+        return None
+    decl_start = sep_indices[0] + 1
+    exec_start = sep_indices[1] + 1
+    decl_lines = lines[decl_start : sep_indices[1]]
+    exec_lines = lines[exec_start:]
+    if len(exec_lines) < min_exec_lines:
+        return None
+
+    # Find the first top-level `if (var_X) { ... return; }` with >= min_branch_lines
+    # and >= min_tail_lines remaining after it.
+    split_idx = None
+    depth = 0
+    i = 0
+    n_exec = len(exec_lines)
+    while i < n_exec:
+        s = exec_lines[i].strip()
+        if depth == 0 and _IF_VAR_RE.match(s):
+            close_idx = _find_matching_brace(exec_lines, i)
+            if close_idx is None:
+                return None
+            # Check last non-blank/non-comment statement inside the if-block is a return.
+            last_stmt = ""
+            for j in range(close_idx - 1, i, -1):
+                sj = exec_lines[j].strip()
+                if sj and not sj.startswith(("//", "#line")):
+                    last_stmt = sj
+                    break
+            branch_len = close_idx - i
+            tail_len = n_exec - (close_idx + 1)
+            if (
+                (last_stmt == "return;" or last_stmt.startswith("return "))
+                and branch_len >= min_branch_lines
+                and tail_len >= min_tail_lines
+            ):
+                # Ensure next non-blank line is NOT `else`
+                nxt_i = _next_code_idx(exec_lines, close_idx + 1, n_exec)
+                if nxt_i is not None and not exec_lines[nxt_i].strip().startswith("else"):
+                    branch_start = i
+                    split_idx = close_idx + 1
+                    break
+            i = close_idx + 1
+            continue
+        depth += s.count("{") - s.count("}")
+        i += 1
+
+    if split_idx is None:
+        return None
+
+    prefix_lines = exec_lines[:split_idx]
+    tail_lines = exec_lines[split_idx:]
+    prefix_text = "\n".join(prefix_lines)
+    tail_text = "\n".join(tail_lines)
+
+    # Reject if any goto/label crosses the split boundary, or if kernel-only
+    # implicit vars (_idx, dim) appear in the tail.
+    prefix_labels = {m.group(1) for ln in prefix_lines if (m := _LABEL_RE.match(ln))}
+    tail_labels = {m.group(1) for ln in tail_lines if (m := _LABEL_RE.match(ln))}
+    prefix_gotos = set(_GOTO_RE.findall(prefix_text))
+    tail_gotos = set(_GOTO_RE.findall(tail_text))
+    if (prefix_gotos & tail_labels) or (tail_gotos & prefix_labels):
+        return None
+    if re.search(r"\b(_idx|dim)\b", tail_text):
+        return None
+
+    prefix_toks = set(re.findall(r"\b(var_\w+|ret_\d+)\b", prefix_text))
+    tail_toks = set(re.findall(r"\b(var_\w+|ret_\d+)\b", tail_text))
+
+    # Parse local declarations.
+    const_decls: dict[str, str] = {}
+    local_decls: dict[str, tuple[str, str]] = {}  # name -> (ctype, full_line)
+    other_decls: list[str] = []
+    for ln in decl_lines:
+        s = ln.strip()
+        if not s or s.startswith(("//", "#line")):
+            other_decls.append(ln)
+            continue
+        mc = _CONST_DECL_RE.match(ln)
+        if mc:
+            const_decls[mc.group(1)] = ln
+            continue
+        ml = _LOCAL_DECL_RE.match(ln)
+        if ml:
+            ctype, vname = ml.group(1).strip(), ml.group(2)
+            if "[" in vname or "[" in ctype:
+                return None
+            local_decls[vname] = (ctype, ln)
+            continue
+        # Unrecognized declaration (e.g. initialized non-const local); bail safely.
+        return None
+
+    # Identify live-across local variables.
+    live_locals: list[tuple[str, str]] = []
+    tail_only_decls: list[str] = []
+    prefix_keep_decls: list[str] = []
+    for ln in decl_lines:
+        s = ln.strip()
+        if not s or s.startswith(("//", "#line")):
+            prefix_keep_decls.append(ln)
+            continue
+        mc = _CONST_DECL_RE.match(ln)
+        if mc:
+            vname = mc.group(1)
+            if vname in prefix_toks:
+                prefix_keep_decls.append(ln)
+            if vname in tail_toks:
+                tail_only_decls.append(ln)
+            continue
+        ml = _LOCAL_DECL_RE.match(ln)
+        if ml:
+            vname = ml.group(2)
+            ctype = local_decls[vname][0]
+            in_p = vname in prefix_toks
+            in_t = vname in tail_toks
+            if in_p and in_t:
+                # Bail if address of live-across local is taken in prefix or tail.
+                if re.search(rf"&\s*\(*\s*{re.escape(vname)}\b", prefix_text) or re.search(
+                    rf"&\s*\(*\s*{re.escape(vname)}\b", tail_text
+                ):
+                    return None
+                prefix_keep_decls.append(ln)
+                live_locals.append((ctype, vname))
+            elif in_p:
+                prefix_keep_decls.append(ln)
+            elif in_t:
+                tail_only_decls.append(ln)
+
+    # Build tail helper parameter list from original forward_args + live_locals.
+    # 1. Strip `const T&` -> `T` for non-output params so calling the WP_NOINLINE
+    #    tail does not force caller locals onto scratch.
+    # 2. For 1D `wp::array_t<T>` params (verified via `adj.args`), pass compact
+    #    `(T* data, wp::int32 stride0, wp::int32 shape0)` (16B instead of 56B)
+    #    and reconstruct the local `wp::array_t<T>` inside the cold tail helper,
+    #    dramatically shrinking the caller's AMDGPU ABI call-frame scratch size.
+    # 3. For `ret_k` pointer outputs (`T* ret_k`), pass a tail-branch-local
+    #    temporary `&_tail_ret_k` and copy out `*ret_k = _tail_ret_k` after the
+    #    call so the caller's output variables never have their address taken
+    #    on the hot early-return path (keeping them in VGPRs instead of scratch).
+    arr1d_ctypes: dict[str, str] = {}
+    if adj is not None:
+        from warp._src.types import array as _wp_array  # noqa: PLC0415
+        from warp._src.types import matches_array_class as _matches_arr  # noqa: PLC0415
+
+        for a in getattr(adj, "args", ()):
+            if _matches_arr(a.type, _wp_array) and getattr(a.type, "ndim", 0) == 1:
+                arr1d_ctypes[f"var_{a.label}"] = a.ctype()
+
+    tail_params: list[str] = []
+    call_args: list[str] = []
+    tail_reconstruct_lines: list[str] = []
+    ret_pre_lines: list[str] = []
+    ret_post_lines: list[str] = []
+
+    for arg_decl in forward_args:
+        ad = arg_decl.strip()
+        if ad.startswith("wp::launch_bounds_t<") and ad.endswith(" dim"):
+            continue
+        mp = _PARAM_NAME_RE.search(ad)
+        if not mp:
+            return None
+        pname = mp.group(1)
+        if pname in tail_toks:
+            if pname.startswith("ret_") and (ad.endswith(f"* {pname}") or ad.endswith(f"& {pname}")):
+                is_ptr = ad.endswith(f"* {pname}")
+                val_type = ad[: -len(f"* {pname}")].strip()
+                tmp_ret = f"_tail_{pname}"
+                tail_params.append(ad)
+                call_args.append(f"&{tmp_ret}" if is_ptr else tmp_ret)
+                ret_pre_lines.append(f"    {val_type} {tmp_ret};")
+                ret_post_lines.append(f"    *{pname} = {tmp_ret};" if is_ptr else f"    {pname} = {tmp_ret};")
+                continue
+            if not pname.startswith("ret_") and ad.startswith("const ") and "& " in ad:
+                ad = ad[len("const ") :].replace("& ", " ", 1)
+            if pname in arr1d_ctypes and ad.startswith("wp::array_t<") and ad.endswith(f"> {pname}"):
+                elem_t = ad[len("wp::array_t<") : -len(f"> {pname}")].strip()
+                tail_params.append(f"{elem_t}* _d_{pname}")
+                tail_params.append(f"wp::int32 _s_{pname}")
+                tail_params.append(f"wp::int32 _n_{pname}")
+                call_args.append(f"{pname}.data")
+                call_args.append(f"{pname}.strides[0]")
+                call_args.append(f"{pname}.shape[0]")
+                tail_reconstruct_lines.append(f"    wp::array_t<{elem_t}> {pname};")
+                tail_reconstruct_lines.append(f"    {pname}.data = _d_{pname};")
+                tail_reconstruct_lines.append(f"    {pname}.grad = nullptr;")
+                tail_reconstruct_lines.append(f"    {pname}.strides[0] = _s_{pname};")
+                tail_reconstruct_lines.append(f"    {pname}.shape[0] = _n_{pname};")
+                tail_reconstruct_lines.append(f"    {pname}.ndim = 1;")
+                continue
+            tail_params.append(ad)
+            call_args.append(pname)
+
+    # A transform already passed by value carries its rotation and translation.
+    # Re-extract those values in the tail if both operands stay untouched on
+    # the path to the final, always-returning prefix branch.
+    rebuild = {}
+    live = {name: tp for tp, name in live_locals}
+    before = [line.partition("//")[0].strip() for line in prefix_lines[:branch_start]]
+    depth = 0
+    if any("goto " in ln or _LABEL_RE.match(ln) for ln in before):
+        before = []
+    for pos, line in enumerate(before):
+        depth += line.count("{") - line.count("}")
+        if depth:
+            continue
+        m = re.fullmatch(r"(var_\d+) = wp::transform_get_(rotation|translation)\((var_\d+)\);", line)
+        if not m or live.get(m[3]) != "wp::transform_t<wp::float32>":
+            continue
+        target = "wp::quat_t<wp::float32>" if m[2] == "rotation" else "wp::vec_t<3, wp::float32>"
+        if live.get(m[1]) != target:
+            continue
+        # A reference obtained earlier (e.g. wp::index) can still mutate
+        # either value without mentioning its name after the extraction.
+        # Only accept a single by-value definition and no earlier uses.
+        if not _isolated_projection(before[:pos], m[3], m[1]):
+            continue
+        if any(re.search(rf"\b({m[1]}|{m[3]}|goto)\b|[{{}}]", ln) for ln in before[pos + 1 :]):
+            continue
+        rebuild[m[1]] = line
+
+    for ctype, vname in live_locals:
+        if vname in rebuild:
+            tail_reconstruct_lines.append(f"    {ctype} {rebuild[vname]}")
+            continue
+        tail_params.append(f"{ctype} {vname}")
+        call_args.append(vname)
+
+    tail_name = f"{c_func_name}_hip_tail"
+    aggregate = _aggregate_tail_returns(tail_name, tail_params, call_args, tail_lines) if return_type == "void" else None
+    decl, helper_type = "", return_type
+    if aggregate:
+        helper_type, decl, tail_params, call_args, tail_lines, ret_post_lines = aggregate
+    tail_params_str = ",\n    ".join(tail_params)
+    tail_body_str = (
+        "    //---------\n"
+        "    // primal vars\n"
+        + ("\n".join(tail_reconstruct_lines) + "\n" if tail_reconstruct_lines else "")
+        + "\n".join(tail_only_decls)
+        + "\n    //---------\n"
+        + "\n".join(tail_lines)
+        + "\n"
+    )
+    tail_helper = (
+        f"\n{decl}static WP_NOINLINE CUDA_CALLABLE {helper_type} {tail_name}(\n"
+        f"    {tail_params_str})\n"
+        "{\n"
+        f"{tail_body_str}"
+        "}\n"
+    )
+
+    call_expr = f"{tail_name}({', '.join(call_args)})"
+    if aggregate:
+        tail_call_lines = [f"    const auto _tail_result = {call_expr};", *ret_post_lines, "    return;"]
+    elif return_type == "void":
+        tail_call_lines = ret_pre_lines + [f"    {call_expr};"] + ret_post_lines + ["    return;"]
+    else:
+        tail_call_lines = ret_pre_lines + [f"    {return_type} _tail_rv = {call_expr};"] + ret_post_lines + ["    return _tail_rv;"]
+
+    rewritten_body = (
+        "    //---------\n"
+        + "\n".join(prefix_keep_decls)
+        + "\n    //---------\n"
+        + "\n".join(prefix_lines)
+        + "\n"
+        + "\n".join(tail_call_lines)
+        + "\n"
+    )
+    return tail_helper, rewritten_body

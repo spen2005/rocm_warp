@@ -848,6 +848,35 @@ def test_condition_first_element(test, device):
             wp.capture_while(empty, lambda: None)
 
 
+def test_while_pending_fill(test, device):
+    with wp.ScopedDevice(device):
+        if not wp.is_conditional_graph_supported():
+            test.skipTest("Conditional graph nodes not supported")
+
+        condition = wp.zeros(1, dtype=int)
+        total = wp.zeros(1, dtype=int)
+        wp.load_module(device=device)
+        with wp.ScopedCapture(force_module_load=False) as branch:
+            condition.fill_(1)
+            wp.capture_if(condition, lambda: wp.launch(run_queued_iteration, 1, inputs=[condition, total]))
+        wp.capture_launch(branch.graph)
+        test.assertEqual(condition.numpy()[0], 0)
+        test.assertEqual(total.numpy()[0], 1)
+        total.zero_()
+
+        for batched in (False, True):
+            with wp.ScopedCapture(force_module_load=False) as capture:
+                if batched:
+                    total.zero_()
+                condition.fill_(3)
+                wp.capture_while(condition, lambda: wp.launch(run_queued_iteration, 1, inputs=[condition, total]))
+
+            for i in range(2):
+                wp.capture_launch(capture.graph)
+                test.assertEqual(condition.numpy()[0], 0)
+                test.assertEqual(total.numpy()[0], 3 if batched else 3 * (i + 1))
+
+
 def test_queued_while_capture(test, device):
     with wp.ScopedDevice(device):
         if not wp.is_conditional_graph_supported():
@@ -1546,6 +1575,7 @@ add_function_test(
     TestConditionalCaptures, "test_else_capture_with_subgraph", test_else_capture_with_subgraph, devices=devices
 )
 add_function_test(TestConditionalCaptures, "test_while_capture", test_while_capture, devices=cuda_devices)
+add_function_test(TestConditionalCaptures, "test_while_pending_fill", test_while_pending_fill, devices=cuda_devices)
 add_function_test(TestConditionalCaptures, "test_queued_while_capture", test_queued_while_capture, devices=cuda_devices)
 add_function_test(
     TestConditionalCaptures, "test_while_capture_with_subgraph", test_while_capture_with_subgraph, devices=devices

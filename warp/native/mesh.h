@@ -1417,6 +1417,7 @@ struct MeshRayHit {
     int face;
 };
 
+template <bool FastAabb>
 CUDA_CALLABLE WP_MESH_RAY_NOINLINE inline MeshRayHit mesh_query_ray_impl(
     uint64_t id,
     vec3 start,
@@ -1425,14 +1426,11 @@ CUDA_CALLABLE WP_MESH_RAY_NOINLINE inline MeshRayHit mesh_query_ray_impl(
     int root
 )
 {
-    MeshRayHit hit;
-    hit.face = -1;
-    hit.t = 0.0f;
-    hit.u = 0.0f;
-    hit.v = 0.0f;
-    hit.sign = 1.0f;
-    hit.normal = vec3(0.0f);
-
+    // Parallel rays on a slab face require an exact interval test.
+    if constexpr (FastAabb) {
+        if (!mesh_query_ray_use_fast_aabb(dir))
+            return mesh_query_ray_impl<false>(id, start, dir, max_t, root);
+    }
     Mesh mesh = mesh_get(id);
 
     const vec3 ray_dir = mesh_query_ray_safe_dir(dir);
@@ -1444,12 +1442,12 @@ CUDA_CALLABLE WP_MESH_RAY_NOINLINE inline MeshRayHit mesh_query_ray_impl(
     const BVHPackedNodeHalf root_upper = bvh_load_node(mesh.bvh.node_uppers, root_idx);
 
     float root_t = FLT_MAX;
-    if (!intersect_ray_aabb_fma(
-            rcp_dir, neg_origin_rcp, vec3(root_lower.x, root_lower.y, root_lower.z),
+    if (!mesh_query_ray_intersect_aabb(
+            start, dir, rcp_dir, neg_origin_rcp, FastAabb, vec3(root_lower.x, root_lower.y, root_lower.z),
             vec3(root_upper.x, root_upper.y, root_upper.z), root_t
         )
         || root_t >= max_t) {
-        return hit;
+        return MeshRayHit{ 0.0f, 0.0f, 0.0f, 0.0f, vec3(0.0f), -1 };
     }
 
     const WoopRay woop_ray = woop_ray_init(dir);
@@ -1457,9 +1455,9 @@ CUDA_CALLABLE WP_MESH_RAY_NOINLINE inline MeshRayHit mesh_query_ray_impl(
     uint64_t stack[BVH_QUERY_STACK_SIZE];
     float stack_t[BVH_QUERY_STACK_SIZE];
     int stack_size = 0;
-    uint64_t top_node = 0;
-    float top_t = FLT_MAX;
-    bool has_top = false;
+    uint64_t top0_node = 0, top1_node = 0;
+    float top0_t = FLT_MAX, top1_t = FLT_MAX;
+    int top_cnt = 0;
     uint64_t cur_node = bvh_query_node_pack(root_lower, root_upper);
 
     float min_t = max_t;
@@ -1504,11 +1502,20 @@ CUDA_CALLABLE WP_MESH_RAY_NOINLINE inline MeshRayHit mesh_query_ray_impl(
                     }
                 }
             }
-            if (has_top) {
-                has_top = false;
-                if (top_t < min_t) {
-                    cur_node = top_node;
+            if (top_cnt > 0) {
+                --top_cnt;
+                if (top0_t < min_t) {
+                    cur_node = top0_node;
+                    top0_node = top1_node;
+                    top0_t = top1_t;
                     continue;
+                }
+                if (top_cnt > 0) {
+                    top_cnt = 0;
+                    if (top1_t < min_t) {
+                        cur_node = top1_node;
+                        continue;
+                    }
                 }
             }
             bool popped = false;
@@ -1536,14 +1543,14 @@ CUDA_CALLABLE WP_MESH_RAY_NOINLINE inline MeshRayHit mesh_query_ray_impl(
 
         float t0 = FLT_MAX;
         float t1 = FLT_MAX;
-        const bool h0 = intersect_ray_aabb_fma(
-                            rcp_dir, neg_origin_rcp,
+        const bool h0 = mesh_query_ray_intersect_aabb(
+                            start, dir, rcp_dir, neg_origin_rcp, FastAabb,
                             vec3(left_lower.x, left_lower.y, left_lower.z),
                             vec3(left_upper.x, left_upper.y, left_upper.z), t0
                         )
             && t0 < min_t;
-        const bool h1 = intersect_ray_aabb_fma(
-                            rcp_dir, neg_origin_rcp,
+        const bool h1 = mesh_query_ray_intersect_aabb(
+                            start, dir, rcp_dir, neg_origin_rcp, FastAabb,
                             vec3(right_lower.x, right_lower.y, right_lower.z),
                             vec3(right_upper.x, right_upper.y, right_upper.z), t1
                         )
@@ -1553,16 +1560,19 @@ CUDA_CALLABLE WP_MESH_RAY_NOINLINE inline MeshRayHit mesh_query_ray_impl(
             const bool near_left = (t0 < t1);
             const uint64_t left_node = bvh_query_node_pack(left_lower, left_upper);
             const uint64_t right_node = bvh_query_node_pack(right_lower, right_upper);
-            if (has_top) {
+            if (top_cnt == 2) {
                 if (stack_size >= BVH_QUERY_STACK_SIZE)
                     break;
-                stack[stack_size] = top_node;
-                stack_t[stack_size] = top_t;
+                stack[stack_size] = top1_node;
+                stack_t[stack_size] = top1_t;
                 ++stack_size;
+            } else {
+                ++top_cnt;
             }
-            top_node = near_left ? right_node : left_node;
-            top_t = near_left ? t1 : t0;
-            has_top = true;
+            top1_node = top0_node;
+            top1_t = top0_t;
+            top0_node = near_left ? right_node : left_node;
+            top0_t = near_left ? t1 : t0;
             cur_node = near_left ? left_node : right_node;
         } else if (h0) {
             cur_node = bvh_query_node_pack(left_lower, left_upper);
@@ -1570,11 +1580,20 @@ CUDA_CALLABLE WP_MESH_RAY_NOINLINE inline MeshRayHit mesh_query_ray_impl(
             cur_node = bvh_query_node_pack(right_lower, right_upper);
         } else {
             // Neither child reachable; pop next non-occluded node.
-            if (has_top) {
-                has_top = false;
-                if (top_t < min_t) {
-                    cur_node = top_node;
+            if (top_cnt > 0) {
+                --top_cnt;
+                if (top0_t < min_t) {
+                    cur_node = top0_node;
+                    top0_node = top1_node;
+                    top0_t = top1_t;
                     continue;
+                }
+                if (top_cnt > 0) {
+                    top_cnt = 0;
+                    if (top1_t < min_t) {
+                        cur_node = top1_node;
+                        continue;
+                    }
                 }
             }
             bool popped = false;
@@ -1591,10 +1610,27 @@ CUDA_CALLABLE WP_MESH_RAY_NOINLINE inline MeshRayHit mesh_query_ray_impl(
         }
     }
 
+    MeshRayHit hit;
+    hit.face = -1;
+    hit.t = 0.0f;
+    hit.u = 0.0f;
+    hit.v = 0.0f;
+    hit.sign = 1.0f;
+    hit.normal = vec3(0.0f);
     if (min_face >= 0) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        // Load the winning triangle indices together, just as in the leaf loop.
+        const int WP_GLOBAL_AS* tri_idx = reinterpret_cast<const int WP_GLOBAL_AS*>(
+            reinterpret_cast<uint64_t>(mesh.indices.data) + static_cast<uint64_t>(min_face * 3) * sizeof(int)
+        );
+        const int i = tri_idx[0];
+        const int j = tri_idx[1];
+        const int k = tri_idx[2];
+#else
         const int i = bvh_load_int(mesh.indices.data, min_face * 3 + 0);
         const int j = bvh_load_int(mesh.indices.data, min_face * 3 + 1);
         const int k = bvh_load_int(mesh.indices.data, min_face * 3 + 2);
+#endif
         const vec3 p = bvh_load_vec3(mesh.points.data, i);
         const vec3 q = bvh_load_vec3(mesh.points.data, j);
         const vec3 r = bvh_load_vec3(mesh.points.data, k);
@@ -1623,7 +1659,7 @@ CUDA_CALLABLE inline bool mesh_query_ray(
     int root = -1
 )
 {
-    const MeshRayHit hit = mesh_query_ray_impl(id, start, dir, max_t, root);
+    const MeshRayHit hit = mesh_query_ray_impl<true>(id, start, dir, max_t, root);
     if (hit.face >= 0) {
         u = hit.u;
         v = hit.v;
@@ -1636,9 +1672,15 @@ CUDA_CALLABLE inline bool mesh_query_ray(
     return false;
 }
 
+template <bool FastAabb>
 CUDA_CALLABLE WP_MESH_RAY_NOINLINE inline bool
-mesh_query_ray_anyhit(uint64_t id, vec3 start, vec3 dir, float max_t, int root = -1)
+mesh_query_ray_anyhit_impl(uint64_t id, vec3 start, vec3 dir, float max_t, int root)
 {
+    // Parallel rays on a slab face require an exact interval test.
+    if constexpr (FastAabb) {
+        if (!mesh_query_ray_use_fast_aabb(dir))
+            return mesh_query_ray_anyhit_impl<false>(id, start, dir, max_t, root);
+    }
     Mesh mesh = mesh_get(id);
 
     const vec3 ray_dir = mesh_query_ray_safe_dir(dir);
@@ -1650,8 +1692,8 @@ mesh_query_ray_anyhit(uint64_t id, vec3 start, vec3 dir, float max_t, int root =
     const BVHPackedNodeHalf root_upper = bvh_load_node(mesh.bvh.node_uppers, root_idx);
 
     float root_t = FLT_MAX;
-    if (!intersect_ray_aabb_fma(
-            rcp_dir, neg_origin_rcp, vec3(root_lower.x, root_lower.y, root_lower.z),
+    if (!mesh_query_ray_intersect_aabb(
+            start, dir, rcp_dir, neg_origin_rcp, FastAabb, vec3(root_lower.x, root_lower.y, root_lower.z),
             vec3(root_upper.x, root_upper.y, root_upper.z), root_t
         )
         || root_t >= max_t) {
@@ -1662,6 +1704,8 @@ mesh_query_ray_anyhit(uint64_t id, vec3 start, vec3 dir, float max_t, int root =
 
     uint64_t stack[BVH_QUERY_STACK_SIZE];
     int stack_size = 0;
+    uint64_t top0_node = 0, top1_node = 0;
+    int top_cnt = 0;
     uint64_t cur_node = bvh_query_node_pack(root_lower, root_upper);
 
     while (true) {
@@ -1670,9 +1714,18 @@ mesh_query_ray_anyhit(uint64_t id, vec3 start, vec3 dir, float max_t, int root =
             const int primitive_end = bvh_query_node_upper_payload(cur_node);
             for (int pc = primitive_begin; pc < primitive_end; ++pc) {
                 int primitive_index = bvh_load_int(mesh.bvh.primitive_indices, pc);
+#if defined(__HIP_DEVICE_COMPILE__)
+                const int WP_GLOBAL_AS* tri_idx = reinterpret_cast<const int WP_GLOBAL_AS*>(
+                    reinterpret_cast<uint64_t>(mesh.indices.data) + static_cast<uint64_t>(primitive_index * 3) * sizeof(int)
+                );
+                int i = tri_idx[0];
+                int j = tri_idx[1];
+                int k = tri_idx[2];
+#else
                 int i = bvh_load_int(mesh.indices.data, primitive_index * 3 + 0);
                 int j = bvh_load_int(mesh.indices.data, primitive_index * 3 + 1);
                 int k = bvh_load_int(mesh.indices.data, primitive_index * 3 + 2);
+#endif
 
                 vec3 p = bvh_load_vec3(mesh.points.data, i);
                 vec3 q = bvh_load_vec3(mesh.points.data, j);
@@ -1685,6 +1738,12 @@ mesh_query_ray_anyhit(uint64_t id, vec3 start, vec3 dir, float max_t, int root =
                         return true;
                     }
                 }
+            }
+            if (top_cnt > 0) {
+                --top_cnt;
+                cur_node = top0_node;
+                top0_node = top1_node;
+                continue;
             }
             if (stack_size == 0)
                 return false;
@@ -1702,37 +1761,54 @@ mesh_query_ray_anyhit(uint64_t id, vec3 start, vec3 dir, float max_t, int root =
 
         float t0 = FLT_MAX;
         float t1 = FLT_MAX;
-        const bool h0 = intersect_ray_aabb_fma(
-                            rcp_dir, neg_origin_rcp,
+        const bool h0 = mesh_query_ray_intersect_aabb(
+                            start, dir, rcp_dir, neg_origin_rcp, FastAabb,
                             vec3(left_lower.x, left_lower.y, left_lower.z),
                             vec3(left_upper.x, left_upper.y, left_upper.z), t0
                         )
             && t0 < max_t;
-        const bool h1 = intersect_ray_aabb_fma(
-                            rcp_dir, neg_origin_rcp,
+        const bool h1 = mesh_query_ray_intersect_aabb(
+                            start, dir, rcp_dir, neg_origin_rcp, FastAabb,
                             vec3(right_lower.x, right_lower.y, right_lower.z),
                             vec3(right_upper.x, right_upper.y, right_upper.z), t1
                         )
             && t1 < max_t;
 
         if (h0 && h1) {
-            const bool near_left = (t0 < t1);
-            if (stack_size >= BVH_QUERY_STACK_SIZE)
-                return false;
+            const bool visit_left = (left_lower.b && !right_lower.b) || ((left_lower.b == right_lower.b) && (t0 < t1));
             const uint64_t left_node = bvh_query_node_pack(left_lower, left_upper);
             const uint64_t right_node = bvh_query_node_pack(right_lower, right_upper);
-            stack[stack_size++] = near_left ? right_node : left_node;
-            cur_node = near_left ? left_node : right_node;
+            if (top_cnt == 2) {
+                if (stack_size >= BVH_QUERY_STACK_SIZE)
+                    return false;
+                stack[stack_size++] = top1_node;
+            } else {
+                ++top_cnt;
+            }
+            top1_node = top0_node;
+            top0_node = visit_left ? right_node : left_node;
+            cur_node = visit_left ? left_node : right_node;
         } else if (h0) {
             cur_node = bvh_query_node_pack(left_lower, left_upper);
         } else if (h1) {
             cur_node = bvh_query_node_pack(right_lower, right_upper);
         } else {
+            if (top_cnt > 0) {
+                --top_cnt;
+                cur_node = top0_node;
+                top0_node = top1_node;
+                continue;
+            }
             if (stack_size == 0)
                 return false;
             cur_node = stack[--stack_size];
         }
     }
+}
+
+CUDA_CALLABLE inline bool mesh_query_ray_anyhit(uint64_t id, vec3 start, vec3 dir, float max_t, int root = -1)
+{
+    return mesh_query_ray_anyhit_impl<true>(id, start, dir, max_t, root);
 }
 
 CUDA_CALLABLE inline int mesh_query_ray_count_intersections(uint64_t id, const vec3& start, const vec3& dir, int root)
@@ -2233,7 +2309,7 @@ CUDA_CALLABLE inline int* mesh_query_shared_stack()
     // separate from the BVH query slab, like the static stacks below
     return mesh_scratch_stack_slab();
 #else
-    __shared__ int stack[BVH_QUERY_STACK_SIZE * WP_TILE_BLOCK_DIM];
+    __shared__ int stack[BVH_QUERY_STACK_SIZE * bvh_stack_width];
     return stack;
 #endif
 }

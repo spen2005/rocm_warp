@@ -446,6 +446,8 @@ extern "C" __global__ void {dof_sib_name}(
 """
     meta = {
         "role": "inertia_scale",
+        "minval": minval_f,
+        "fast_math": bool(options.get("fast_math", False)),
         "sib_name": sib_name,
         "dof_sib_name": dof_sib_name,
         "nv_idx": nv_idx,

@@ -1171,6 +1171,9 @@ class KernelHooks:
         self.hip_wave32_packed_meta = None
         self.hip_tiled_wave_lds = None
         self.hip_tiled_wave_lds_param = None
+        self.hip_general_sibling = None
+        self.hip_general_sibling_meta = None
+        self.hip_pair_fuse_role = None
         self.hip_chol_wave32_packed = None
         self.hip_mul_m_wave = None
         self.hip_mul_m_wave_meta = None
@@ -1188,6 +1191,7 @@ class KernelHooks:
         self.hip_gather_params = ()
         self.hip_gather_owners = ()
         self.hip_nogs_forward = None
+        self.hip_disjoint_zero = None
         self.hip_nogs_high_store = False
         self.hip_nogs_row_lds_grid = None
         self.hip_zero_arr_forward = None
@@ -1195,6 +1199,7 @@ class KernelHooks:
         self.hip_reg_tile_wave32_packed = None
         self.hip_small_grid_coop_minmax = None
         self.hip_bd_agnostic = False
+        self.hip_safe_min_wave32 = False
         self.hip_wg_filter_compact = False
         self.hip_cold_fast = None
         self.hip_cold_slow = None
@@ -1651,6 +1656,41 @@ def func(
         return wrapper
 
     return wrapper(f)
+
+
+_HIP_UNSUPPORTED_CUDA_NATIVE_RE = re.compile(
+    r"\b(?:__asm__|asm|__frsqrt_rn|__nv_\w+|__ldcg|__ldca|__ldcs|__ldlu|__ldcv|__stwb|__stcg|__stcs|__stwt)\b"
+)
+_CUDA_ARCH_CMP_RE = re.compile(r"\b__CUDA_ARCH__\s*(?:[<>]=?|[!=]=)")
+_CUDA_ARCH_DEFINED_RE = re.compile(r"\bdefined\s*\(\s*__CUDA_ARCH__\s*\)")
+_CUDA_ARCH_IFDEF_RE = re.compile(r"^([ \t]*#[ \t]*)ifdef[ \t]+__CUDA_ARCH__\b", re.MULTILINE)
+_CUDA_ARCH_IFNDEF_RE = re.compile(r"^([ \t]*#[ \t]*)ifndef[ \t]+__CUDA_ARCH__\b", re.MULTILINE)
+
+
+def _rewrite_native_snippet_for_hip(snippet: str | None) -> str | None:
+    """Adapt portable CUDA device guards in ``@wp.func_native`` snippets for HIP.
+
+    User ``@wp.func_native`` snippets commonly guard portable GPU device constructs
+    (``__syncthreads()``, ``__shared__``, ``extern __shared__``, ``__shfl_*_sync``,
+    ``atomicMax``, etc.) with ``#if defined(__CUDA_ARCH__)``. On HIP/ROCm device
+    compilation ``__HIP_DEVICE_COMPILE__`` is defined instead of ``__CUDA_ARCH__``,
+    causing those guards to silently take the CPU fallback (e.g., returning 0 for
+    shared-memory base pointers or omitting ``__syncthreads()``).
+
+    Snippets that already mention ``__HIP_DEVICE_COMPILE__`` / ``__HIPCC__``, compare
+    ``__CUDA_ARCH__`` numerically, or use CUDA-only PTX inline assembly / intrinsics
+    are left untouched.
+    """
+    if not snippet or "__CUDA_ARCH__" not in snippet:
+        return snippet
+    if "__HIP_DEVICE_COMPILE__" in snippet or "__HIPCC__" in snippet:
+        return snippet
+    if _CUDA_ARCH_CMP_RE.search(snippet) or _HIP_UNSUPPORTED_CUDA_NATIVE_RE.search(snippet):
+        return snippet
+    out = _CUDA_ARCH_DEFINED_RE.sub("(defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__))", snippet)
+    out = _CUDA_ARCH_IFDEF_RE.sub(r"\1if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)", out)
+    out = _CUDA_ARCH_IFNDEF_RE.sub(r"\1if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)", out)
+    return out
 
 
 def func_native(snippet: str, adj_snippet: str | None = None, replay_snippet: str | None = None):
@@ -3290,9 +3330,9 @@ class ModuleHasher:
         if cs_mode == "1":
             cs_bd = os.environ.get("WARP_HIP_COLD_SPLIT_FAST_BD", "128")
             cs_pats = os.environ.get("WARP_HIP_COLD_SPLIT_PATTERNS", "1,2")
-            ch.update(f"hip_cold_split:{cs_mode}:{cs_bd}:{cs_pats}:v4".encode())
+            ch.update(f"hip_cold_split:{cs_mode}:{cs_bd}:{cs_pats}:v30".encode())
         else:
-            ch.update(b"hip_codegen_rev:v4")
+            ch.update(b"hip_codegen_rev:v21")
 
         # Note: cuda_output defaults to None in the options dict and is not
         # resolved before hashing, so modules with different cuda_output
@@ -3380,11 +3420,11 @@ class ModuleHasher:
             if ovl.custom_replay_func:
                 ch.update(self.hash_adjoint(ovl.custom_replay_func.adj))
             if ovl.replay_snippet:
-                ch.update(bytes(ovl.replay_snippet, "utf-8"))
+                ch.update(bytes(_rewrite_native_snippet_for_hip(ovl.replay_snippet), "utf-8"))
             if ovl.native_snippet:
-                ch.update(bytes(ovl.native_snippet, "utf-8"))
+                ch.update(bytes(_rewrite_native_snippet_for_hip(ovl.native_snippet), "utf-8"))
             if ovl.adj_native_snippet:
-                ch.update(bytes(ovl.adj_native_snippet, "utf-8"))
+                ch.update(bytes(_rewrite_native_snippet_for_hip(ovl.adj_native_snippet), "utf-8"))
 
             # the inline hint changes the generated C++/CUDA, so it belongs in the cache key
             if ovl.inline_hint:
@@ -3977,12 +4017,23 @@ class ModuleBuilder:
                     inline_hint=func.inline_hint,
                 )
             else:
+                snippet = (
+                    _rewrite_native_snippet_for_hip(func.native_snippet) if device != "cpu" else func.native_snippet
+                )
+                adj_snippet = (
+                    _rewrite_native_snippet_for_hip(func.adj_native_snippet)
+                    if device != "cpu"
+                    else func.adj_native_snippet
+                )
+                replay_snippet = (
+                    _rewrite_native_snippet_for_hip(func.replay_snippet) if device != "cpu" else func.replay_snippet
+                )
                 source += warp._src.codegen.codegen_snippet(
                     func.adj,
                     name=func.native_func,
-                    snippet=func.native_snippet,
-                    adj_snippet=func.adj_native_snippet,
-                    replay_snippet=func.replay_snippet,
+                    snippet=snippet,
+                    adj_snippet=adj_snippet,
+                    replay_snippet=replay_snippet,
                     forward_only=forward_only,
                     reverse_only=reverse_only,
                 )
@@ -4140,17 +4191,26 @@ class ModuleBuilder:
         for kernel in self.kernels:
             source += warp._src.codegen.codegen_kernel(kernel, device, self.options, self.hip_forward_param_roles)
             if device == "cuda":
-                cs_meta = self.hip_forward_param_roles.get(
-                    warp._src.codegen.cuda_kernel_forward_name(kernel) + "_cold_split"
-                )
-                if isinstance(cs_meta, dict):
-                    for fi_name in cs_meta.get("force_inline_funcs", ()):
-                        source = re.sub(
-                            rf"static CUDA_CALLABLE ([\w:<>, *]+?)\s+{re.escape(fi_name)}\(",
-                            rf"static __device__ __forceinline__ \1 {fi_name}(",
-                            source,
-                            count=1,
-                        )
+                fwd_kname = warp._src.codegen.cuda_kernel_forward_name(kernel)
+                for meta_suffix in ("_cold_split", "_rne_fused"):
+                    cs_meta = self.hip_forward_param_roles.get(fwd_kname + meta_suffix)
+                    if isinstance(cs_meta, dict):
+                        for fi_name in cs_meta.get("force_inline_funcs", ()):
+                            source = re.sub(
+                                rf"static CUDA_CALLABLE ([\w:<>, *]+?)\s+{re.escape(fi_name)}\(",
+                                rf"static __device__ __forceinline__ \1 {fi_name}(",
+                                source,
+                                count=1,
+                            )
+                nogs = self.hip_forward_param_roles.get(fwd_kname + "_nogs", {})
+                if nogs.get("dim") == 1 and nogs.get("high_store") and not self.options.get("extra_cuda_preamble"):
+                    from warp._src.hip_graph_planner import _disjoint_zero_meta  # noqa: PLC0415
+
+                    meta = _disjoint_zero_meta(kernel.adj)
+                    if meta is None:
+                        meta = _disjoint_zero_meta(kernel.adj, element_only=True)
+                    if meta is not None:
+                        nogs["disjoint_zero"] = meta
                 row_lds_grid = getattr(kernel.adj, "hip_row_lds_grid_meta", None)
                 if row_lds_grid is not None:
                     nogs_name = warp._src.codegen.cuda_kernel_forward_name(kernel) + "_nogs"
@@ -4696,20 +4756,64 @@ class ModuleExec:
             rne_fused_name = forward_name + "_rne_fused"
             rne_fused_meta = self.meta.get(rne_fused_name)
             if rne_fused_meta is not None and self.device.is_hip and self.device.arch_str.partition(":")[0] == "gfx1201":
-                from warp._src.hip_graph_planner import register_kernel_role  # noqa: PLC0415
+                rne_role = rne_fused_meta.get("role")
+                if rne_role == "cold_split_pattern2_direct":
+                    if os.environ.get("WARP_HIP_COLD_SPLIT", "1") == "1":
+                        cs_bufs = _ensure_hip_cold_split_buffers(self.device)
+                        if cs_bufs is not None:
+                            cs_fast = runtime.core.wp_cuda_get_kernel(
+                                self.device.context, self.handle, (rne_fused_name + "_cold_fast").encode("utf-8")
+                            )
+                            cs_slow = runtime.core.wp_cuda_get_kernel(
+                                self.device.context, self.handle, (rne_fused_name + "_cold_slow").encode("utf-8")
+                            )
+                            if cs_fast and cs_slow:
+                                cs_q, cs_m, cs_q_ct, cs_m_ct = cs_bufs
+                                hooks.hip_cold_fast = cs_fast
+                                hooks.hip_cold_slow = cs_slow
+                                hooks.hip_cold_split_meta = rne_fused_meta
+                                hooks.hip_cold_q = cs_q
+                                hooks.hip_cold_meta = cs_m
+                                hooks.hip_cold_q_ct = cs_q_ct
+                                hooks.hip_cold_meta_ct = cs_m_ct
+                else:
+                    from warp._src.hip_graph_planner import register_kernel_role  # noqa: PLC0415
 
-                rne_func = runtime.core.wp_cuda_get_kernel(
-                    self.device.context, self.handle, rne_fused_name.encode("utf-8")
-                )
-                if rne_func:
-                    register_kernel_role(
-                        forward_kernel,
-                        rne_fused_meta["role"],
-                        rne_func,
-                        rne_fused_meta["num_args"],
-                        rne_fused_meta["kernel_dim"],
-                        rne_fused_meta,
+                    rne_func = runtime.core.wp_cuda_get_kernel(
+                        self.device.context, self.handle, rne_fused_name.encode("utf-8")
                     )
+                    if rne_func:
+                        if rne_role in (
+                            "fk_accum_on",
+                            "dual_body_contact_scatter_wave32",
+                            "sap_broadphase_wave32",
+                            "dense_gemm_batched_block",
+                            "active_count_prefix_bd64",
+                        ):
+                            hooks.hip_general_sibling = rne_func
+                            hooks.hip_general_sibling_meta = rne_fused_meta
+                        else:
+                            register_kernel_role(
+                                forward_kernel,
+                                rne_role,
+                                rne_func,
+                                rne_fused_meta["num_args"],
+                                rne_fused_meta["kernel_dim"],
+                                rne_fused_meta,
+                            )
+                            if rne_role == "reset_zero5_color" and self.meta.get(forward_name + "_nogs") is not None:
+                                nogs_fn_tmp = runtime.core.wp_cuda_get_kernel(
+                                    self.device.context, self.handle, (forward_name + "_nogs").encode("utf-8")
+                                )
+                                if nogs_fn_tmp:
+                                    register_kernel_role(
+                                        nogs_fn_tmp,
+                                        rne_role,
+                                        rne_func,
+                                        rne_fused_meta["num_args"],
+                                        rne_fused_meta["kernel_dim"],
+                                        rne_fused_meta,
+                                    )
             pas_sum_meta = self.meta.get(forward_name + "_passive_sum")
             if pas_sum_meta is not None and self.device.is_hip and self.device.arch_str.partition(":")[0] == "gfx1201":
                 from warp._src.hip_graph_planner import register_kernel_role  # noqa: PLC0415
@@ -4743,16 +4847,30 @@ class ModuleExec:
                     )
             cacc_wld_meta = self.meta.get(forward_name + "_cacc_world")
             if cacc_wld_meta is not None and self.device.is_hip and self.device.arch_str.partition(":")[0] == "gfx1201":
-                from warp._src.hip_graph_planner import register_kernel_role  # noqa: PLC0415
+                cw_role = cacc_wld_meta.get("role")
+                if cw_role in (
+                    "ik_pos_jac",
+                    "ik_rot_jac",
+                    "ik_limit_jac",
+                    "ik_pos_res",
+                    "ik_rot_res",
+                    "ik_limit_res",
+                    "ik_compute_costs",
+                    "ik_accept_reject",
+                    "ik_update_lm_state",
+                ):
+                    hooks.hip_pair_fuse_role = cw_role
+                else:
+                    from warp._src.hip_graph_planner import register_kernel_role  # noqa: PLC0415
 
-                register_kernel_role(
-                    forward_kernel,
-                    cacc_wld_meta["role"],
-                    0,
-                    cacc_wld_meta["num_args"],
-                    cacc_wld_meta["kernel_dim"],
-                    cacc_wld_meta,
-                )
+                    register_kernel_role(
+                        forward_kernel,
+                        cw_role,
+                        0,
+                        cacc_wld_meta["num_args"],
+                        cacc_wld_meta["kernel_dim"],
+                        cacc_wld_meta,
+                    )
             cacc_br_name = forward_name + "_cacc_world_fused"
             cacc_br_meta = self.meta.get(cacc_br_name)
             if cacc_br_meta is not None and self.device.is_hip and self.device.arch_str.partition(":")[0] == "gfx1201":
@@ -4871,7 +4989,9 @@ class ModuleExec:
                 hooks.hip_tiled_wave_lds = runtime.core.wp_cuda_get_kernel(
                     self.device.context, self.handle, tiled_wave_lds_name.encode("utf-8")
                 )
-                hooks.hip_tiled_wave_lds_param = int(tiled_wave_lds_param)
+                hooks.hip_tiled_wave_lds_param = (
+                    tiled_wave_lds_param if isinstance(tiled_wave_lds_param, dict) else int(tiled_wave_lds_param)
+                )
                 tcg_meta = self.meta.get(forward_name + "_tiled_constraint_grad_meta")
                 if tcg_meta is not None:
                     from warp._src.hip_graph_planner import register_kernel_role  # noqa: PLC0415
@@ -4948,6 +5068,11 @@ class ModuleExec:
                 )
                 hooks.hip_nogs_high_store = isinstance(nogs_meta, dict) and bool(nogs_meta.get("high_store"))
                 hooks.hip_nogs_row_lds_grid = nogs_meta.get("row_lds_grid") if isinstance(nogs_meta, dict) else None
+                if isinstance(nogs_meta, dict) and nogs_meta.get("disjoint_zero") and self.cuda_compile_artifact:
+                    hooks.hip_disjoint_zero = {
+                        "name": nogs_name, "meta": nogs_meta["disjoint_zero"], "arch": self.compile_arch,
+                        "hash": self.module_hash, "artifact": self.cuda_compile_artifact,
+                    }
             zero_arr_name = forward_name + "_zero_arr"
             zero_arr_meta = self.meta.get(zero_arr_name)
             if zero_arr_meta is not None and self.device.is_hip and self.device.arch_str.partition(":")[0] == "gfx1201":
@@ -4999,6 +5124,22 @@ class ModuleExec:
             ):
                 hooks.hip_bd_agnostic = True
             if (
+                self.device.is_hip
+                and self.device.arch_str.partition(":")[0] == "gfx1201"
+                and forward_smem_bytes == 0
+            ):
+                _k_tree = getattr(kernel.adj, "tree", None)
+                _safe_w32 = _k_tree is not None
+                if _safe_w32:
+                    for _node in ast.walk(_k_tree):
+                        if isinstance(_node, ast.Attribute) and (
+                            _node.attr.startswith("tile")
+                            or _node.attr in ("block_dim", "thread_idx", "block_idx", "grid_dim", "syncthreads")
+                        ):
+                            _safe_w32 = False
+                            break
+                hooks.hip_safe_min_wave32 = _safe_w32
+            if (
                 self.meta.get(forward_name + "_wg_filter_compact")
                 and self.device.is_hip
                 and self.device.arch_str.partition(":")[0] == "gfx1201"
@@ -5046,7 +5187,7 @@ class ModuleExec:
             if rw_meta is not None and self.device.is_hip and self.device.arch_str.partition(":")[0] == "gfx1201":
                 from warp._src.hip_graph_planner import register_kernel_rw  # noqa: PLC0415
 
-                register_kernel_rw(forward_kernel, rw_meta["all"], rw_meta["writes"])
+                register_kernel_rw(forward_kernel, rw_meta["all"], rw_meta["writes"], copy_owner=self)
                 for sib_attr in (
                     "hip_matrix_rows",
                     "hip_spatial_forward",
@@ -5066,10 +5207,21 @@ class ModuleExec:
                     "hip_branch_loop_compact",
                     "hip_muljac_compact",
                     "hip_pair_filter_lds",
+                    "hip_general_sibling",
                 ):
                     sib_fn = getattr(hooks, sib_attr, None)
                     if sib_fn:
-                        register_kernel_rw(sib_fn, rw_meta["all"], rw_meta["writes"])
+                        pair_source = None
+                        if (
+                            sib_attr == "hip_nogs_forward"
+                            and (hooks.hip_nogs_row_lds_grid or {}).get("compact_pair")
+                            and self.cuda_compile_artifact
+                        ):
+                            pair_source = (self.compile_arch, self.module_hash, self.cuda_compile_artifact)
+                        register_kernel_rw(
+                            sib_fn, rw_meta["all"], rw_meta["writes"], compact_pair_source=pair_source,
+                            copy_owner=self if sib_attr == "hip_nogs_forward" else None,
+                        )
                 so_meta = self.meta.get(forward_name + "_wave_lds_row_store_only")
                 if so_meta is not None:
                     so_fn = runtime.core.wp_cuda_get_kernel(
@@ -6641,7 +6793,19 @@ class CudaMempoolAllocator:
 
     def allocate(self, size_in_bytes):
         if warp.config.hip_graph_resident_arrays and runtime.is_hip:
-            ptr = runtime.core.wp_alloc_graph_resident_array(self.device.context, size_in_bytes)
+            captures = tuple(self.device.captures.values())
+            graph = captures[0] if len(captures) == 1 else None
+            resident = getattr(graph, "_hip_element_resident", None)
+            record = getattr(graph, "_hip_disjoint_zero", None)
+            if resident is None or record is None:
+                ptr = runtime.core.wp_alloc_graph_resident_array(self.device.context, size_in_bytes)
+            else:
+                capture_id = ctypes.c_uint64(0)
+                ptr = runtime.core.wp_alloc_graph_resident_array_ex(
+                    self.device.context, size_in_bytes, ctypes.byref(capture_id)
+                )
+                if ptr and capture_id.value == record[0] and capture_id.value and graph._hip_disjoint_zero is record:
+                    resident[ptr] = size_in_bytes
         else:
             ptr = runtime.core.wp_alloc_device_async(self.device.context, size_in_bytes, WP_CURRENT_STREAM, None)
         if not ptr:
@@ -6954,6 +7118,15 @@ class Stream:
                 f"Event from device {event.device} cannot be recorded on stream from device {self.device}"
             )
 
+        if not external and not event.enable_timing and self.device.is_hip and self.device.captures:
+            graph = _hip_linearize_graph_for_stream(self)
+            if graph is not None:
+                graph._hip_linearize_events.add(event)
+                return event
+
+        if _hip_zero_pending_count:
+            _flush_hip_zero_batch(self.device, self)
+
         runtime.core.wp_cuda_event_record(event.cuda_event, self.cuda_stream, external or event.enable_timing)
 
         return event
@@ -6968,6 +7141,16 @@ class Stream:
             external: Whether this is an external event during graph capture. This
                 argument has no effect outside of graph capture.
         """
+        if not external and not event.enable_timing and self.device.is_hip and self.device.captures:
+            for graph in self.device.captures.values():
+                events = getattr(graph, "_hip_linearize_events", None)
+                if events and event in events:
+                    _hip_linearize_alias_stream(graph, self)
+                    return
+
+        if _hip_zero_pending_count:
+            _flush_hip_zero_batch(self.device, self)
+
         runtime.core.wp_cuda_stream_wait_event(self.cuda_stream, event.cuda_event, external)
 
     def wait_stream(self, other_stream: Stream, event: Event | None = None, external: bool = False):
@@ -7215,14 +7398,20 @@ class Device:
             if self._context is not None:
                 self._init_streams()
 
+            self._hip_memops = None
+            self._hip_zero_pending = {}
             # TODO: add more device-specific dispatch functions
             # Pass 0xFFFFFFFFFFFFFFFF (WP_CURRENT_STREAM sentinel) so C++ uses the context's current stream.
-            self.memset = lambda ptr, value, size: runtime.core.wp_memset_device(
-                self.context, ptr, value, size, ctypes.c_void_p(0xFFFFFFFFFFFFFFFF)
-            )
-            self.memtile = lambda ptr, src, srcsize, reps: runtime.core.wp_memtile_device(
-                self.context, ptr, src, srcsize, reps
-            )
+            if self.is_hip and arch_str == "gfx1201":
+                self.memset = lambda ptr, value, size: _hip_memset_device(self, ptr, value, size)
+                self.memtile = lambda ptr, src, srcsize, reps: _hip_memtile_device(self, ptr, src, srcsize, reps)
+            else:
+                self.memset = lambda ptr, value, size: runtime.core.wp_memset_device(
+                    self.context, ptr, value, size, ctypes.c_void_p(0xFFFFFFFFFFFFFFFF)
+                )
+                self.memtile = lambda ptr, src, srcsize, reps: runtime.core.wp_memtile_device(
+                    self.context, ptr, src, srcsize, reps
+                )
 
         else:
             raise RuntimeError(f"Invalid device ordinal ({ordinal})'")
@@ -7394,7 +7583,19 @@ class Device:
             if stream.device != self:
                 raise RuntimeError(f"Stream from device {stream.device} cannot be used on device {self}")
 
-            self.runtime.core.wp_cuda_context_set_stream(self.context, stream.cuda_stream, int(sync))
+            effective_sync = sync
+            if sync and self.is_hip and self.captures and self._stream is not None:
+                graph = _hip_linearize_graph_for_stream(self._stream)
+                if graph is not None:
+                    _hip_linearize_alias_stream(graph, stream)
+                    effective_sync = False
+            elif sync and self._stream is not None and self._stream.cuda_stream == stream.cuda_stream:
+                effective_sync = False
+
+            if _hip_zero_pending_count and (self._stream is None or self._stream.cuda_stream != stream.cuda_stream):
+                _flush_hip_zero_batch(self)
+
+            self.runtime.core.wp_cuda_context_set_stream(self.context, stream.cuda_stream, int(effective_sync))
             self._stream = stream
         else:
             raise RuntimeError(f"Device {self} is not a CUDA device")
@@ -7742,6 +7943,7 @@ class Graph:
         self._exec_init_lock = threading.Lock()
         self._graph_exec: ctypes.c_void_p | None = None
         self._graph: ctypes.c_void_p | None = None
+        self._launch_fast = None
         self._raw_graph_exported = False
         self._loaded_gpu_launched = False
 
@@ -7759,6 +7961,8 @@ class Graph:
         self._params: dict = {}  # name -> {"size": int}
 
     def _check_native_export(self):
+        if getattr(self, "_hip_planning_failed", False):
+            raise RuntimeError("Cannot export a partially rewritten HIP graph")
         if self._graph and self.device.is_hip and runtime.core.wp_hip_graph_requires_managed_launch(self._graph):
             raise RuntimeError("This HIP conditional graph requires wp.capture_launch() to arm its completion events")
 
@@ -7793,6 +7997,7 @@ class Graph:
     def graph_exec(self, value):
         self._check_native_export()
         self._graph_exec = value
+        self._launch_fast = None
 
     def __del__(self):
         try:
@@ -8159,6 +8364,8 @@ class Runtime:
             self.core.wp_alloc_device_default.restype = ctypes.c_void_p
             self.core.wp_alloc_graph_resident_array.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
             self.core.wp_alloc_graph_resident_array.restype = ctypes.c_void_p
+            self.core.wp_alloc_graph_resident_array_ex.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64)]
+            self.core.wp_alloc_graph_resident_array_ex.restype = ctypes.c_void_p
             self.core.wp_alloc_device_async.argtypes = [
                 ctypes.c_void_p,
                 ctypes.c_size_t,
@@ -10033,6 +10240,40 @@ class Runtime:
         # kernels whose private segment exceeds 2,240 B/lane (e.g. CCD/narrowphase).
         if os.name == "posix" and self.core.wp_hiprtc_library_path():
             os.environ.setdefault("HSA_NO_SCRATCH_RECLAIM", "1")
+            for _fn_name in (
+                "wp_array_scan_int_device",
+                "wp_array_scan_int64_device",
+                "wp_array_scan_float_device",
+                "wp_array_scan_double_device",
+                "wp_radix_sort_pairs_device_checked",
+                "wp_radix_sort_pairs_int_device",
+                "wp_radix_sort_pairs_uint_device",
+                "wp_radix_sort_pairs_float_device",
+                "wp_radix_sort_pairs_int64_device",
+                "wp_radix_sort_pairs_uint64_device",
+                "wp_segmented_sort_pairs_float_device",
+                "wp_segmented_sort_pairs_int_device",
+                "wp_runlength_encode_int_device",
+                "wp_bvh_refit_device",
+                "wp_mesh_refit_device",
+                "wp_hash_grid_update_device",
+                "wp_array_inner_float_device",
+                "wp_array_inner_double_device",
+                "wp_array_sum_float_device",
+                "wp_array_sum_double_device",
+            ):
+                _orig_fn = getattr(self.core, _fn_name, None)
+                if _orig_fn is not None:
+
+                    def _make_flush_wrapper(_f):
+                        def _wrapped(*args):
+                            if _hip_zero_pending_count:
+                                _flush_hip_zero_batch()
+                            return _f(*args)
+
+                        return _wrapped
+
+                    setattr(self.core, _fn_name, _make_flush_wrapper(_orig_fn))
 
         # Initialize with version verification
         error = self.core.wp_init(warp.config.version.encode("utf-8"))
@@ -12519,13 +12760,26 @@ def _hip_spatial_forward(hooks, params, bounds, block_dim, max_blocks):
     return hooks.forward
 
 
-def _hip_nogs_forward(hooks, bounds, block_dim, max_blocks):
+def _hip_nogs_forward(hooks, bounds, block_dim, max_blocks, device=None):
     eff_block_dim = block_dim if block_dim > 0 else 256
     if eff_block_dim > 256:
         return hooks.forward
-    cap_blocks = 0xFFFFFFFF // eff_block_dim
+    # Lean (grid_stride=0) launches in warp.cu cap grid_x at (1 << 24) // block_dim
+    # and spill remaining blocks into grid_y/grid_z, whereas hip_nogs_forward uses a
+    # 1D thread index (blockDim.x * blockIdx.x + threadIdx.x).
+    cap_blocks = (1 << 24) // eff_block_dim
     if max_blocks > 0 and max_blocks < cap_blocks:
-        cap_blocks = max_blocks
+        # On AMD RDNA4 (gfx1201), device.sm_count reports WGP count (32) rather than CU count (64).
+        # Callers capping max_blocks=device.sm_count for grid-stride loops leave half the CUs idle.
+        # Since hip_nogs_forward is only emitted for pure wp.tid() kernels (no tiles/barriers/grid_dim),
+        # bypassing small max_blocks caps on HIP is semantically identical and fills all CUs.
+        if not (
+            device is not None
+            and device.is_hip
+            and max_blocks <= device.sm_count * 2
+            and bounds.size <= (1 << 22)
+        ):
+            cap_blocks = max_blocks
     if bounds.coord_mult == 1 and bounds.size <= cap_blocks * eff_block_dim:
         return hooks.hip_nogs_forward
     return hooks.forward
@@ -12594,7 +12848,7 @@ def _hip_nogs_row_lds_launch(hooks, values, bounds, block_dim, max_blocks):
     if max_blocks == 0 and eff_block_dim == 256:
         exact_blocks = (s0 + rows_per_blk - 1) // rows_per_blk
         cand = exact_blocks * 256
-        if 0 < cand <= 0xFFFFFFFF:
+        if 0 < cand <= (1 << 24):
             exact_size = cand
     return exact_size, dyn_smem
 
@@ -12624,7 +12878,7 @@ def _hip_zero_arr_forward(hooks, values, bounds, block_dim, max_blocks):
         eff_block_dim = block_dim if block_dim > 0 else 256
         if eff_block_dim > 256:
             return None
-        cap_blocks = 0xFFFFFFFF // eff_block_dim
+        cap_blocks = (1 << 24) // eff_block_dim
         if max_blocks > 0 and max_blocks < cap_blocks:
             cap_blocks = max_blocks
         if bounds.coord_mult != 1 or bounds.size > cap_blocks * eff_block_dim:
@@ -12871,10 +13125,43 @@ def _hip_wave32_packed_forward(hooks, params, values, device, bounds, block_dim,
 
 def _hip_tiled_wave_lds_forward(hooks, params, values, device, bounds, block_dim):
     target_idx = hooks.hip_tiled_wave_lds_param
+    if target_idx is None or block_dim != 32:
+        return hooks.forward
+    if isinstance(target_idx, dict) and target_idx.get("mode") == "lm_solve_wave32":
+        if (
+            bounds.coord_mult != 32
+            or len(bounds.shape) != 1
+            or bounds.shape[0] < 64
+            or bounds.size != bounds.shape[0] * 32
+            or len(values) != 5
+        ):
+            return hooks.forward
+        n_batch = bounds.shape[0]
+        dof = int(target_idx["dof"])
+        res = int(target_idx["res"])
+        expected_shapes = (
+            (n_batch, res, dof),
+            (n_batch, res, 1),
+            (n_batch,),
+            (n_batch, dof),
+            (n_batch,),
+        )
+        for i, exp_shape in enumerate(expected_shapes):
+            val, desc = values[i], params[i + 1]
+            if (
+                type(val) is not warp.array
+                or val.device is not device
+                or not desc.data
+                or desc.ndim != len(exp_shape)
+                or not val.is_contiguous
+            ):
+                return hooks.forward
+            for d, s in enumerate(exp_shape):
+                if desc.shape[d] != s:
+                    return hooks.forward
+        return hooks.hip_tiled_wave_lds
     if (
-        target_idx is None
-        or block_dim != 32
-        or bounds.coord_mult != 1
+        bounds.coord_mult != 1
         or bounds.shape[0] < 64
         or bounds.shape[1] != 32
         or bounds.size != bounds.shape[0] * 32
@@ -14123,6 +14410,7 @@ class Launch:
                 graph = runtime.captures.get(capture_id)
                 if graph is not None:
                     graph._retain_module_exec(self.module_exec)
+                    graph._hip_disjoint_zero = None  # Reusable command arguments can be rebound.
 
             # Under an active CUDA APIC capture, record this reusable launch into
             # the byte stream (mirrors _apic_record_cpu) so it replays on the CUDA
@@ -14569,6 +14857,8 @@ def launch(
                     block_dim=block_dim,
                     adjoint=adjoint,
                 )
+            if _hip_zero_pending_count:
+                _flush_hip_zero_batch(device, stream)
             launch_deterministic(
                 kernel,
                 hooks,
@@ -14673,6 +14963,26 @@ def launch(
             if stream is None:
                 stream = device.stream
 
+            if (
+                not adjoint
+                and not record_cmd
+                and hooks.hip_pair_fuse_role is not None
+                and device.is_hip
+                and device.arch_str == "gfx1201"
+                and runtime._apic_capture is None
+                and len(runtime.captures) > 0
+                and runtime.core.wp_cuda_stream_is_capturing(stream.cuda_stream)
+                and getattr(device, "_hip_memops", None) not in (None, False)
+            ):
+                if _try_hip_pair_fuse_launch(
+                    device, stream, kernel, hooks, bounds, fwd_args, kernel_params, block_dim, max_blocks, module_exec
+                ):
+                    return
+
+            if _hip_zero_pending_count:
+                _flush_hip_zero_batch(device, stream, next_hooks=None if adjoint else hooks)
+
+            graph = None
             # If the stream is capturing, we retain the CUDA module so that it doesn't get unloaded
             # before the captured graph is released.
             if len(runtime.captures) > 0 and runtime.core.wp_cuda_stream_is_capturing(stream.cuda_stream):
@@ -14680,6 +14990,12 @@ def launch(
                 graph = runtime.captures.get(capture_id)
                 if graph is not None:
                     graph._retain_module_exec(module_exec)
+                    records = getattr(graph, "_hip_disjoint_zero", None)
+                    if records is not None and not adjoint and not record_cmd:
+                        from warp._src.hip_graph_planner import _record_disjoint_zero_launch  # noqa: PLC0415
+
+                        _record_disjoint_zero_launch(records, device, stream, hooks, fwd_args)
+
 
             if adjoint:
                 if hooks.backward is None:
@@ -14778,7 +15094,72 @@ def launch(
                     forward_max_blocks = max_blocks
                     forward_smem_bytes = hooks.forward_smem_bytes
                     if apic_capture is None:
-                        if hooks.hip_matrix_rows:
+                        if hooks.hip_general_sibling:
+                            gs_role = hooks.hip_general_sibling_meta.get("role")
+                            if (
+                                gs_role == "fk_accum_on"
+                                and max_blocks == 0
+                                and 1 <= bounds.shape[1] <= 16
+                                and bounds.shape[0] >= 32
+                                and all(getattr(a, "is_contiguous", False) for a in fwd_args)
+                            ):
+                                forward_kernel = hooks.hip_general_sibling
+                                forward_size = bounds.shape[0]
+                                forward_block_dim = 32
+                                forward_grid_stride = 0
+                                forward_smem_bytes = bounds.shape[1] * 32 * 7 * 4
+                            elif (
+                                gs_role == "dual_body_contact_scatter_wave32"
+                                and block_dim == 256
+                                and max_blocks == 0
+                                and bounds.size > 0
+                            ):
+                                forward_kernel = hooks.hip_general_sibling
+                                forward_size = bounds.size
+                                forward_block_dim = 64
+                                forward_grid_stride = 0
+                                forward_smem_bytes = 0
+                            elif (
+                                gs_role == "sap_broadphase_wave32"
+                                and max_blocks == 0
+                                and bounds.size > 0
+                                and all(
+                                    (not hasattr(a, "is_contiguous")) or a.is_contiguous
+                                    for a in fwd_args
+                                )
+                            ):
+                                forward_kernel = hooks.hip_general_sibling
+                                forward_size = min(bounds.size * 12, 1 << 18)
+                                forward_block_dim = 128
+                                forward_grid_stride = 0
+                                forward_smem_bytes = 0
+                            elif (
+                                gs_role == "dense_gemm_batched_block"
+                                and max_blocks == 0
+                                and 0 < bounds.size <= 4096
+                                and all(
+                                    (not hasattr(a, "is_contiguous")) or a.is_contiguous
+                                    for a in fwd_args
+                                )
+                            ):
+                                bpb = 16 if bounds.size <= 4 else (4 if bounds.size <= 16 else 1)
+                                forward_kernel = hooks.hip_general_sibling
+                                forward_size = bounds.size * bpb * 256
+                                forward_block_dim = 256
+                                forward_grid_stride = 0
+                                forward_smem_bytes = 0
+                            elif (
+                                gs_role == "active_count_prefix_bd64"
+                                and block_dim == 256
+                                and max_blocks == 0
+                                and 0 < bounds.size <= 65536
+                            ):
+                                forward_kernel = hooks.hip_general_sibling
+                                forward_size = bounds.size
+                                forward_block_dim = 64
+                                forward_grid_stride = 0
+                                forward_smem_bytes = 0
+                        elif hooks.hip_matrix_rows:
                             forward_kernel = _hip_matrix_rows_forward(hooks, params, fwd_args, device, bounds, block_dim, max_blocks)
                         elif hooks.hip_sparse_pair:
                             forward_kernel = _hip_sparse_pair_forward(hooks, params, fwd_args, device, bounds, block_dim)
@@ -14791,7 +15172,7 @@ def launch(
                             and bounds.coord_mult == 32
                             and bounds.size >= 64 * 32
                             and (bounds.size & 31) == 0
-                            and bounds.size <= 0xFFFFFFFF
+                            and bounds.size <= (1 << 24)
                             and (max_blocks == 0 or bounds.size <= max_blocks * 128)
                         ):
                             forward_kernel = hooks.hip_chol_wave32_packed
@@ -14805,6 +15186,14 @@ def launch(
                             forward_kernel = hooks.hip_tiled_wave_lds
                             forward_block_dim = 128
                             forward_smem_bytes = 0
+                            tw_param = hooks.hip_tiled_wave_lds_param
+                            if isinstance(tw_param, dict) and tw_param.get("mode") == "lm_solve_wave32":
+                                pack = int(tw_param.get("pack", 1))
+                                if pack > 1:
+                                    n_batch = bounds.shape[0]
+                                    forward_size = ((n_batch + pack - 1) // pack) * 32
+                                    forward_block_dim = int(tw_param.get("block_dim", 128))
+                                    forward_grid_stride = 0
                         elif hooks.hip_wave32_packed and (
                             _hip_wave32_packed_forward(hooks, params, fwd_args, device, bounds, block_dim, max_blocks)
                             is hooks.hip_wave32_packed
@@ -14831,7 +15220,7 @@ def launch(
                             and bounds.coord_mult == 32
                             and bounds.size >= 4 * 32
                             and (bounds.size & 31) == 0
-                            and bounds.size <= 0xFFFFFFFF
+                            and bounds.size <= (1 << 24)
                             and (max_blocks == 0 or bounds.size <= max_blocks * 128)
                         ):
                             forward_kernel = hooks.hip_reg_tile_wave32_packed
@@ -14885,15 +15274,15 @@ def launch(
                                     forward_smem_bytes,
                                 ) = pf_launch
                             elif hooks.hip_nogs_forward:
-                                forward_kernel = _hip_nogs_forward(hooks, bounds, block_dim, max_blocks)
+                                forward_kernel = _hip_nogs_forward(hooks, bounds, block_dim, max_blocks, device)
                         elif hooks.hip_zero_arr_forward:
                             za_fn = _hip_zero_arr_forward(hooks, fwd_args, bounds, block_dim, max_blocks)
                             if za_fn is not None:
                                 forward_kernel = za_fn
                             elif hooks.hip_nogs_forward:
-                                forward_kernel = _hip_nogs_forward(hooks, bounds, block_dim, max_blocks)
+                                forward_kernel = _hip_nogs_forward(hooks, bounds, block_dim, max_blocks, device)
                         elif hooks.hip_nogs_forward:
-                            forward_kernel = _hip_nogs_forward(hooks, bounds, block_dim, max_blocks)
+                            forward_kernel = _hip_nogs_forward(hooks, bounds, block_dim, max_blocks, device)
                             if (
                                 forward_kernel is hooks.hip_nogs_forward
                                 and hooks.hip_nogs_high_store
@@ -14932,6 +15321,17 @@ def launch(
                         elif (
                             hooks.hip_bd_agnostic
                             and not kernel.grid_stride
+                            and len(bounds.shape) == 2
+                            and block_dim == 256
+                            and bounds.size >= 1048576
+                            and forward_smem_bytes == 0
+                        ):
+                            # Four waves allow finer scheduling of large, register-heavy scalar kernels.
+                            forward_block_dim = 128
+                        elif (
+                            hooks.hip_bd_agnostic
+                            and not kernel.grid_stride
+                            and len(bounds.shape) == 1
                             and block_dim == 128
                             and bounds.size >= 65536
                             and forward_smem_bytes == 0
@@ -14939,6 +15339,9 @@ def launch(
                             bd_ovr = int(os.environ.get("WARP_HIP_WG128_BLOCK_DIM", "256"))
                             if 0 < bd_ovr <= max(block_dim, 256):
                                 forward_block_dim = bd_ovr
+                    if forward_kernel is hooks.hip_nogs_forward:
+                        forward_max_blocks = 0
+                        forward_grid_stride = 0
                     if (
                         forward_kernel is hooks.hip_nogs_forward
                         and hooks.hip_nogs_row_lds_grid is not None
@@ -14951,34 +15354,57 @@ def launch(
                         if exact_size is not None:
                             forward_size = exact_size
                             forward_grid_stride = 0
+                    if (
+                        apic_capture is None
+                        and hooks.hip_safe_min_wave32
+                        and len(bounds.shape) == 1
+                        and bounds.size >= 4096
+                        and 0 < forward_block_dim < 32
+                        and forward_smem_bytes == 0
+                    ):
+                        forward_block_dim = 32
                     cs_ok = (
                         apic_capture is None
                         and hooks.hip_cold_fast
                         and hooks.hip_cold_slow
                         and hooks.hip_cold_split_meta is not None
                         and hooks.hip_cold_q is not None
-                        and not kernel.grid_stride
+                        and (not kernel.grid_stride or hooks.hip_cold_split_meta.get("allow_grid_stride"))
                         and (forward_smem_bytes == 0 or hooks.hip_cold_split_meta.get("pattern") == 3)
                     )
                     if cs_ok:
                         cs_meta = hooks.hip_cold_split_meta
                         if cs_meta["pattern"] == 1:
                             s_idx = cs_meta.get("stride_arg_idx")
-                            if s_idx is not None:
-                                cs_ok = int(fwd_args[s_idx]) == bounds.size
+                            # Wave compaction reconstructs thread IDs as first_lane + lane.
+                            # Folded dimensions can map several lanes to one logical ID.
+                            cs_ok = bounds.coord_mult == 1 and (s_idx is None or int(fwd_args[s_idx]) == bounds.size)
                         elif cs_meta["pattern"] == 3:
                             cs_ok = 16384 <= bounds.size <= 0x7FFFFFFF
+                        elif cs_meta.get("allow_grid_stride"):
+                            cs_ok = bounds.size <= 0x7FFFFFFF
                         else:
                             cs_ok = bounds.size <= 0x7FFFFFFF
                     if cs_ok:
                         cs_meta = hooks.hip_cold_split_meta
+                        q_ct = hooks.hip_cold_q_ct
+                        meta_ct = hooks.hip_cold_meta_ct
+                        if cs_meta.get("record_words") and graph is not None:
+                            private = _hip_graph_cold_records(device, stream, graph, hooks.hip_cold_q.shape[0])
+                            if private is not None:
+                                q_ct, meta_ct = private[2:]
                         split_args = [
                             *kernel_args,
-                            ctypes.c_void_p(ctypes.addressof(hooks.hip_cold_q_ct)),
-                            ctypes.c_void_p(ctypes.addressof(hooks.hip_cold_meta_ct)),
+                            ctypes.c_void_p(ctypes.addressof(q_ct)),
+                            ctypes.c_void_p(ctypes.addressof(meta_ct)),
                         ]
                         split_params = (ctypes.c_void_p * len(split_args))(*split_args)
                         fast_bd = int(cs_meta["fast_block_dim"])
+                        if cs_meta.get("allow_grid_stride") and not cs_meta.get("wg_filter_compact"):
+                            if bounds.size <= 2048:
+                                fast_bd = min(fast_bd, block_dim) if block_dim > 0 else min(fast_bd, 32)
+                            elif bounds.size <= 8192:
+                                fast_bd = min(fast_bd, 64)
                         fast_grid_stride = 1 if cs_meta.get("wg_filter_compact") else 0
                         fast_max_blocks = max_blocks
                         fast_size = bounds.size
@@ -15403,6 +15829,9 @@ def synchronize():
             before raising the first error.
     """
 
+    if _hip_zero_pending_count:
+        _flush_hip_zero_batch()
+
     if is_cuda_driver_initialized():
         # save the original context to avoid side effects
         saved_context = runtime.core.wp_cuda_context_get_current()
@@ -15443,6 +15872,8 @@ def synchronize_device(device: DeviceLike = None):
 
     device = runtime.get_device(device)
     if device.is_cuda:
+        if _hip_zero_pending_count:
+            _flush_hip_zero_batch(device)
         if device.is_capturing:
             raise RuntimeError(f"Cannot synchronize device {device} while graph capture is active")
 
@@ -15471,6 +15902,8 @@ def synchronize_stream(stream_or_device: Stream | DeviceLike | None = None):
         stream = device.stream if device.is_cuda else None
 
     if stream is not None:
+        if _hip_zero_pending_count:
+            _flush_hip_zero_batch(stream.device, stream)
         if stream.device.is_capturing:
             raise RuntimeError("Cannot synchronize stream while graph capture is active")
         if not runtime.core.wp_cuda_stream_synchronize(stream.cuda_stream):
@@ -15904,6 +16337,9 @@ def compile_aot_module(
         ordering are experimental and may change without deprecation in future releases.
     """
 
+    if _hip_zero_pending_count:
+        _flush_hip_zero_batch()
+
     if is_cuda_driver_initialized():
         # save original context to avoid side effects
         saved_context = runtime.core.wp_cuda_context_get_current()
@@ -16055,6 +16491,9 @@ def load_aot_module(
         TypeError: If the module argument is not a Module, a types.ModuleType, or a string.
     """
 
+    if _hip_zero_pending_count:
+        _flush_hip_zero_batch()
+
     if is_cuda_driver_initialized():
         # save original context to avoid side effects
         saved_context = runtime.core.wp_cuda_context_get_current()
@@ -16186,6 +16625,1430 @@ def get_module_options(module: Any = None) -> dict[str, Any]:
     return get_module(module_name).options
 
 
+class _HipZeroBatch8(ctypes.Structure):
+    _fields_ = [
+        ("ptr", ctypes.c_uint64 * 8),
+        ("n_u4", ctypes.c_uint32 * 8),
+        ("tail_u32", ctypes.c_uint32 * 8),
+        ("prefix", ctypes.c_uint32 * 9),
+        ("count", ctypes.c_uint32),
+    ]
+
+
+class _HipMemopBatch8(ctypes.Structure):
+    _fields_ = [
+        ("ptr", ctypes.c_uint64 * 8),
+        ("src", ctypes.c_uint64 * 8),
+        ("val", ctypes.c_uint32 * 8),
+        ("n_u4", ctypes.c_uint32 * 8),
+        ("tail_u32", ctypes.c_uint32 * 8),
+        ("prefix", ctypes.c_uint32 * 9),
+        ("count", ctypes.c_uint32),
+    ]
+
+
+_HIP_MEMOPS_CU = r"""
+struct alignas(16) WpU4 {
+    unsigned int x, y, z, w;
+};
+
+struct WpZeroBatch8 {
+    unsigned long long ptr[8];
+    unsigned int n_u4[8];
+    unsigned int tail_u32[8];
+    unsigned int prefix[9];
+    unsigned int count;
+};
+
+extern "C" __global__ __launch_bounds__(256) void wp_hip_zero_u4(
+    unsigned long long ptr,
+    unsigned long long n_u4,
+    unsigned int tail_u32
+) {
+    const unsigned long long idx = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const unsigned long long stride = static_cast<unsigned long long>(gridDim.x) * blockDim.x;
+    WpU4* __restrict__ dst = reinterpret_cast<WpU4*>(ptr);
+    const WpU4 z = {0u, 0u, 0u, 0u};
+    for (unsigned long long i = idx; i < n_u4; i += stride) {
+        dst[i] = z;
+    }
+    if (idx == 0ull && tail_u32 != 0u) {
+        unsigned int* __restrict__ tail = reinterpret_cast<unsigned int*>(ptr + (n_u4 << 4));
+        for (unsigned int t = 0u; t < tail_u32; ++t) {
+            tail[t] = 0u;
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256) void wp_hip_zero_batch8(WpZeroBatch8 batch) {
+    const unsigned int total = batch.prefix[batch.count];
+    const unsigned int stride = gridDim.x * blockDim.x;
+    const WpU4 z = {0u, 0u, 0u, 0u};
+    for (unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        unsigned int b = 0u;
+        #pragma unroll
+        for (unsigned int k = 1u; k < 8u; ++k) {
+            if (k < batch.count && idx >= batch.prefix[k]) {
+                b = k;
+            }
+        }
+        const unsigned int local = idx - batch.prefix[b];
+        const unsigned int nu4 = batch.n_u4[b];
+        const unsigned long long p = batch.ptr[b];
+        if (local < nu4) {
+            reinterpret_cast<WpU4*>(p)[local] = z;
+        } else {
+            unsigned int* __restrict__ tail = reinterpret_cast<unsigned int*>(p + (static_cast<unsigned long long>(nu4) << 4));
+            const unsigned int nt = batch.tail_u32[b];
+            for (unsigned int t = 0u; t < nt; ++t) {
+                tail[t] = 0u;
+            }
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256) void wp_hip_zero_batch2(
+    unsigned long long ptr0,
+    unsigned int nu4_0,
+    unsigned int tail0,
+    unsigned int work0,
+    unsigned long long ptr1,
+    unsigned int nu4_1,
+    unsigned int tail1,
+    unsigned int total
+) {
+    const unsigned int stride = gridDim.x * blockDim.x;
+    const WpU4 z = {0u, 0u, 0u, 0u};
+    for (unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        if (idx < work0) {
+            if (idx < nu4_0) {
+                reinterpret_cast<WpU4*>(ptr0)[idx] = z;
+            } else {
+                unsigned int* __restrict__ t = reinterpret_cast<unsigned int*>(ptr0 + (static_cast<unsigned long long>(nu4_0) << 4));
+                for (unsigned int k = 0u; k < tail0; ++k) t[k] = 0u;
+            }
+        } else {
+            const unsigned int local = idx - work0;
+            if (local < nu4_1) {
+                reinterpret_cast<WpU4*>(ptr1)[local] = z;
+            } else {
+                unsigned int* __restrict__ t = reinterpret_cast<unsigned int*>(ptr1 + (static_cast<unsigned long long>(nu4_1) << 4));
+                for (unsigned int k = 0u; k < tail1; ++k) t[k] = 0u;
+            }
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256) void wp_hip_copy_u4(
+    unsigned long long dst_ptr,
+    unsigned long long src_ptr,
+    unsigned long long n_u4
+) {
+    const unsigned long long idx = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const unsigned long long stride = static_cast<unsigned long long>(gridDim.x) * blockDim.x;
+    WpU4* __restrict__ dst = reinterpret_cast<WpU4*>(dst_ptr);
+    const WpU4* __restrict__ src = reinterpret_cast<const WpU4*>(src_ptr);
+    for (unsigned long long i = idx; i < n_u4; i += stride) {
+        dst[i] = src[i];
+    }
+}
+
+struct WpMemopBatch8 {
+    unsigned long long ptr[8];
+    unsigned long long src[8];
+    unsigned int val[8];
+    unsigned int n_u4[8];
+    unsigned int tail_u32[8];
+    unsigned int prefix[9];
+    unsigned int count;
+};
+
+extern "C" __global__ __launch_bounds__(256) void wp_hip_fill32_u4(
+    unsigned long long ptr,
+    unsigned long long n_u4,
+    unsigned int tail_u32,
+    unsigned int val
+) {
+    const unsigned long long idx = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const unsigned long long stride = static_cast<unsigned long long>(gridDim.x) * blockDim.x;
+    WpU4* __restrict__ dst = reinterpret_cast<WpU4*>(ptr);
+    const WpU4 z = {val, val, val, val};
+    for (unsigned long long i = idx; i < n_u4; i += stride) {
+        dst[i] = z;
+    }
+    if (idx == 0ull && tail_u32 != 0u) {
+        unsigned int* __restrict__ tail = reinterpret_cast<unsigned int*>(ptr + (n_u4 << 4));
+        for (unsigned int t = 0u; t < tail_u32; ++t) {
+            tail[t] = val;
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256) void wp_hip_memop_batch8(WpMemopBatch8 batch) {
+    const unsigned int total = batch.prefix[batch.count];
+    const unsigned int stride = gridDim.x * blockDim.x;
+    for (unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        unsigned int b = 0u;
+        #pragma unroll
+        for (unsigned int k = 1u; k < 8u; ++k) {
+            if (k < batch.count && idx >= batch.prefix[k]) {
+                b = k;
+            }
+        }
+        const unsigned int local = idx - batch.prefix[b];
+        const unsigned int nu4 = batch.n_u4[b];
+        const unsigned long long p = batch.ptr[b];
+        const unsigned long long s = batch.src[b];
+        if (s == 0ull) {
+            const unsigned int v = batch.val[b];
+            if (local < nu4) {
+                const WpU4 z = {v, v, v, v};
+                reinterpret_cast<WpU4*>(p)[local] = z;
+            } else {
+                unsigned int* __restrict__ tail = reinterpret_cast<unsigned int*>(p + (static_cast<unsigned long long>(nu4) << 4));
+                const unsigned int nt = batch.tail_u32[b];
+                for (unsigned int t = 0u; t < nt; ++t) {
+                    tail[t] = v;
+                }
+            }
+        } else {
+            if (local < nu4) {
+                reinterpret_cast<WpU4*>(p)[local] = reinterpret_cast<const WpU4*>(s)[local];
+            } else {
+                unsigned int* __restrict__ tail = reinterpret_cast<unsigned int*>(p + (static_cast<unsigned long long>(nu4) << 4));
+                const unsigned int* __restrict__ stail = reinterpret_cast<const unsigned int*>(s + (static_cast<unsigned long long>(nu4) << 4));
+                const unsigned int nt = batch.tail_u32[b];
+                for (unsigned int t = 0u; t < nt; ++t) {
+                    tail[t] = stail[t];
+                }
+            }
+        }
+    }
+}
+
+struct WpPosRotJacArgs {
+    unsigned long long pos_aff;
+    unsigned long long rot_aff;
+    unsigned long long body_q;
+    unsigned long long joint_S;
+    unsigned long long jac;
+    unsigned long long lim_q[4];
+    unsigned long long lim_lo[4];
+    unsigned long long lim_hi[4];
+    unsigned long long lim_d2c[4];
+    unsigned int n_batch;
+    unsigned int n_dofs;
+    unsigned int n_bodies;
+    unsigned int n_res;
+    unsigned int lim_n_coords[4];
+    int link_index;
+    int pos_start;
+    int rot_start;
+    int n_lim;
+    int lim_start[4];
+    float ox, oy, oz;
+    float pos_w;
+    float rot_w;
+    float lim_w[4];
+    unsigned int dof_recip;
+};
+
+extern "C" __global__ __launch_bounds__(256) void wp_hip_pos_rot_jac(WpPosRotJacArgs a) {
+    const unsigned int idx = blockDim.x * blockIdx.x + threadIdx.x;
+    const unsigned int total = a.n_batch * a.n_dofs;
+    if (idx >= total)
+        return;
+    // With dof_recip = floor(UINT_MAX / n_dofs), q0 is exact or one too small.
+    const unsigned int q0 = __umulhi(idx, a.dof_recip);
+    const unsigned int rem = idx - q0 * a.n_dofs;
+    const bool fix = rem >= a.n_dofs;
+    const unsigned int p = q0 + static_cast<unsigned int>(fix);
+    const unsigned int d = fix ? rem - a.n_dofs : rem;
+    const unsigned char pa = reinterpret_cast<const unsigned char*>(a.pos_aff)[d];
+    const unsigned char ra = reinterpret_cast<const unsigned char*>(a.rot_aff)[d];
+    const size_t j_base = static_cast<size_t>(idx - d) * static_cast<size_t>(a.n_res) + static_cast<size_t>(d);
+    float* __restrict__ jp = reinterpret_cast<float*>(a.jac);
+    if ((pa | ra) != 0) {
+        const float* __restrict__ sp = reinterpret_cast<const float*>(a.joint_S) + static_cast<size_t>(idx) * 6u;
+        const float w0 = sp[3];
+        const float w1 = sp[4];
+        const float w2 = sp[5];
+        if (pa) {
+            const float* __restrict__ bq = reinterpret_cast<const float*>(a.body_q)
+                + (static_cast<size_t>(p) * static_cast<size_t>(a.n_bodies) + static_cast<size_t>(a.link_index)) * 7u;
+            const float px = bq[0], py = bq[1], pz = bq[2];
+            const float qx = bq[3], qy = bq[4], qz = bq[5], qw = bq[6];
+            const float tx = 2.0f * (qy * a.oz - qz * a.oy);
+            const float ty = 2.0f * (qz * a.ox - qx * a.oz);
+            const float tz = 2.0f * (qx * a.oy - qy * a.ox);
+            const float ex = px + a.ox + qw * tx + (qy * tz - qz * ty);
+            const float ey = py + a.oy + qw * ty + (qz * tx - qx * tz);
+            const float ez = pz + a.oz + qw * tz + (qx * ty - qy * tx);
+            const float v0 = sp[0], v1 = sp[1], v2 = sp[2];
+            const float vx = v0 + (w1 * ez - w2 * ey);
+            const float vy = v1 + (w2 * ex - w0 * ez);
+            const float vz = v2 + (w0 * ey - w1 * ex);
+            const float nw = -a.pos_w;
+            const size_t po = j_base + static_cast<size_t>(a.pos_start) * static_cast<size_t>(a.n_dofs);
+            jp[po] = nw * vx;
+            jp[po + a.n_dofs] = nw * vy;
+            jp[po + 2u * a.n_dofs] = nw * vz;
+        }
+        if (ra) {
+            const size_t ro = j_base + static_cast<size_t>(a.rot_start) * static_cast<size_t>(a.n_dofs);
+            jp[ro] = a.rot_w * w0;
+            jp[ro + a.n_dofs] = a.rot_w * w1;
+            jp[ro + 2u * a.n_dofs] = a.rot_w * w2;
+        }
+    }
+    for (int li = 0; li < a.n_lim; ++li) {
+        const int c = reinterpret_cast<const int*>(a.lim_d2c[li])[d];
+        if (c >= 0) {
+            const float lo = reinterpret_cast<const float*>(a.lim_lo[li])[d];
+            const float hi = reinterpret_cast<const float*>(a.lim_hi[li])[d];
+            if (!(hi - lo > 990000.0f)) {
+                const float q = reinterpret_cast<const float*>(a.lim_q[li])[static_cast<size_t>(p) * static_cast<size_t>(a.lim_n_coords[li]) + static_cast<size_t>(c)];
+                float g = 0.0f;
+                if (q >= hi) g = a.lim_w[li];
+                else if (q <= lo) g = -a.lim_w[li];
+                jp[j_base + static_cast<size_t>(a.lim_start[li] + static_cast<int>(d)) * static_cast<size_t>(a.n_dofs)] = g;
+            }
+        }
+    }
+}
+
+static __device__ __forceinline__ void wp_hip_copy_row(float* __restrict__ dst, const float* __restrict__ src, unsigned int n) {
+    const unsigned int groups = n / 4u;
+    for (unsigned int g = 0; g < groups; ++g)
+        __builtin_memcpy(dst + g * 4u, src + g * 4u, 4 * sizeof(float));
+    for (unsigned int i = groups * 4u; i < n; ++i)
+        dst[i] = src[i];
+}
+
+struct WpPosRotResArgs {
+    unsigned long long body_q;
+    unsigned long long target_pos;
+    unsigned long long target_rot;
+    unsigned long long prob_map;
+    unsigned long long residuals;
+    unsigned long long costs;
+    unsigned long long lim_q[4];
+    unsigned long long lim_lo[4];
+    unsigned long long lim_hi[4];
+    unsigned long long lim_d2c[4];
+    unsigned int n_batch;
+    unsigned int n_bodies;
+    unsigned int n_res;
+    unsigned int lim_n_coords[4];
+    unsigned int lim_dofs[4];
+    int pos_link;
+    int rot_link;
+    int pos_start;
+    int rot_start;
+    int canonicalize;
+    int n_lim;
+    int has_costs;
+    int zero_skipped;
+    int lim_start[4];
+    float ox, oy, oz;
+    float rqx, rqy, rqz, rqw;
+    float pos_w;
+    float rot_w;
+    float lim_w[4];
+    unsigned long long lm_cost_curr;
+    unsigned long long lm_pred_red;
+    unsigned long long lm_accept;
+    unsigned long long lm_q_prop;
+    unsigned long long lm_q_curr;
+    unsigned long long lm_res_curr;
+    unsigned long long lm_lambda;
+    unsigned int lm_n_coords;
+    unsigned int lm_q_stride;
+    int has_accept;
+    int has_update;
+    float lm_rho_min;
+    float lm_lambda_factor;
+    float lm_lambda_min;
+    float lm_lambda_max;
+};
+
+extern "C" __global__ __launch_bounds__(256) void wp_hip_pos_rot_res(WpPosRotResArgs a) {
+    const unsigned int row = blockDim.x * blockIdx.x + threadIdx.x;
+    if (row >= a.n_batch)
+        return;
+    const int base = reinterpret_cast<const int*>(a.prob_map)[row];
+    const float* __restrict__ bq_p = reinterpret_cast<const float*>(a.body_q)
+        + (static_cast<size_t>(row) * static_cast<size_t>(a.n_bodies) + static_cast<size_t>(a.pos_link)) * 7u;
+    const float px = bq_p[0], py = bq_p[1], pz = bq_p[2];
+    const float qx = bq_p[3], qy = bq_p[4], qz = bq_p[5], qw = bq_p[6];
+
+    const float tx = 2.0f * (qy * a.oz - qz * a.oy);
+    const float ty = 2.0f * (qz * a.ox - qx * a.oz);
+    const float tz = 2.0f * (qx * a.oy - qy * a.ox);
+    const float ex = px + a.ox + qw * tx + (qy * tz - qz * ty);
+    const float ey = py + a.oy + qw * ty + (qz * tx - qx * tz);
+    const float ez = pz + a.oz + qw * tz + (qx * ty - qy * tx);
+
+    const float* __restrict__ tp = reinterpret_cast<const float*>(a.target_pos) + static_cast<size_t>(base) * 3u;
+    float* __restrict__ rdst = reinterpret_cast<float*>(a.residuals) + static_cast<size_t>(row) * static_cast<size_t>(a.n_res);
+    const float pr0 = a.pos_w * (tp[0] - ex);
+    const float pr1 = a.pos_w * (tp[1] - ey);
+    const float pr2 = a.pos_w * (tp[2] - ez);
+    rdst[a.pos_start + 0] = pr0;
+    rdst[a.pos_start + 1] = pr1;
+    rdst[a.pos_start + 2] = pr2;
+
+    float bqx = qx, bqy = qy, bqz = qz, bqw = qw;
+    if (a.rot_link != a.pos_link) {
+        const float* __restrict__ bq_r = reinterpret_cast<const float*>(a.body_q)
+            + (static_cast<size_t>(row) * static_cast<size_t>(a.n_bodies) + static_cast<size_t>(a.rot_link)) * 7u;
+        bqx = bq_r[3]; bqy = bq_r[4]; bqz = bq_r[5]; bqw = bq_r[6];
+    }
+    const float ax = bqx * a.rqw + bqw * a.rqx + bqy * a.rqz - bqz * a.rqy;
+    const float ay = bqy * a.rqw + bqw * a.rqy + bqz * a.rqx - bqx * a.rqz;
+    const float az = bqz * a.rqw + bqw * a.rqz + bqx * a.rqy - bqy * a.rqx;
+    const float aw = bqw * a.rqw - bqx * a.rqx - bqy * a.rqy - bqz * a.rqz;
+
+    const float* __restrict__ tr = reinterpret_cast<const float*>(a.target_rot) + static_cast<size_t>(base) * 4u;
+    const float trx = tr[0], try_ = tr[1], trz = tr[2], trw = tr[3];
+    const float inv_n2 = 1.0f / (trx * trx + try_ * try_ + trz * trz + trw * trw);
+    const float itx = -trx * inv_n2, ity = -try_ * inv_n2, itz = -trz * inv_n2, itw = trw * inv_n2;
+
+    float qex = ax * itw + aw * itx + ay * itz - az * ity;
+    float qey = ay * itw + aw * ity + az * itx - ax * itz;
+    float qez = az * itw + aw * itz + ax * ity - ay * itx;
+    float qew = aw * itw - ax * itx - ay * ity - az * itz;
+    if (a.canonicalize && (ax * trx + ay * try_ + az * trz + aw * trw) < 0.0f) {
+        qex = -qex; qey = -qey; qez = -qez; qew = -qew;
+    }
+    const float v_norm = sqrtf(qex * qex + qey * qey + qez * qez);
+    float rr0, rr1, rr2;
+    if (v_norm > 1e-8f) {
+        const float s = a.rot_w * (2.0f * atan2f(v_norm, qew)) / v_norm;
+        rr0 = s * qex; rr1 = s * qey; rr2 = s * qez;
+    } else {
+        const float s = 2.0f * a.rot_w;
+        rr0 = s * qex; rr1 = s * qey; rr2 = s * qez;
+    }
+    rdst[a.rot_start + 0] = rr0;
+    rdst[a.rot_start + 1] = rr1;
+    rdst[a.rot_start + 2] = rr2;
+
+    float cost = pr0 * pr0 + pr1 * pr1 + pr2 * pr2 + rr0 * rr0 + rr1 * rr1 + rr2 * rr2;
+    for (int li = 0; li < a.n_lim; ++li) {
+        const float* __restrict__ qp = reinterpret_cast<const float*>(a.lim_q[li]) + static_cast<size_t>(row) * static_cast<size_t>(a.lim_n_coords[li]);
+        const float* __restrict__ lop = reinterpret_cast<const float*>(a.lim_lo[li]);
+        const float* __restrict__ hip = reinterpret_cast<const float*>(a.lim_hi[li]);
+        const int* __restrict__ d2c = reinterpret_cast<const int*>(a.lim_d2c[li]);
+        const unsigned int nd = a.lim_dofs[li];
+        const int ls = a.lim_start[li];
+        const float lw = a.lim_w[li];
+        #pragma unroll 2
+        for (unsigned int d = 0u; d < nd; ++d) {
+            const int c = d2c[d];
+            if (c >= 0) {
+                const float lo = lop[d], hi = hip[d];
+                if (!(hi - lo > 990000.0f)) {
+                    const float q = qp[c];
+                    const float v1 = (q > hi) ? (q - hi) : 0.0f;
+                    const float v2 = (lo > q) ? (lo - q) : 0.0f;
+                    const float rv = lw * (v1 + v2);
+                    rdst[ls + static_cast<int>(d)] = rv;
+                    cost += rv * rv;
+                    continue;
+                }
+            }
+            if (a.has_costs) {
+                float& dst = rdst[ls + static_cast<int>(d)];
+                const float rv = a.zero_skipped ? 0.0f : dst;
+                if (a.zero_skipped) dst = rv;
+                cost += rv * rv;
+            }
+        }
+    }
+    if (a.has_costs) {
+        reinterpret_cast<float*>(a.costs)[row] = cost;
+    }
+    if (a.has_accept) {
+        const float cost_curr = reinterpret_cast<const float*>(a.lm_cost_curr)[row];
+        const float pred_red = reinterpret_cast<const float*>(a.lm_pred_red)[row];
+        const float rho = (cost_curr - cost) / (pred_red + 1.0e-8f);
+        const int acc = (rho >= a.lm_rho_min) ? 1 : 0;
+        reinterpret_cast<int*>(a.lm_accept)[row] = acc;
+        if (a.has_update) {
+            float* __restrict__ lam = reinterpret_cast<float*>(a.lm_lambda);
+            if (acc == 1) {
+                const float* __restrict__ qp = reinterpret_cast<const float*>(a.lm_q_prop) + static_cast<size_t>(row) * static_cast<size_t>(a.lm_q_stride);
+                float* __restrict__ qc = reinterpret_cast<float*>(a.lm_q_curr) + static_cast<size_t>(row) * static_cast<size_t>(a.lm_q_stride);
+                wp_hip_copy_row(qc, qp, a.lm_n_coords);
+                float* __restrict__ rc = reinterpret_cast<float*>(a.lm_res_curr) + static_cast<size_t>(row) * static_cast<size_t>(a.n_res);
+                wp_hip_copy_row(rc, rdst, a.n_res);
+                reinterpret_cast<float*>(a.lm_cost_curr)[row] = cost;
+                lam[row] = lam[row] / a.lm_lambda_factor;
+            } else {
+                float nl = lam[row] * a.lm_lambda_factor;
+                if (nl < a.lm_lambda_min) nl = a.lm_lambda_min;
+                if (nl > a.lm_lambda_max) nl = a.lm_lambda_max;
+                lam[row] = nl;
+            }
+        }
+    }
+}
+"""
+
+class _HipPosRotJacArgs(ctypes.Structure):
+    _fields_ = [
+        ("pos_aff", ctypes.c_uint64),
+        ("rot_aff", ctypes.c_uint64),
+        ("body_q", ctypes.c_uint64),
+        ("joint_S", ctypes.c_uint64),
+        ("jac", ctypes.c_uint64),
+        ("lim_q", ctypes.c_uint64 * 4),
+        ("lim_lo", ctypes.c_uint64 * 4),
+        ("lim_hi", ctypes.c_uint64 * 4),
+        ("lim_d2c", ctypes.c_uint64 * 4),
+        ("n_batch", ctypes.c_uint32),
+        ("n_dofs", ctypes.c_uint32),
+        ("n_bodies", ctypes.c_uint32),
+        ("n_res", ctypes.c_uint32),
+        ("lim_n_coords", ctypes.c_uint32 * 4),
+        ("link_index", ctypes.c_int32),
+        ("pos_start", ctypes.c_int32),
+        ("rot_start", ctypes.c_int32),
+        ("n_lim", ctypes.c_int32),
+        ("lim_start", ctypes.c_int32 * 4),
+        ("ox", ctypes.c_float),
+        ("oy", ctypes.c_float),
+        ("oz", ctypes.c_float),
+        ("pos_w", ctypes.c_float),
+        ("rot_w", ctypes.c_float),
+        ("lim_w", ctypes.c_float * 4),
+        ("dof_recip", ctypes.c_uint32),
+    ]
+
+
+class _HipPosRotResArgs(ctypes.Structure):
+    _fields_ = [
+        ("body_q", ctypes.c_uint64),
+        ("target_pos", ctypes.c_uint64),
+        ("target_rot", ctypes.c_uint64),
+        ("prob_map", ctypes.c_uint64),
+        ("residuals", ctypes.c_uint64),
+        ("costs", ctypes.c_uint64),
+        ("lim_q", ctypes.c_uint64 * 4),
+        ("lim_lo", ctypes.c_uint64 * 4),
+        ("lim_hi", ctypes.c_uint64 * 4),
+        ("lim_d2c", ctypes.c_uint64 * 4),
+        ("n_batch", ctypes.c_uint32),
+        ("n_bodies", ctypes.c_uint32),
+        ("n_res", ctypes.c_uint32),
+        ("lim_n_coords", ctypes.c_uint32 * 4),
+        ("lim_dofs", ctypes.c_uint32 * 4),
+        ("pos_link", ctypes.c_int32),
+        ("rot_link", ctypes.c_int32),
+        ("pos_start", ctypes.c_int32),
+        ("rot_start", ctypes.c_int32),
+        ("canonicalize", ctypes.c_int32),
+        ("n_lim", ctypes.c_int32),
+        ("has_costs", ctypes.c_int32),
+        ("zero_skipped", ctypes.c_int32),
+        ("lim_start", ctypes.c_int32 * 4),
+        ("ox", ctypes.c_float),
+        ("oy", ctypes.c_float),
+        ("oz", ctypes.c_float),
+        ("rqx", ctypes.c_float),
+        ("rqy", ctypes.c_float),
+        ("rqz", ctypes.c_float),
+        ("rqw", ctypes.c_float),
+        ("pos_w", ctypes.c_float),
+        ("rot_w", ctypes.c_float),
+        ("lim_w", ctypes.c_float * 4),
+        ("lm_cost_curr", ctypes.c_uint64),
+        ("lm_pred_red", ctypes.c_uint64),
+        ("lm_accept", ctypes.c_uint64),
+        ("lm_q_prop", ctypes.c_uint64),
+        ("lm_q_curr", ctypes.c_uint64),
+        ("lm_res_curr", ctypes.c_uint64),
+        ("lm_lambda", ctypes.c_uint64),
+        ("lm_n_coords", ctypes.c_uint32),
+        ("lm_q_stride", ctypes.c_uint32),
+        ("has_accept", ctypes.c_int32),
+        ("has_update", ctypes.c_int32),
+        ("lm_rho_min", ctypes.c_float),
+        ("lm_lambda_factor", ctypes.c_float),
+        ("lm_lambda_min", ctypes.c_float),
+        ("lm_lambda_max", ctypes.c_float),
+    ]
+
+
+_hip_zero_pending_count = 0
+_hip_pending_chain: list = []
+
+
+def _ensure_hip_memops(device: Device):
+    """Lazily compile and load fast full-GPU HIP zero/copy helper kernels on gfx1201."""
+    memops = getattr(device, "_hip_memops", None)
+    if memops is not None:
+        return memops if memops is not False else None
+    if not (device.is_hip and device.arch_str == "gfx1201"):
+        device._hip_memops = False
+        return None
+    if os.environ.get("WARP_DISABLE_HIP_MEMOPS") == "1":
+        device._hip_memops = False
+        return None
+    try:
+        warp._src.build.init_kernel_cache(warp.config.kernel_cache_dir)
+        cache_dir = warp.config.kernel_cache_dir
+        src_hash = hashlib.sha256(_HIP_MEMOPS_CU.encode("utf-8")).hexdigest()[:16]
+        build_dir = os.path.join(cache_dir, f"hip_memops_{src_hash}")
+        os.makedirs(build_dir, exist_ok=True)
+        cu_path = os.path.join(build_dir, "wp_hip_memops.cu")
+        hsaco_path = os.path.join(build_dir, f"wp_hip_memops_{device.arch_str}.hsaco")
+        if not os.path.exists(hsaco_path):
+            tmp_cu = f"{cu_path}.{os.getpid()}.cu"
+            with open(tmp_cu, "w", encoding="utf-8") as f:
+                f.write(_HIP_MEMOPS_CU)
+            os.replace(tmp_cu, cu_path)
+            tmp_hsaco = f"{hsaco_path}.{os.getpid()}.hsaco"
+            warp._src.build.build_cuda(
+                cu_path,
+                device.arch_str,
+                tmp_hsaco,
+                pch_dir=None,
+                config="release",
+                optimization_level=3,
+                verify_fp=False,
+                fast_math=True,
+                fuse_fp=True,
+                use_precompiled_headers=False,
+            )
+            os.replace(tmp_hsaco, hsaco_path)
+        mod = runtime.core.wp_cuda_load_module(device.context, hsaco_path.encode("utf-8"))
+        if not mod:
+            device._hip_memops = False
+            return None
+        k_zero1 = runtime.core.wp_cuda_get_kernel(device.context, mod, b"wp_hip_zero_u4")
+        k_zero2 = runtime.core.wp_cuda_get_kernel(device.context, mod, b"wp_hip_zero_batch2")
+        k_zero8 = runtime.core.wp_cuda_get_kernel(device.context, mod, b"wp_hip_zero_batch8")
+        k_copy1 = runtime.core.wp_cuda_get_kernel(device.context, mod, b"wp_hip_copy_u4")
+        k_prjac = runtime.core.wp_cuda_get_kernel(device.context, mod, b"wp_hip_pos_rot_jac")
+        k_prres = runtime.core.wp_cuda_get_kernel(device.context, mod, b"wp_hip_pos_rot_res")
+        k_fill1 = runtime.core.wp_cuda_get_kernel(device.context, mod, b"wp_hip_fill32_u4")
+        k_memop8 = runtime.core.wp_cuda_get_kernel(device.context, mod, b"wp_hip_memop_batch8")
+        if not (k_zero1 and k_zero2 and k_zero8 and k_copy1 and k_prjac and k_prres and k_fill1 and k_memop8):
+            device._hip_memops = False
+            return None
+        memops = (mod, k_zero1, k_zero2, k_zero8, k_copy1, k_prjac, k_prres, k_fill1, k_memop8)
+        device._hip_memops = memops
+        return memops
+    except Exception:
+        device._hip_memops = False
+        return None
+
+
+def _launch_hip_zero_u4(device: Device, stream_ptr, ptr: int, size: int) -> bool:
+    memops = _ensure_hip_memops(device)
+    if memops is None:
+        return bool(runtime.core.wp_memset_device(device.context, ptr, 0, size, stream_ptr))
+    k_zero1 = memops[1]
+    n_u4 = size >> 4
+    tail_u32 = (size & 15) >> 2
+    p_ptr = ctypes.c_uint64(ptr)
+    p_nu4 = ctypes.c_uint64(n_u4)
+    p_tail = ctypes.c_uint32(tail_u32)
+    args = (ctypes.c_void_p * 3)(
+        ctypes.addressof(p_ptr),
+        ctypes.addressof(p_nu4),
+        ctypes.addressof(p_tail),
+    )
+    num_threads = n_u4 if n_u4 > 0 else 1
+    err = runtime.core.wp_cuda_launch_kernel(
+        device.context,
+        k_zero1,
+        num_threads,
+        1024,
+        256,
+        1,
+        0,
+        0,
+        args,
+        stream_ptr,
+        None,
+    )
+    return err == 0
+
+
+def _launch_hip_zero_batch8(device: Device, stream_ptr, items: list[tuple[int, int]]) -> bool:
+    memops = _ensure_hip_memops(device)
+    if memops is None:
+        ok = True
+        for p, s in items:
+            ok = bool(runtime.core.wp_memset_device(device.context, p, 0, s, stream_ptr)) and ok
+        return ok
+    k_zero2, k_zero8 = memops[2], memops[3]
+    if len(items) == 2:
+        (p0, s0), (p1, s1) = items
+        nu4_0 = s0 >> 4
+        t0 = (s0 & 15) >> 2
+        w0 = nu4_0 + (1 if t0 else 0)
+        nu4_1 = s1 >> 4
+        t1 = (s1 & 15) >> 2
+        total = w0 + nu4_1 + (1 if t1 else 0)
+        c_p0 = ctypes.c_uint64(p0)
+        c_n0 = ctypes.c_uint32(nu4_0)
+        c_t0 = ctypes.c_uint32(t0)
+        c_w0 = ctypes.c_uint32(w0)
+        c_p1 = ctypes.c_uint64(p1)
+        c_n1 = ctypes.c_uint32(nu4_1)
+        c_t1 = ctypes.c_uint32(t1)
+        c_tot = ctypes.c_uint32(total)
+        args = (ctypes.c_void_p * 8)(
+            ctypes.addressof(c_p0),
+            ctypes.addressof(c_n0),
+            ctypes.addressof(c_t0),
+            ctypes.addressof(c_w0),
+            ctypes.addressof(c_p1),
+            ctypes.addressof(c_n1),
+            ctypes.addressof(c_t1),
+            ctypes.addressof(c_tot),
+        )
+        err = runtime.core.wp_cuda_launch_kernel(
+            device.context, k_zero2, total, 1024, 256, 1, 0, 0, args, stream_ptr, None
+        )
+        return err == 0
+    batch = _HipZeroBatch8()
+    batch.count = len(items)
+    prefix = 0
+    batch.prefix[0] = 0
+    for i, (p, s) in enumerate(items):
+        nu4 = s >> 4
+        tu32 = (s & 15) >> 2
+        work = nu4 + (1 if tu32 else 0)
+        batch.ptr[i] = p
+        batch.n_u4[i] = nu4
+        batch.tail_u32[i] = tu32
+        prefix += work
+        batch.prefix[i + 1] = prefix
+    args = (ctypes.c_void_p * 1)(ctypes.addressof(batch))
+    err = runtime.core.wp_cuda_launch_kernel(
+        device.context,
+        k_zero8,
+        prefix,
+        1024,
+        256,
+        1,
+        0,
+        0,
+        args,
+        stream_ptr,
+        None,
+    )
+    return err == 0
+
+
+def _launch_hip_copy_u4(device: Device, stream_ptr, dst_ptr: int, src_ptr: int, nbytes: int) -> bool:
+    memops = _ensure_hip_memops(device)
+    if memops is None:
+        return bool(runtime.core.wp_memcpy_d2d(device.context, dst_ptr, src_ptr, nbytes, stream_ptr))
+    k_copy1 = memops[4]
+    n_u4 = nbytes >> 4
+    p_dst = ctypes.c_uint64(dst_ptr)
+    p_src = ctypes.c_uint64(src_ptr)
+    p_nu4 = ctypes.c_uint64(n_u4)
+    args = (ctypes.c_void_p * 3)(
+        ctypes.addressof(p_dst),
+        ctypes.addressof(p_src),
+        ctypes.addressof(p_nu4),
+    )
+    err = runtime.core.wp_cuda_launch_kernel(
+        device.context,
+        k_copy1,
+        n_u4,
+        1024,
+        256,
+        1,
+        0,
+        0,
+        args,
+        stream_ptr,
+        None,
+    )
+    return err == 0
+
+
+def _launch_hip_fill32_u4(device: Device, stream_ptr, ptr: int, size: int, val: int) -> bool:
+    memops = _ensure_hip_memops(device)
+    if memops is None:
+        cval = ctypes.c_uint32(val)
+        return bool(runtime.core.wp_memtile_device(device.context, ptr, ctypes.byref(cval), 4, size >> 2))
+    k_fill1 = memops[7]
+    n_u4 = size >> 4
+    tail_u32 = (size & 15) >> 2
+    p_ptr = ctypes.c_uint64(ptr)
+    p_nu4 = ctypes.c_uint64(n_u4)
+    p_tail = ctypes.c_uint32(tail_u32)
+    p_val = ctypes.c_uint32(val)
+    args = (ctypes.c_void_p * 4)(
+        ctypes.addressof(p_ptr),
+        ctypes.addressof(p_nu4),
+        ctypes.addressof(p_tail),
+        ctypes.addressof(p_val),
+    )
+    num_threads = n_u4 if n_u4 > 0 else 1
+    err = runtime.core.wp_cuda_launch_kernel(
+        device.context,
+        k_fill1,
+        num_threads,
+        1024,
+        256,
+        1,
+        0,
+        0,
+        args,
+        stream_ptr,
+        None,
+    )
+    return err == 0
+
+
+def _launch_hip_memop_batch8(device: Device, stream_ptr, items: list[tuple[int, int, int, int]]) -> bool:
+    memops = _ensure_hip_memops(device)
+    if memops is None:
+        ok = True
+        for p, src, s, v in items:
+            if src != 0:
+                ok = bool(runtime.core.wp_memcpy_d2d(device.context, p, src, s, stream_ptr)) and ok
+            elif v == 0:
+                ok = bool(runtime.core.wp_memset_device(device.context, p, 0, s, stream_ptr)) and ok
+            else:
+                cval = ctypes.c_uint32(v)
+                ok = bool(runtime.core.wp_memtile_device(device.context, p, ctypes.byref(cval), 4, s >> 2)) and ok
+        return ok
+    k_memop8 = memops[8]
+    batch = _HipMemopBatch8()
+    batch.count = len(items)
+    prefix = 0
+    batch.prefix[0] = 0
+    for i, (p, src, s, v) in enumerate(items):
+        nu4 = s >> 4
+        tu32 = (s & 15) >> 2
+        work = nu4 + (1 if tu32 else 0)
+        batch.ptr[i] = p
+        batch.src[i] = src
+        batch.val[i] = v
+        batch.n_u4[i] = nu4
+        batch.tail_u32[i] = tu32
+        prefix += work
+        batch.prefix[i + 1] = prefix
+    args = (ctypes.c_void_p * 1)(ctypes.addressof(batch))
+    err = runtime.core.wp_cuda_launch_kernel(
+        device.context,
+        k_memop8,
+        prefix,
+        1024,
+        256,
+        1,
+        0,
+        0,
+        args,
+        stream_ptr,
+        None,
+    )
+    return err == 0
+
+
+def _emit_hip_pos_rot_jac_chain(chain: list) -> None:
+    p_dev, p_stream, _pk, _ph, p_bounds, p_args, _pkp, _pbd, _pmb, _pme = chain[0]
+    _rd, _rs, _rk, _rh, _rb, r_args, _rkp, _rbd, _rmb, _rme = chain[1]
+    lim_entries = chain[2:]
+    n_lim = len(lim_entries)
+    k_prjac = p_dev._hip_memops[5]
+    off = p_args[1]
+    n_dofs = int(p_bounds.shape[1])
+    a = _HipPosRotJacArgs(
+        pos_aff=p_args[2].ptr,
+        rot_aff=r_args[0].ptr,
+        body_q=p_args[3].ptr,
+        joint_S=p_args[4].ptr,
+        jac=p_args[8].ptr,
+        n_batch=int(p_bounds.shape[0]),
+        n_dofs=n_dofs,
+        dof_recip=0xFFFFFFFF // n_dofs if n_dofs else 0,
+        n_bodies=int(p_args[3].shape[1]),
+        n_res=int(p_args[8].shape[1]),
+        link_index=int(p_args[0]),
+        pos_start=int(p_args[5]),
+        rot_start=int(r_args[2]),
+        n_lim=n_lim,
+        ox=float(off[0]),
+        oy=float(off[1]),
+        oz=float(off[2]),
+        pos_w=float(p_args[7]),
+        rot_w=float(r_args[4]),
+    )
+    for li, entry in enumerate(lim_entries):
+        la = entry[5]
+        a.lim_q[li] = la[0].ptr
+        a.lim_lo[li] = la[1].ptr
+        a.lim_hi[li] = la[2].ptr
+        a.lim_d2c[li] = la[3].ptr
+        a.lim_n_coords[li] = int(la[0].shape[1])
+        a.lim_start[li] = int(la[5])
+        a.lim_w[li] = float(la[6])
+    kargs = (ctypes.c_void_p * 1)(ctypes.addressof(a))
+    runtime.core.wp_cuda_launch_kernel(
+        p_dev.context, k_prjac, p_bounds.size, 0, 256, 0, 0, 0, kargs, p_stream.cuda_stream, None
+    )
+
+
+def _emit_hip_pos_rot_res_chain(chain: list, zero_skipped: bool = False) -> None:
+    p_dev, p_stream, _pk, _ph, p_bounds, p_args, _pkp, _pbd, _pmb, _pme = chain[0]
+    r_args = chain[1][5]
+    tail = len(chain)
+    u_args = None
+    a_args = None
+    c_args = None
+    if tail > 2 and chain[tail - 1][3].hip_pair_fuse_role == "ik_update_lm_state":
+        u_args = chain[tail - 1][5]
+        tail -= 1
+    if tail > 2 and chain[tail - 1][3].hip_pair_fuse_role == "ik_accept_reject":
+        a_args = chain[tail - 1][5]
+        tail -= 1
+    if tail > 2 and chain[tail - 1][3].hip_pair_fuse_role == "ik_compute_costs":
+        c_args = chain[tail - 1][5]
+        tail -= 1
+    has_costs = c_args is not None
+    has_accept = a_args is not None
+    has_update = u_args is not None
+    lim_entries = chain[2:tail]
+    n_lim = len(lim_entries)
+    k_prres = p_dev._hip_memops[6]
+    off = p_args[3]
+    rq = r_args[3]
+    a = _HipPosRotResArgs(
+        body_q=p_args[0].ptr,
+        target_pos=p_args[1].ptr,
+        target_rot=r_args[1].ptr,
+        prob_map=p_args[6].ptr,
+        residuals=p_args[7].ptr,
+        costs=c_args[2].ptr if has_costs else 0,
+        n_batch=int(p_bounds.size),
+        n_bodies=int(p_args[0].shape[1]),
+        n_res=int(p_args[7].shape[1]),
+        pos_link=int(p_args[2]),
+        rot_link=int(r_args[2]),
+        pos_start=int(p_args[4]),
+        rot_start=int(r_args[5]),
+        canonicalize=1 if bool(r_args[4]) else 0,
+        n_lim=n_lim,
+        has_costs=1 if has_costs else 0,
+        zero_skipped=int(zero_skipped),
+        ox=float(off[0]),
+        oy=float(off[1]),
+        oz=float(off[2]),
+        rqx=float(rq[0]),
+        rqy=float(rq[1]),
+        rqz=float(rq[2]),
+        rqw=float(rq[3]),
+        pos_w=float(p_args[5]),
+        rot_w=float(r_args[6]),
+        lm_cost_curr=a_args[0].ptr if has_accept else 0,
+        lm_pred_red=a_args[2].ptr if has_accept else 0,
+        lm_accept=a_args[4].ptr if has_accept else 0,
+        lm_q_prop=u_args[0].ptr if has_update else 0,
+        lm_q_curr=u_args[9].ptr if has_update else 0,
+        lm_res_curr=u_args[10].ptr if has_update else 0,
+        lm_lambda=u_args[12].ptr if has_update else 0,
+        lm_n_coords=int(u_args[4]) if has_update else 0,
+        lm_q_stride=int(u_args[0].shape[1]) if has_update else 0,
+        has_accept=1 if has_accept else 0,
+        has_update=1 if has_update else 0,
+        lm_rho_min=float(a_args[3]) if has_accept else 0.0,
+        lm_lambda_factor=float(u_args[6]) if has_update else 1.0,
+        lm_lambda_min=float(u_args[7]) if has_update else 0.0,
+        lm_lambda_max=float(u_args[8]) if has_update else 0.0,
+    )
+    for li, entry in enumerate(lim_entries):
+        la = entry[5]
+        a.lim_q[li] = la[0].ptr
+        a.lim_lo[li] = la[1].ptr
+        a.lim_hi[li] = la[2].ptr
+        a.lim_d2c[li] = la[3].ptr
+        a.lim_n_coords[li] = int(la[0].shape[1])
+        a.lim_dofs[li] = int(entry[4].shape[1])
+        a.lim_start[li] = int(la[6])
+        a.lim_w[li] = float(la[5])
+    kargs = (ctypes.c_void_p * 1)(ctypes.addressof(a))
+    runtime.core.wp_cuda_launch_kernel(
+        p_dev.context, k_prres, p_bounds.size, 0, 256, 0, 0, 0, kargs, p_stream.cuda_stream, None
+    )
+
+
+def _hip_pending_residual_zero(device, stream, residual):
+    if (
+        not getattr(residual, "ptr", None) or not residual.is_contiguous
+        or residual.dtype != warp.float32 or len(residual.shape) != 2
+    ):
+        return False
+    rows, cols = residual.shape
+    if rows <= 0 or cols <= 0 or residual.strides != (cols * 4, 4):
+        return False
+    return device._hip_zero_pending.get(stream.cuda_stream) == [(residual.ptr, 0, rows * cols * 4, 0)]
+
+
+def _hip_residual_chain_covers_zero(chain):
+    residual = chain[0][5][7]
+    rows, cols = residual.shape
+    residual_slots = {
+        "ik_pos_res": 7, "ik_rot_res": 8, "ik_limit_res": 7, "ik_compute_costs": 0, "ik_update_lm_state": 1,
+    }
+    has_costs = False
+    for _, _, _, hooks, bounds, args, *_ in chain:
+        role = hooks.hip_pair_fuse_role
+        shape = (rows, int(args[4])) if role == "ik_limit_res" else (rows,)
+        if tuple(bounds.shape) != shape or bounds.size != math.prod(shape):
+            return False
+        if role == "ik_compute_costs":
+            # Appending costs already proves the position, rotation and limit ranges form an ordered partition.
+            if int(args[1]) != cols:
+                return False
+            has_costs = True
+        slot = residual_slots.get(role)
+        for i, arg in enumerate(args):
+            if i == slot:
+                if (
+                    arg.ptr != residual.ptr or arg.dtype != residual.dtype
+                    or arg.shape != residual.shape or arg.strides != residual.strides
+                ):
+                    return False
+            elif getattr(arg, "ptr", None) and _address_ranges_overlap(arg, residual):
+                return False
+    return has_costs
+
+
+# Capture queues share a count and can recursively flush each other. Keep the
+# coverage check and removal of its matching fill in one critical section.
+_hip_pending_lock = threading.RLock()
+
+
+def _serialized_hip_pending(fn):
+    @functools.wraps(fn)
+    def locked(*args, **kwargs):
+        with _hip_pending_lock:
+            return fn(*args, **kwargs)
+
+    return locked
+
+
+@_serialized_hip_pending
+def _flush_hip_pending_launch() -> None:
+    global _hip_zero_pending_count
+    if not _hip_pending_chain:
+        return
+    chain = list(_hip_pending_chain)
+    _hip_pending_chain.clear()
+    _hip_zero_pending_count -= len(chain)
+    role0 = chain[0][3].hip_pair_fuse_role
+    zero_skipped = False
+    if role0 == "ik_pos_res" and _hip_zero_pending_count:
+        device, stream = chain[0][:2]
+        if device._hip_zero_pending.get(stream.cuda_stream):
+            if _hip_pending_residual_zero(device, stream, chain[0][5][7]) and _hip_residual_chain_covers_zero(chain):
+                del device._hip_zero_pending[stream.cuda_stream]
+                _hip_zero_pending_count -= 1
+                zero_skipped = True
+            else:
+                # Replay the fill on the chain's original stream before emitting even a single kernel.
+                _flush_hip_zero_batch(device, stream)
+    if len(chain) >= 2 and role0 == "ik_pos_jac":
+        _emit_hip_pos_rot_jac_chain(chain)
+        return
+    if len(chain) >= 2 and role0 == "ik_pos_res":
+        _emit_hip_pos_rot_res_chain(chain, zero_skipped=zero_skipped)
+        return
+    device, stream, kernel, hooks, bounds, _fwd_args, kernel_params, block_dim, max_blocks, _module_exec = chain[0]
+    fwd_fn = hooks.hip_nogs_forward if (hooks.hip_nogs_forward and max_blocks == 0 and bounds.size <= (1 << 31)) else hooks.forward
+    if runtime.core.wp_cuda_launch_kernel(
+        device.context,
+        fwd_fn,
+        bounds.size,
+        max_blocks,
+        block_dim,
+        0 if fwd_fn is hooks.hip_nogs_forward else int(kernel.grid_stride),
+        hooks.cluster_dim,
+        hooks.forward_smem_bytes,
+        kernel_params,
+        stream.cuda_stream,
+        None,
+    ):
+        _raise_cuda_launch_error(kernel, device, hooks, False)
+
+
+@_serialized_hip_pending
+def _try_hip_pair_fuse_launch(device, stream, kernel, hooks, bounds, fwd_args, kernel_params, block_dim, max_blocks, module_exec) -> bool:
+    global _hip_zero_pending_count
+    role = hooks.hip_pair_fuse_role
+    all_contig = max_blocks == 0 and all((not hasattr(a, "is_contiguous")) or a.is_contiguous for a in fwd_args)
+    if not all_contig:
+        return False
+
+    if role in ("ik_pos_jac", "ik_pos_res"):
+        if _hip_zero_pending_count and not (
+            role == "ik_pos_res" and not _hip_pending_chain and _hip_zero_pending_count == 1
+            and _hip_pending_residual_zero(device, stream, fwd_args[7])
+        ):
+            _flush_hip_zero_batch(device, stream)
+        _hip_pending_chain.append((device, stream, kernel, hooks, bounds, fwd_args, kernel_params, block_dim, max_blocks, module_exec))
+        _hip_zero_pending_count += 1
+        return True
+
+    if not _hip_pending_chain:
+        return False
+
+    p_dev, p_stream, _p_k, p_hooks, p_bounds, p_args, _p_kp, _p_bd, _p_mb, _p_me = _hip_pending_chain[0]
+    if p_dev is not device or p_stream.cuda_stream != stream.cuda_stream:
+        return False
+    p_role = p_hooks.hip_pair_fuse_role
+    n_chain = len(_hip_pending_chain)
+
+    # Jacobian chain: pos_jac -> rot_jac -> 0..4 limit_jac
+    if p_role == "ik_pos_jac":
+        if (
+            n_chain == 1
+            and role == "ik_rot_jac"
+            and p_bounds.shape[0] == bounds.shape[0]
+            and p_bounds.shape[1] == bounds.shape[1]
+            and p_args[4].ptr == fwd_args[1].ptr
+            and p_args[8].ptr == fwd_args[5].ptr
+            and p_args[8].shape == fwd_args[5].shape
+            and abs(int(p_args[5]) - int(fwd_args[2])) >= 3
+        ):
+            _hip_pending_chain.append((device, stream, kernel, hooks, bounds, fwd_args, kernel_params, block_dim, max_blocks, module_exec))
+            _hip_zero_pending_count += 1
+            return True
+        if (
+            2 <= n_chain < 6
+            and role == "ik_limit_jac"
+            and p_bounds.shape[0] == bounds.shape[0]
+            and p_bounds.shape[1] == bounds.shape[1]
+            and p_args[8].ptr == fwd_args[7].ptr
+            and p_args[8].shape == fwd_args[7].shape
+        ):
+            ps = int(p_args[5])
+            rs = int(_hip_pending_chain[1][5][2])
+            ls = int(fwd_args[5])
+            nd = int(bounds.shape[1])
+            disjoint = (ls + nd <= ps or ls >= ps + 3) and (ls + nd <= rs or ls >= rs + 3)
+            if disjoint:
+                for prev in _hip_pending_chain[2:]:
+                    pls = int(prev[5][5])
+                    pnd = int(prev[4].shape[1])
+                    if not (ls + nd <= pls or ls >= pls + pnd):
+                        disjoint = False
+                        break
+            if disjoint:
+                _hip_pending_chain.append((device, stream, kernel, hooks, bounds, fwd_args, kernel_params, block_dim, max_blocks, module_exec))
+                _hip_zero_pending_count += 1
+                if len(_hip_pending_chain) == 6:
+                    _flush_hip_pending_launch()
+                return True
+        return False
+
+    # Residual + cost chain: pos_res -> rot_res -> 0..4 limit_res -> compute_costs
+    if p_role == "ik_pos_res":
+        if (
+            n_chain == 1
+            and role == "ik_rot_res"
+            and p_bounds.size == bounds.size
+            and p_args[0].ptr == fwd_args[0].ptr
+            and p_args[6].ptr == fwd_args[7].ptr
+            and p_args[7].ptr == fwd_args[8].ptr
+            and p_args[7].shape == fwd_args[8].shape
+            and abs(int(p_args[4]) - int(fwd_args[5])) >= 3
+        ):
+            _hip_pending_chain.append((device, stream, kernel, hooks, bounds, fwd_args, kernel_params, block_dim, max_blocks, module_exec))
+            _hip_zero_pending_count += 1
+            return True
+        if (
+            2 <= n_chain < 6
+            and role == "ik_limit_res"
+            and p_bounds.size == bounds.shape[0]
+            and p_args[7].ptr == fwd_args[7].ptr
+            and p_args[7].shape == fwd_args[7].shape
+        ):
+            ps = int(p_args[4])
+            rs = int(_hip_pending_chain[1][5][5])
+            ls = int(fwd_args[6])
+            nd = int(bounds.shape[1])
+            disjoint = (ls + nd <= ps or ls >= ps + 3) and (ls + nd <= rs or ls >= rs + 3)
+            if disjoint:
+                for prev in _hip_pending_chain[2:]:
+                    pls = int(prev[5][6])
+                    pnd = int(prev[4].shape[1])
+                    if not (ls + nd <= pls or ls >= pls + pnd):
+                        disjoint = False
+                        break
+            if disjoint:
+                _hip_pending_chain.append((device, stream, kernel, hooks, bounds, fwd_args, kernel_params, block_dim, max_blocks, module_exec))
+                _hip_zero_pending_count += 1
+                return True
+        if (
+            n_chain >= 2
+            and role == "ik_compute_costs"
+            and p_bounds.size == bounds.size
+            and p_args[7].ptr == fwd_args[0].ptr
+            and p_args[7].shape == fwd_args[0].shape
+        ):
+            num_r = int(fwd_args[1])
+            ps = int(p_args[4])
+            rs = int(_hip_pending_chain[1][5][5])
+            # The fused kernel sums position, rotation, then each limit.
+            # Require the same order as a scalar reduction over the row.
+            covered = 6
+            ordered = ps == 0 and rs == 3
+            for prev in _hip_pending_chain[2:]:
+                ordered = ordered and int(prev[5][6]) == covered
+                covered += int(prev[4].shape[1])
+            if ordered and num_r == covered:
+                _hip_pending_chain.append((device, stream, kernel, hooks, bounds, fwd_args, kernel_params, block_dim, max_blocks, module_exec))
+                _hip_zero_pending_count += 1
+                return True
+        if (
+            n_chain >= 3
+            and _hip_pending_chain[-1][3].hip_pair_fuse_role == "ik_compute_costs"
+            and role == "ik_accept_reject"
+            and p_bounds.size == bounds.size
+            and _hip_pending_chain[-1][5][2].ptr == fwd_args[1].ptr
+            and fwd_args[0].ptr != fwd_args[1].ptr
+        ):
+            _hip_pending_chain.append((device, stream, kernel, hooks, bounds, fwd_args, kernel_params, block_dim, max_blocks, module_exec))
+            _hip_zero_pending_count += 1
+            return True
+        if (
+            n_chain >= 4
+            and _hip_pending_chain[-1][3].hip_pair_fuse_role == "ik_accept_reject"
+            and role == "ik_update_lm_state"
+            and p_bounds.size == bounds.size
+            and fwd_args[1].ptr == p_args[7].ptr
+            and fwd_args[2].ptr == _hip_pending_chain[-2][5][2].ptr
+            and fwd_args[3].ptr == _hip_pending_chain[-1][5][4].ptr
+            and fwd_args[11].ptr == _hip_pending_chain[-1][5][0].ptr
+            and int(fwd_args[5]) == int(p_args[7].shape[1])
+            and 0 <= int(fwd_args[4]) <= fwd_args[0].shape[1]
+            and fwd_args[0].shape[0] >= bounds.size
+            and fwd_args[1].shape[0] >= bounds.size
+            and fwd_args[0].shape == fwd_args[9].shape
+            and fwd_args[1].shape == fwd_args[10].shape == p_args[7].shape
+            and fwd_args[0].ptr and fwd_args[9].ptr
+            and fwd_args[1].ptr and fwd_args[10].ptr
+            and not any(
+                _address_ranges_overlap(fwd_args[i], fwd_args[j])
+                for i in (0, 1, 9)
+                for j in (1, 9, 10)
+                if i < j
+            )
+        ):
+            _hip_pending_chain.append((device, stream, kernel, hooks, bounds, fwd_args, kernel_params, block_dim, max_blocks, module_exec))
+            _hip_zero_pending_count += 1
+            _flush_hip_pending_launch()
+            return True
+        return False
+
+    return False
+
+
+@_serialized_hip_pending
+def _flush_hip_zero_batch(device: Device | None = None, stream: Stream | None = None, next_hooks=None) -> None:
+    """Flush deferred consecutive HIP zero-fills and any pending pair-fused launch on gfx1201."""
+    global _hip_zero_pending_count
+    if _hip_zero_pending_count == 0:
+        return
+    if _hip_pending_chain:
+        _flush_hip_pending_launch()
+        if _hip_zero_pending_count == 0:
+            return
+    devices = (device,) if device is not None else tuple(runtime.cuda_devices)
+    for dev in devices:
+        pending = getattr(dev, "_hip_zero_pending", None)
+        if not pending:
+            continue
+        if stream is not None:
+            keys = (stream.cuda_stream,) if stream.cuda_stream in pending else ()
+        else:
+            keys = tuple(pending.keys())
+        for stream_ptr in keys:
+            items = pending.pop(stream_ptr, None)
+            if not items:
+                continue
+            _hip_zero_pending_count -= len(items)
+            # Preserve a native memset node immediately before Pass-2 zero-absorbing kernels
+            # only when a single zero-memset is pending (multi-buffer batches are never absorbed by Pass 2).
+            preserve_last = (
+                len(items) == 1
+                and items[0][1] == 0
+                and items[0][3] == 0
+                and next_hooks is not None
+                and (
+                    getattr(next_hooks, "hip_zero_arr_forward", None)
+                    or getattr(next_hooks, "hip_wave_lds_row", None)
+                    or getattr(next_hooks, "hip_spatial_forward", None)
+                )
+            )
+            tail_item = None
+            if preserve_last and items:
+                tail_item = items.pop()
+            if len(items) >= 2:
+                if all(src == 0 and v == 0 for _p, src, _s, v in items):
+                    _launch_hip_zero_batch8(dev, stream_ptr, [(p, s) for p, _src, s, _v in items])
+                else:
+                    _launch_hip_memop_batch8(dev, stream_ptr, items)
+            elif len(items) == 1:
+                p, src, s, v = items[0]
+                if src != 0:
+                    runtime.core.wp_memcpy_d2d(dev.context, p, src, s, stream_ptr)
+                elif v == 0:
+                    if s >= 65536:
+                        _launch_hip_zero_u4(dev, stream_ptr, p, s)
+                    else:
+                        runtime.core.wp_memset_device(dev.context, p, 0, s, stream_ptr)
+                else:
+                    _launch_hip_fill32_u4(dev, stream_ptr, p, s, v)
+            if tail_item is not None:
+                p, _src, s, _v = tail_item
+                runtime.core.wp_memset_device(dev.context, p, 0, s, stream_ptr)
+
+
+def _hip_memop_overlaps(items: list, dst: int, src: int, size: int) -> bool:
+    dst_end = dst + size
+    src_end = (src + size) if src != 0 else 0
+    for edst, esrc, esize, _ in items:
+        edst_end = edst + esize
+        if dst < edst_end and edst < dst_end:
+            return True
+        if src != 0 and src < edst_end and edst < src_end:
+            return True
+        if esrc != 0:
+            esrc_end = esrc + esize
+            if dst < esrc_end and esrc < dst_end:
+                return True
+    return False
+
+
+@_serialized_hip_pending
+def _hip_enqueue_memop(device: Device, cur_stream: Stream, stream_ptr, dst: int, src: int, size: int, val: int) -> bool:
+    global _hip_zero_pending_count
+    if _hip_pending_chain:
+        _flush_hip_pending_launch()
+    items = device._hip_zero_pending.get(stream_ptr)
+    if items and _hip_memop_overlaps(items, dst, src, size):
+        _flush_hip_zero_batch(device, cur_stream)
+        items = device._hip_zero_pending.get(stream_ptr)
+    if items is None:
+        items = []
+        device._hip_zero_pending[stream_ptr] = items
+    items.append((dst, src, size, val))
+    _hip_zero_pending_count += 1
+    if len(items) >= 8:
+        _flush_hip_zero_batch(device, cur_stream)
+    return True
+
+
+def _hip_memset_device(device: Device, ptr: int, value: int, size: int):
+    cur_stream = device._stream
+    stream_ptr = cur_stream.cuda_stream if cur_stream is not None else ctypes.c_void_p(0xFFFFFFFFFFFFFFFF)
+    if (
+        value == 0
+        and size > 0
+        and runtime._apic_capture is None
+        and (ptr & 15) == 0
+        and (size & 3) == 0
+        and size <= (1 << 30)
+        and cur_stream is not None
+    ):
+        if len(runtime.captures) > 0 and runtime.core.wp_cuda_stream_is_capturing(stream_ptr):
+            if getattr(device, "_hip_memops", None) not in (None, False):
+                return _hip_enqueue_memop(device, cur_stream, stream_ptr, ptr, 0, size, 0)
+        elif size >= 2097152:
+            if _hip_zero_pending_count:
+                _flush_hip_zero_batch(device, cur_stream)
+            return _launch_hip_zero_u4(device, stream_ptr, ptr, size)
+    if _hip_zero_pending_count:
+        _flush_hip_zero_batch(device, cur_stream)
+    return runtime.core.wp_memset_device(
+        device.context, ptr, value, size, ctypes.c_void_p(0xFFFFFFFFFFFFFFFF)
+    )
+
+
+def _hip_memtile_device(device: Device, ptr, src, srcsize, reps):
+    cur_stream = device._stream
+    size = int(srcsize) * int(reps)
+    if (
+        srcsize == 4
+        and size > 0
+        and runtime._apic_capture is None
+        and (ptr & 15) == 0
+        and size <= (1 << 30)
+        and cur_stream is not None
+        and len(runtime.captures) > 0
+        and getattr(device, "_hip_memops", None) not in (None, False)
+    ):
+        stream_ptr = cur_stream.cuda_stream
+        if runtime.core.wp_cuda_stream_is_capturing(stream_ptr):
+            val_u32 = ctypes.cast(src, ctypes.POINTER(ctypes.c_uint32)).contents.value
+            return _hip_enqueue_memop(device, cur_stream, stream_ptr, ptr, 0, size, val_u32)
+    if _hip_zero_pending_count:
+        _flush_hip_zero_batch(device)
+    return runtime.core.wp_memtile_device(device.context, ptr, src, srcsize, reps)
+
+
+def _hip_try_enqueue_d2d_copy(device: Device, stream: Stream, dst_ptr: int, src_ptr: int, nbytes: int) -> bool:
+    if (
+        nbytes <= 0
+        or nbytes > (1 << 20)
+        or (dst_ptr & 15) != 0
+        or (src_ptr & 15) != 0
+        or (nbytes & 3) != 0
+        or runtime._apic_capture is not None
+        or len(runtime.captures) == 0
+        or getattr(device, "_hip_memops", None) in (None, False)
+    ):
+        return False
+    if dst_ptr < src_ptr + nbytes and src_ptr < dst_ptr + nbytes:
+        return False
+    stream_ptr = stream.cuda_stream
+    if not runtime.core.wp_cuda_stream_is_capturing(stream_ptr):
+        return False
+    return _hip_enqueue_memop(device, stream, stream_ptr, dst_ptr, src_ptr, nbytes, 0)
+
+
+def _hip_linearize_graph_for_stream(stream: Stream) -> Graph | None:
+    """Return the active HIP linearized capture graph owning ``stream``, if any."""
+    device = stream.device
+    if not (device.is_hip and device.captures):
+        return None
+    graph = device.captures.get(stream)
+    if graph is not None and getattr(graph, "_hip_linearize_root", None) is stream:
+        return graph
+    for g in device.captures.values():
+        aliased = getattr(g, "_hip_linearize_streams", None)
+        if aliased and stream in aliased:
+            return g
+    return None
+
+
+def _hip_linearize_alias_stream(graph: Graph, stream: Stream) -> None:
+    """Temporarily alias a forked HIP stream onto the capturing root stream."""
+    root = getattr(graph, "_hip_linearize_root", None)
+    if root is None or stream is root:
+        return
+    aliased = graph._hip_linearize_streams
+    if stream not in aliased:
+        aliased[stream] = stream.cuda_stream
+        stream.cuda_stream = root.cuda_stream
+        if stream.device._stream is stream:
+            stream.device.runtime.core.wp_cuda_context_set_stream(stream.device.context, stream.cuda_stream, 0)
+
+
 def _unregister_capture(device: Device, stream: Stream, graph: Graph):
     """Unregister a graph capture from the device and runtime.
 
@@ -16197,6 +18060,19 @@ def _unregister_capture(device: Device, stream: Stream, graph: Graph):
         stream: The CUDA stream the graph was being captured on
         graph: The Graph object that was being captured
     """
+    aliased = getattr(graph, "_hip_linearize_streams", None)
+    if aliased:
+        cur_stream = device._stream
+        for child_stream, orig_cuda_stream in aliased.items():
+            child_stream.cuda_stream = orig_cuda_stream
+        if cur_stream in aliased:
+            device.runtime.core.wp_cuda_context_set_stream(device.context, cur_stream.cuda_stream, 0)
+        aliased.clear()
+    events = getattr(graph, "_hip_linearize_events", None)
+    if events:
+        events.clear()
+    graph._hip_linearize_root = None
+
     del device.captures[stream]
     del runtime.captures[graph.capture_id]
 
@@ -16213,6 +18089,30 @@ def _register_capture(device: Device, stream: Stream, graph: Graph, capture_id: 
         graph: The Graph object being captured
         capture_id: Unique identifier for this graph capture
     """
+    if getattr(graph, "_hip_linearize_enabled", False):
+        graph._hip_linearize_root = stream
+        graph._hip_linearize_streams = {}
+        graph._hip_linearize_events = set()
+
+    if device.is_hip:
+        # A paused, concurrent or externally owned capture cannot provide a complete history.
+        if device.captures:
+            for other in device.captures.values():
+                other._hip_disjoint_zero = None
+            graph._hip_disjoint_zero = None
+        elif (
+            not hasattr(graph, "_hip_disjoint_zero")
+            and getattr(graph, "_hip_linearize_enabled", False) and not graph.apic
+            and device.arch_str.partition(":")[0] == "gfx1201"
+            and os.environ.get("WARP_EXPERIMENTAL_HIP_DISJOINT_ZERO", "1") != "0"
+            and os.environ.get("WARP_HIP_GRAPH_PLANNER", "1") != "0"
+        ):
+            graph._hip_disjoint_zero = (capture_id, stream.cuda_stream, {}, {})
+            if os.environ.get("WARP_EXPERIMENTAL_HIP_ELEMENT_ZERO", "1") != "0":
+                graph._hip_element_resident = {}
+        else:
+            graph._hip_disjoint_zero = None
+
     # add to ongoing captures on the device
     device.captures[stream] = graph
 
@@ -16243,6 +18143,45 @@ def _raise_if_cpu_capturing(device: Device, op_name: str) -> None:
         raise NotImplementedError(
             f"{op_name} cannot be recorded during CPU graph capture; call it before capture_begin()"
         )
+
+
+def _hip_graph_cold_records(device, stream, graph, capacity):
+    """Reserve per-capture storage for an ordered sequence of checkpointed split launches."""
+    root = getattr(graph, "_hip_linearize_root", None)
+    if (
+        root is None
+        or root.cuda_stream != stream.cuda_stream
+        or device.stream.cuda_stream != stream.cuda_stream
+        or not warp.config.hip_graph_resident_arrays
+        or device.mempool_allocator is None
+        or device.current_allocator is not device.mempool_allocator
+    ):
+        return None
+
+    from warp._src import hip_graph_planner as planner  # noqa: PLC0415
+
+    handle = getattr(graph, "_hip_cold_root", 0)
+    if not handle or planner._get_capturing_hip_graph(stream.cuda_stream) != handle:
+        return None
+    # Multiple capture threads can enqueue interleaved kernel pairs on a stream.
+    key = threading.get_ident()
+    buffers = graph._hip_cold_records.get(key)
+    if buffers is None:
+        # Do not introduce restrictions on cloning a previously allocation-free graph.
+        if not planner._ensure_native_api(runtime.core) or not any(
+            runtime.core.wp_hip_graph_node_get_type(ctypes.c_void_p(node)) == planner._NODE_TYPE_MEM_ALLOC
+            for node in planner._get_graph_nodes(runtime.core, handle) or ()
+        ):
+            return None
+        queue = empty(capacity, dtype=warp._src.types.int32, device=device)
+        meta = empty(4 + (8 << 20) // 4, dtype=warp._src.types.int32, device=device)
+        # Each slow kernel resets the header before the next dispatch. Payload
+        # slots are read only when the current fast kernel marked them valid.
+        if not runtime.core.wp_memset_device(device.context, meta.ptr, 0, 16, stream.cuda_stream):
+            raise RuntimeError(runtime.get_error_string())
+        buffers = (queue, meta, queue.__ctype__(), meta.__ctype__())
+        graph._hip_cold_records[key] = buffers
+    return buffers
 
 
 def _ensure_hip_cold_split_buffers(device):
@@ -16363,6 +18302,11 @@ def capture_begin(
     if stream is None:
         stream = device.stream
 
+    if _hip_zero_pending_count:
+        _flush_hip_zero_batch(device)
+    if device.is_hip and device.arch_str == "gfx1201" and not apic:
+        _ensure_hip_memops(device)
+
     # Create APIC recording state if requested
     apic_capture = None
     if apic:
@@ -16397,6 +18341,27 @@ def capture_begin(
 
     capture_id = runtime.core.wp_cuda_stream_get_capture_id(stream.cuda_stream)
     graph = Graph(device, capture_id)
+    # On ROCm, multi-stream fork-join hipGraphs incur severe multi-queue dispatch
+    # overhead compared to linear single-stream graphs. Since host submission order
+    # is always a valid topological order of a stream-captured DAG, linearize
+    # non-external forked streams onto the capturing root stream on HIP.
+    graph._hip_linearize_enabled = (
+        device.is_hip
+        and not external
+        and os.environ.get("WARP_HIP_LINEARIZE_CAPTURE_STREAMS", "1") != "0"
+    )
+
+    if (
+        graph._hip_linearize_enabled
+        and warp.config.hip_graph_resident_arrays
+        and apic_capture is None
+        and device.arch_str.partition(":")[0] == "gfx1201"
+        and os.environ.get("WARP_HIP_COLD_SPLIT", "1") == "1"
+    ):
+        from warp._src.hip_graph_planner import _get_capturing_hip_graph  # noqa: PLC0415
+
+        graph._hip_cold_root = _get_capturing_hip_graph(stream.cuda_stream)
+        graph._hip_cold_records = {}
 
     # Attach APIC capture state if recording
     if apic_capture is not None:
@@ -16445,11 +18410,20 @@ def capture_end(device: DeviceLike = None, stream: Stream | None = None) -> Grap
     if graph is None:
         raise RuntimeError("Graph capture is not active on this stream")
 
+    if _hip_zero_pending_count:
+        _flush_hip_zero_batch(device, stream)
+
+    records = getattr(graph, "_hip_disjoint_zero", None)
+    resident = getattr(graph, "_hip_element_resident", None)
+    graph._hip_disjoint_zero = None
+    graph._hip_element_resident = None
     _unregister_capture(device, stream, graph)
     if device.is_hip and not device.captures:
-        from warp._src.hip_graph_planner import clear_capture_provenance  # noqa: PLC0415
+        from warp._src.hip_graph_planner import clear_capture_provenance, _finish_disjoint_zero  # noqa: PLC0415
 
-        clear_capture_provenance(device.ordinal)
+        clear_capture_provenance(device.ordinal, stream)
+        if records is not None and records[3]:
+            _finish_disjoint_zero(records, device, stream, runtime, resident)
 
     # get the graph executable
     g = ctypes.c_void_p()
@@ -16468,6 +18442,8 @@ def capture_end(device: DeviceLike = None, stream: Stream | None = None) -> Grap
     # set the graph executable
     graph._graph = g
     graph._graph_exec = None  # Lazy initialization
+    if getattr(graph, "_hip_planning_failed", False):
+        raise RuntimeError("Cannot finish a partially rewritten HIP graph")
 
     return graph
 
@@ -16543,6 +18519,9 @@ def capture_pause(
     *,
     _suspend_apic_recording: bool = True,
 ) -> Graph:
+    if _hip_zero_pending_count:
+        _flush_hip_zero_batch()
+
     # ---- CPU APIC capture path ----
     # A CPU APIC capture has no CUDA stream to pause; suspend byte-stream
     # recording instead so host operations performed while paused (e.g. creating
@@ -16572,6 +18551,9 @@ def capture_pause(
     if graph is None:
         raise RuntimeError("Graph capture is not active on this stream")
 
+    if _hip_zero_pending_count:
+        _flush_hip_zero_batch(device, stream)
+
     _unregister_capture(device, stream, graph)
 
     g = ctypes.c_void_p()
@@ -16579,6 +18561,8 @@ def capture_pause(
         raise RuntimeError(runtime.get_error_string())
 
     graph._graph = g
+    if getattr(graph, "_hip_planning_failed", False):
+        raise RuntimeError("Cannot pause a partially rewritten HIP graph")
 
     if _suspend_apic_recording and graph._apic_capture is not None:
         graph._apic_capture.end_recording()
@@ -16598,6 +18582,12 @@ def capture_resume(
     *,
     _resume_apic_recording: bool = True,
 ):
+    # Internal error recovery still resumes the parent to close the capture.
+    if _resume_apic_recording and getattr(graph, "_hip_planning_failed", False):
+        raise RuntimeError("Cannot resume a partially rewritten HIP graph")
+    if _hip_zero_pending_count:
+        _flush_hip_zero_batch()
+
     # ---- CPU APIC capture path ---- (mirror of capture_pause)
     if graph is not None and graph.device.is_cpu and graph._apic_capture is not None:
         # After capture_end() the graph keeps _apic_capture for replay, so guard
@@ -16859,6 +18849,9 @@ def capture_if(
         if cond_region_id < 0:
             raise RuntimeError("capture_if(): condition array could not be tracked for APIC capture (null pointer?)")
 
+    if device.is_hip and _hip_zero_pending_count:
+        _flush_hip_zero_batch(device, stream)
+
     # insert conditional node
     graph_on_true = ctypes.c_void_p()
     graph_on_false = ctypes.c_void_p()
@@ -17079,6 +19072,11 @@ def capture_while(condition: warp.array[int], while_body: Callable | Graph, stre
         if cond_region_id < 0:
             raise RuntimeError("capture_while(): condition array could not be tracked for APIC capture (null pointer?)")
 
+    # Deferred fills can initialize the predicate. They must precede its
+    # first read, even when no other launch intervenes.
+    if device.is_hip and _hip_zero_pending_count:
+        _flush_hip_zero_batch(device, stream)
+
     # insert conditional while-node
     body_graph = ctypes.c_void_p()
     cond_handle = ctypes.c_uint64()
@@ -17145,9 +19143,25 @@ def capture_while(condition: warp.array[int], while_body: Callable | Graph, stre
         if device.is_hip:
             from warp._src.hip_graph_planner import plan_conditional_body  # noqa: PLC0415
 
-            plan_conditional_body(body_graph, device, runtime)
-        if not runtime.core.wp_cuda_graph_check_conditional_body(body_graph):
-            raise RuntimeError(runtime.get_error_string())
+            predicate = 0
+            if (
+                not apic_recording
+                and not main_graph._raw_graph_exported
+                and type(condition) is warp.array
+                and type(getattr(condition, "_allocator", None)) in (CudaDefaultAllocator, CudaMempoolAllocator)
+                and getattr(condition, "_allocation_capacity", None) == 4
+                and condition.ptr == getattr(condition, "_allocation_ptr", None)
+            ):
+                predicate = int(condition.ptr or 0)
+        try:
+            if device.is_hip:
+                plan_conditional_body(body_graph, device, runtime, while_predicate=predicate)
+            if not runtime.core.wp_cuda_graph_check_conditional_body(body_graph):
+                raise RuntimeError(runtime.get_error_string())
+        except Exception:
+            if device.is_hip:
+                main_graph._hip_planning_failed = True
+            raise
     except Exception:
         # Mirror capture_if: don't leak the recorded branch body on failure. If
         # the body was begun but not ended (e.g. while_body raised), end it now
@@ -17204,6 +19218,20 @@ def capture_launch(graph: Graph, stream: Stream | None = None):
           launched on a stream that is being captured.
     """
 
+    if getattr(graph, "_hip_planning_failed", False):
+        raise RuntimeError("Cannot launch a partially rewritten HIP graph")
+    fast = graph._launch_fast
+    if fast is not None:
+        device, ctx, gexec, launch_fn = fast
+        if stream is None:
+            if not launch_fn(ctx, gexec, device._stream.cuda_stream):
+                raise RuntimeError(f"Graph launch error: {runtime.get_error_string(device)}")
+            return
+        if stream.device is device:
+            if not launch_fn(ctx, gexec, stream.cuda_stream):
+                raise RuntimeError(f"Graph launch error: {runtime.get_error_string(device)}")
+            return
+
     if graph.device.is_cpu and _get_apic_capture_for_device(graph.device) is not None:
         # Replaying here would re-record the graph through the capture hooks,
         # dropping kernel launches and fixing conditionals at capture time.
@@ -17253,7 +19281,11 @@ def capture_launch(graph: Graph, stream: Stream | None = None):
                         raise RuntimeError(f"Graph creation error: {runtime.get_error_string()}")
                     graph._graph_exec = handle
 
-    if not runtime.core.wp_cuda_graph_launch_with_context(graph.device.context, graph._graph_exec, stream.cuda_stream):
+    launch_fn = runtime.core.wp_cuda_graph_launch_with_context
+    ctx = graph.device.context
+    gexec = graph._graph_exec
+    graph._launch_fast = (graph.device, ctx, gexec, launch_fn)
+    if not launch_fn(ctx, gexec, stream.cuda_stream):
         raise RuntimeError(f"Graph launch error: {runtime.get_error_string(graph.device)}")
 
 
@@ -18187,38 +20219,48 @@ def copy(
             runtime._apic_capture.track_array(src)
             runtime._apic_capture.track_array(dest)
 
-        if dest.device.is_cuda:
-            if src.device.is_cuda:
-                if src.device == dest.device:
-                    result = runtime.core.wp_memcpy_d2d(
+        if (
+            dest.device.is_hip
+            and src.device == dest.device
+            and _hip_try_enqueue_d2d_copy(dest.device, stream, dst_ptr, src_ptr, bytes_to_copy)
+        ):
+            result = True
+        else:
+            if _hip_zero_pending_count:
+                _flush_hip_zero_batch()
+
+            if dest.device.is_cuda:
+                if src.device.is_cuda:
+                    if src.device == dest.device:
+                        result = runtime.core.wp_memcpy_d2d(
+                            dest.device.context, dst_ptr, src_ptr, bytes_to_copy, stream.cuda_stream
+                        )
+                    else:
+                        result = runtime.core.wp_memcpy_p2p(
+                            dest.device.context, dst_ptr, src.device.context, src_ptr, bytes_to_copy, stream.cuda_stream
+                        )
+                        # Order src.device.stream after the peer copy.  If src is a staging buffer
+                        # created above via src.contiguous(), its Python reference dies when this
+                        # function returns, triggering cudaFreeAsync on src.device's null stream.
+                        # That free is only ordered against src.device's streams, not against the
+                        # peer DMA pending on `stream` (the dest device's stream), so without this
+                        # barrier the src mempool can recycle the buffer while the DMA is still
+                        # reading it.  The race is easiest to hit when P2P is not available, because
+                        # cuMemcpyPeerAsync then stages through host memory and widens the window
+                        # between enqueue and the device-side read.
+                        if stream != src.device.stream:
+                            src.device.stream.wait_stream(stream)
+                else:
+                    result = runtime.core.wp_memcpy_h2d(
                         dest.device.context, dst_ptr, src_ptr, bytes_to_copy, stream.cuda_stream
                     )
-                else:
-                    result = runtime.core.wp_memcpy_p2p(
-                        dest.device.context, dst_ptr, src.device.context, src_ptr, bytes_to_copy, stream.cuda_stream
+            else:
+                if src.device.is_cuda:
+                    result = runtime.core.wp_memcpy_d2h(
+                        src.device.context, dst_ptr, src_ptr, bytes_to_copy, stream.cuda_stream
                     )
-                    # Order src.device.stream after the peer copy.  If src is a staging buffer
-                    # created above via src.contiguous(), its Python reference dies when this
-                    # function returns, triggering cudaFreeAsync on src.device's null stream.
-                    # That free is only ordered against src.device's streams, not against the
-                    # peer DMA pending on `stream` (the dest device's stream), so without this
-                    # barrier the src mempool can recycle the buffer while the DMA is still
-                    # reading it.  The race is easiest to hit when P2P is not available, because
-                    # cuMemcpyPeerAsync then stages through host memory and widens the window
-                    # between enqueue and the device-side read.
-                    if stream != src.device.stream:
-                        src.device.stream.wait_stream(stream)
-            else:
-                result = runtime.core.wp_memcpy_h2d(
-                    dest.device.context, dst_ptr, src_ptr, bytes_to_copy, stream.cuda_stream
-                )
-        else:
-            if src.device.is_cuda:
-                result = runtime.core.wp_memcpy_d2h(
-                    src.device.context, dst_ptr, src_ptr, bytes_to_copy, stream.cuda_stream
-                )
-            else:
-                result = runtime.core.wp_memcpy_h2h(dst_ptr, src_ptr, bytes_to_copy)
+                else:
+                    result = runtime.core.wp_memcpy_h2h(dst_ptr, src_ptr, bytes_to_copy)
 
     else:
         # handle non-contiguous arrays
